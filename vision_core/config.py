@@ -1,0 +1,102 @@
+"""Configuration loader with safe defaults and deep-merge support."""
+
+from __future__ import annotations
+
+import copy
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "hostname": "",
+    "state_dir": "state",
+    "report_dir": "reports",
+    "history": {
+        "enabled": True,
+        "max_entries": 90,
+    },
+    "network": {
+        "exposed_ports_whitelist": [22, 80, 443],
+    },
+    "crypto": {
+        "tls_targets": [],
+        "local_cert_paths": ["/etc/letsencrypt/live"],
+        "cert_expiry_warn_days": 15,
+        "cert_expiry_crit_days": 7,
+        "audit_ssh_local": True,
+    },
+    "cve": {
+        "severities": ["HIGH", "CRITICAL"],
+        "ignore_unfixed": True,
+        "scan_rootfs": False,
+        "scan_docker_images": True,
+    },
+    "updates": {
+        "windows_hotfix_max_age_days": 45,
+        "check_winget": True,
+    },
+    "system": {
+        "disk_warn_percent": 85,
+        "disk_crit_percent": 95,
+        "ram_warn_percent": 90,
+        "inode_warn_percent": 85,
+        "inode_crit_percent": 95,
+    },
+    "hardening": {
+        "run_lynis": False,
+        "run_trivy_config": False,
+    },
+    "persistence": {
+        "enabled": True,
+    },
+    "backups": {
+        "targets": [],
+    },
+    "appsec": {
+        "paths": [],
+        "enable_sca": True,
+        "enable_secrets": True,
+        "enable_iac": True,
+        "enable_sast": False,
+    },
+    "alerts": {
+        "webhook_url": "",
+    },
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge override values into a copy of base."""
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def load_config(config_path: str | None = None, base_dir: Path | None = None) -> dict[str, Any]:
+    """Load configuration from explicit path or default config.json if present."""
+    root = base_dir or Path.cwd()
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+
+    candidate: Path | None = None
+    if config_path:
+        candidate = Path(config_path)
+    else:
+        default_file = root / "config.json"
+        if default_file.is_file():
+            candidate = default_file
+
+    if candidate and candidate.is_file():
+        with candidate.open("r", encoding="utf-8") as fh:
+            user_cfg = json.load(fh)
+        if isinstance(user_cfg, dict):
+            cfg = _deep_merge(cfg, user_cfg)
+
+    if not cfg.get("hostname"):
+        cfg["hostname"] = socket.gethostname()
+
+    return cfg

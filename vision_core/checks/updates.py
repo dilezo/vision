@@ -1,0 +1,301 @@
+"""Pending OS and package updates check for Linux (apt/dnf/apk) and Windows."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from vision_core.models import CheckResult, Finding, Severity
+from vision_core.runner import run_cmd, which
+
+
+def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
+    findings: list[Finding] = []
+    meta: dict = {}
+
+    if which("apt-get"):
+        res = run_cmd(["apt-get", "-s", "upgrade"], timeout=25)
+        if res.returncode != 0 and res.not_found:
+            return findings, "apt-get", False, meta
+        inst_lines = [line for line in res.stdout.splitlines() if line.startswith("Inst ")]
+        sec_lines = [line for line in inst_lines if "security" in line.lower()]
+        meta["pending_total"] = len(inst_lines)
+        meta["pending_security"] = len(sec_lines)
+        if sec_lines:
+            pkgs = ", ".join(line.split()[1] for line in sec_lines[:8] if len(line.split()) > 1)
+            findings.append(
+                Finding(
+                    id="updates:apt:security",
+                    category="updates",
+                    severity=Severity.HIGH,
+                    title=f"{len(sec_lines)} pending apt security update(s)",
+                    detail=f"Examples: {pkgs}",
+                    remediation="Run: sudo apt update && sudo apt upgrade",
+                    source="apt-get -s upgrade",
+                )
+            )
+        elif inst_lines:
+            pkgs = ", ".join(line.split()[1] for line in inst_lines[:8] if len(line.split()) > 1)
+            findings.append(
+                Finding(
+                    id="updates:apt:general",
+                    category="updates",
+                    severity=Severity.LOW,
+                    title=f"{len(inst_lines)} apt package(s) pending upgrade",
+                    detail=f"Examples: {pkgs}",
+                    remediation="Schedule: sudo apt update && sudo apt upgrade",
+                    source="apt-get -s upgrade",
+                )
+            )
+        return findings, "apt-get -s upgrade", True, meta
+
+    if which("dnf"):
+        res = run_cmd(["dnf", "-q", "check-update"], timeout=30)
+        # dnf check-update exits 100 when updates are available
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip() and not ln.startswith("Last metadata")]
+        meta["pending_total"] = len(lines)
+        if res.returncode == 100 and lines:
+            findings.append(
+                Finding(
+                    id="updates:dnf:pending",
+                    category="updates",
+                    severity=Severity.MEDIUM,
+                    title=f"{len(lines)} dnf update(s) available",
+                    detail="\n".join(lines[:10]),
+                    remediation="Run: sudo dnf upgrade --refresh",
+                    source="dnf check-update",
+                )
+            )
+        return findings, "dnf check-update", True, meta
+
+    if which("apk"):
+        res = run_cmd(["apk", "version", "-l", "<"], timeout=20)
+        lines = [ln.strip() for ln in res.stdout.splitlines() if "<" in ln]
+        meta["pending_total"] = len(lines)
+        if lines:
+            findings.append(
+                Finding(
+                    id="updates:apk:pending",
+                    category="updates",
+                    severity=Severity.MEDIUM,
+                    title=f"{len(lines)} outdated apk package(s)",
+                    detail="\n".join(lines[:10]),
+                    remediation="Run: apk upgrade",
+                    source="apk version",
+                )
+            )
+        return findings, "apk version", True, meta
+
+    return findings, "none", False, meta
+
+
+def _parse_winget_upgrades(stdout: str) -> list[str]:
+    lines = [ln.rstrip() for ln in stdout.splitlines() if ln.strip()]
+    upgrades: list[str] = []
+    sep_idx = -1
+    for i, line in enumerate(lines):
+        if set(line.strip()) <= {"-", " "} and line.count("-") >= 5:
+            sep_idx = i
+            break
+    if sep_idx == -1:
+        return upgrades
+    for line in lines[sep_idx + 1 :]:
+        if re.match(r"^\d+\s+upgrades?\s+available", line, re.IGNORECASE):
+            continue
+        if "explicit targeting" in line.lower() or "require explicit" in line.lower():
+            continue
+        if len(line.strip()) > 3:
+            upgrades.append(line.strip())
+    return upgrades
+
+
+def _check_windows_updates(cfg: dict) -> tuple[list[Finding], str, bool, dict]:
+    findings: list[Finding] = []
+    meta: dict = {}
+    tools: list[str] = []
+    max_age_days = int(cfg.get("windows_hotfix_max_age_days", 45))
+
+    ps_exe = which("powershell") or which("pwsh")
+    if ps_exe:
+        tools.append("Get-HotFix")
+        ps_cmd = (
+            "Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 3 "
+            "HotFixID, Description, @{Name='InstalledOn';Expression={if($_.InstalledOn){$_.InstalledOn.ToString('yyyy-MM-dd')}else{''}}} "
+            "| ConvertTo-Json -Compress"
+        )
+        res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], timeout=20)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                raw = json.loads(res.stdout.strip())
+                items = raw if isinstance(raw, list) else [raw]
+                meta["recent_hotfixes"] = items
+                dates = [it.get("InstalledOn") for it in items if it.get("InstalledOn")]
+                if dates:
+                    latest_dt = datetime.strptime(dates[0], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    age_days = (datetime.now(timezone.utc) - latest_dt).days
+                    meta["latest_hotfix_age_days"] = age_days
+                    if age_days > max_age_days:
+                        findings.append(
+                            Finding(
+                                id="updates:windows:hotfix-stale",
+                                category="updates",
+                                severity=Severity.MEDIUM,
+                                title=f"Latest Windows hotfix is {age_days} days old",
+                                detail=f"Latest KB: {items[0].get('HotFixID', '?')} on {dates[0]} (threshold: {max_age_days}d).",
+                                remediation="Check Windows Update in Settings or via PSWindowsUpdate.",
+                                source="Get-HotFix",
+                            )
+                        )
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+    if cfg.get("check_winget", True) and which("winget"):
+        res = run_cmd(
+            ["winget", "upgrade", "--accept-source-agreements", "--disable-interactivity"],
+            timeout=25,
+        )
+        if not res.not_found:
+            tools.append("winget")
+        if not res.not_found and not res.timed_out and res.returncode == 0:
+            upgrades = _parse_winget_upgrades(res.stdout)
+            meta["winget_upgradable_count"] = len(upgrades)
+            if upgrades:
+                findings.append(
+                    Finding(
+                        id="updates:windows:winget",
+                        category="updates",
+                        severity=Severity.LOW,
+                        title=f"{len(upgrades)} winget application(s) pending upgrade",
+                        detail="\n".join(upgrades[:8]),
+                        remediation="Run: winget upgrade --all (after review).",
+                        source="winget upgrade",
+                    )
+                )
+
+    return findings, " + ".join(tools) or "none", bool(tools), meta
+
+
+def _check_linux_reboot() -> tuple[bool, str]:
+    flag = Path("/var/run/reboot-required")
+    if not flag.exists():
+        return False, ""
+    pkgs_file = Path("/var/run/reboot-required.pkgs")
+    detail = "File /var/run/reboot-required is present."
+    if pkgs_file.is_file():
+        try:
+            pkgs = [line.strip() for line in pkgs_file.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+            if pkgs:
+                preview = ", ".join(pkgs[:10])
+                suffix = f" (+{len(pkgs) - 10})" if len(pkgs) > 10 else ""
+                detail = f"Triggering packages: {preview}{suffix}"
+        except OSError:
+            pass
+    return True, detail
+
+
+def _check_windows_reboot() -> tuple[bool, str, list[str]]:
+    import winreg  # type: ignore[import-not-found]
+
+    reasons: list[str] = []
+    notes: list[str] = []
+    checks = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired", "Windows Update RebootRequired"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending", "CBS RebootPending"),
+    ]
+    for hive, subkey, label in checks:
+        try:
+            with winreg.OpenKey(hive, subkey):
+                reasons.append(label)
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            notes.append(f"Access denied to {label}")
+
+    try:
+        sm_key = r"SYSTEM\CurrentControlSet\Control\Session Manager"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sm_key) as key:
+            val, _ = winreg.QueryValueEx(key, "PendingFileRenameOperations")
+            if val:
+                reasons.append("PendingFileRenameOperations")
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        notes.append("Access denied to PendingFileRenameOperations")
+
+    return bool(reasons), ", ".join(reasons), notes
+
+
+def run_check(config: dict) -> CheckResult:
+    """Check pending OS updates, package upgrades, and pending reboot flags."""
+    upd_cfg = config.get("updates", {})
+    if os.name == "nt":
+        findings, tool_used, available, meta = _check_windows_updates(upd_cfg)
+    else:
+        findings, tool_used, available, meta = _check_linux_updates()
+
+    reboot_required = False
+    reboot_detail = ""
+    reg_notes: list[str] = []
+    if os.name == "nt":
+        reboot_required, reboot_detail, reg_notes = _check_windows_reboot()
+    elif sys.platform.startswith("linux"):
+        reboot_required, reboot_detail = _check_linux_reboot()
+
+    meta["reboot_required"] = reboot_required
+    if reboot_required:
+        findings.append(
+            Finding(
+                id="updates:reboot-required",
+                category="updates",
+                severity=Severity.MEDIUM,
+                title="System reboot required to finish updates",
+                detail=reboot_detail,
+                remediation="Reboot the machine to complete pending OS or kernel updates.",
+                source="os-reboot-flag",
+            )
+        )
+    for note in reg_notes:
+        findings.append(
+            Finding(
+                id=f"updates:perm:{note}",
+                category="updates",
+                severity=Severity.INFO,
+                title="Partial reboot status check",
+                detail=note,
+                remediation="Run with elevated privileges to read all Windows Update reboot flags.",
+                source="winreg",
+            )
+        )
+
+    if not available and not findings:
+        return CheckResult(
+            name="updates",
+            category="updates",
+            status=Severity.INFO,
+            summary="No supported package manager detected",
+            tool_used=tool_used,
+            available=False,
+            findings=findings,
+            metadata=meta,
+        )
+
+    status = Severity.highest([f.severity for f in findings], default=Severity.OK)
+    if findings:
+        summary = "; ".join(f.title for f in findings[:2])
+    else:
+        summary = "System is up to date per checked sources"
+
+    return CheckResult(
+        name="updates",
+        category="updates",
+        status=status,
+        summary=summary,
+        tool_used=tool_used,
+        available=True,
+        findings=findings,
+        metadata=meta,
+    )

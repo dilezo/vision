@@ -1,0 +1,11 @@
+[Unit]
+Description=Vision Security & Exposure Supervision
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/vision
+ExecStart=/usr/bin/python3 /opt/vision/vision.py --format all --diff
+StandardOutput=journal
+StandardError=journal

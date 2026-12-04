@@ -1,0 +1,56 @@
+{
+  "hostname": "",
+  "state_dir": "state",
+  "report_dir": "reports",
+  "history": {
+    "enabled": true,
+    "max_entries": 90
+  },
+  "network": {
+    "exposed_ports_whitelist": [22, 80, 443]
+  },
+  "crypto": {
+    "tls_targets": [],
+    "local_cert_paths": ["/etc/letsencrypt/live"],
+    "cert_expiry_warn_days": 15,
+    "cert_expiry_crit_days": 7,
+    "audit_ssh_local": true
+  },
+  "cve": {
+    "severities": ["HIGH", "CRITICAL"],
+    "ignore_unfixed": true,
+    "scan_rootfs": false,
+    "scan_docker_images": true
+  },
+  "updates": {
+    "windows_hotfix_max_age_days": 45,
+    "check_winget": true
+  },
+  "system": {
+    "disk_warn_percent": 85,
+    "disk_crit_percent": 95,
+    "ram_warn_percent": 90,
+    "inode_warn_percent": 85,
+    "inode_crit_percent": 95
+  },
+  "hardening": {
+    "run_lynis": false,
+    "run_trivy_config": false
+  },
+  "persistence": {
+    "enabled": true
+  },
+  "backups": {
+    "targets": []
+  },
+  "appsec": {
+    "paths": [],
+    "enable_sca": true,
+    "enable_secrets": true,
+    "enable_iac": true,
+    "enable_sast": false
+  },
+  "alerts": {
+    "webhook_url": ""
+  }
+}

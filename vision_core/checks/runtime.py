@@ -1,0 +1,246 @@
+"""Runtime & service health check: failed units, active IDS (CrowdSec/Fail2ban/Defender), auth failures."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from vision_core.models import CheckResult, Finding, Severity
+from vision_core.runner import run_cmd, which
+
+
+def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
+    findings: list[Finding] = []
+    tools: list[str] = []
+    meta: dict = {}
+
+    if which("systemctl"):
+        tools.append("systemctl")
+        res = run_cmd(["systemctl", "--failed", "--no-legend", "--plain"], timeout=10)
+        if res.returncode == 0:
+            failed = [line.split()[0] for line in res.stdout.splitlines() if line.strip()]
+            meta["failed_units"] = failed
+            if failed:
+                findings.append(
+                    Finding(
+                        id="runtime:systemd:failed-units",
+                        category="runtime",
+                        severity=Severity.HIGH,
+                        title=f"{len(failed)} failed systemd unit(s)",
+                        detail=", ".join(failed[:10]),
+                        remediation="Inspect with: systemctl status <unit> && journalctl -xeu <unit>",
+                        source="systemctl --failed",
+                    )
+                )
+
+    ids_detected = False
+    if which("cscli"):
+        ids_detected = True
+        tools.append("cscli")
+        res = run_cmd(["cscli", "decisions", "list", "-o", "json"], timeout=10)
+        if res.returncode == 0 and res.stdout.strip() not in {"", "null"}:
+            try:
+                decisions = json.loads(res.stdout) or []
+                meta["crowdsec_decisions"] = len(decisions)
+            except json.JSONDecodeError:
+                pass
+    elif which("fail2ban-client"):
+        ids_detected = True
+        tools.append("fail2ban")
+
+    if not ids_detected:
+        findings.append(
+            Finding(
+                id="runtime:ids:missing",
+                category="runtime",
+                severity=Severity.INFO,
+                title="No active IDS detected (CrowdSec / Fail2ban)",
+                detail="Neither cscli nor fail2ban-client was found on PATH.",
+                remediation="Consider CrowdSec or Fail2ban if SSH/HTTP is publicly exposed.",
+                source="runtime",
+            )
+        )
+
+    # Lightweight SSH brute-force indicator from journalctl or auth.log
+    ssh_failures = 0
+    if which("journalctl"):
+        res = run_cmd(["journalctl", "-u", "ssh", "-u", "sshd", "--since", "24 hours ago", "--no-pager"], timeout=10)
+        if res.returncode == 0:
+            ssh_failures = sum(1 for ln in res.stdout.splitlines() if "Failed password" in ln or "Invalid user" in ln)
+    elif Path("/var/log/auth.log").is_file():
+        try:
+            with Path("/var/log/auth.log").open("r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    if "Failed password" in ln or "Invalid user" in ln:
+                        ssh_failures += 1
+        except OSError:
+            pass
+
+    if ssh_failures >= 50:
+        findings.append(
+            Finding(
+                id="runtime:ssh:bruteforce-24h",
+                category="runtime",
+                severity=Severity.MEDIUM,
+                title=f"{ssh_failures} failed SSH login attempt(s) detected",
+                detail="High volume of authentication failures in recent logs.",
+                remediation="Verify CrowdSec/Fail2ban and disable PasswordAuthentication.",
+                source="journalctl/auth.log",
+            )
+        )
+    meta["ssh_failures_recent"] = ssh_failures
+    return findings, " + ".join(tools) or "linux-proc", meta
+
+
+def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
+    findings: list[Finding] = []
+    tools: list[str] = []
+    meta: dict = {}
+    ps_exe = which("powershell") or which("pwsh")
+    if not ps_exe:
+        return findings, "none", meta
+
+    # 1. Windows Defender status
+    tools.append("Defender")
+    ps_def = (
+        "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureAge "
+        "| ConvertTo-Json -Compress"
+    )
+    res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_def], timeout=15)
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            data = json.loads(res.stdout.strip())
+            rt_enabled = data.get("RealTimeProtectionEnabled", True)
+            sig_age = data.get("AntivirusSignatureAge")
+            meta["defender_realtime"] = rt_enabled
+            meta["defender_sig_age_days"] = sig_age
+            if rt_enabled is False:
+                findings.append(
+                    Finding(
+                        id="runtime:windows:defender-off",
+                        category="runtime",
+                        severity=Severity.HIGH,
+                        title="Windows Defender real-time protection is disabled",
+                        detail="RealTimeProtectionEnabled = false.",
+                        remediation="Check Windows Security or verify another active EDR.",
+                        source="Get-MpComputerStatus",
+                    )
+                )
+            if isinstance(sig_age, int) and sig_age > 7:
+                findings.append(
+                    Finding(
+                        id="runtime:windows:defender-stale-sigs",
+                        category="runtime",
+                        severity=Severity.MEDIUM,
+                        title=f"Defender signatures are {sig_age} days old",
+                        detail="Antivirus definitions have not been updated recently.",
+                        remediation="Run Update-MpSignature or check Windows Update.",
+                        source="Get-MpComputerStatus",
+                    )
+                )
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Failed logons (Event ID 4625 in last 24h) - requires elevation on Windows
+    tools.append("SecurityEventLog")
+    ps_ev = (
+        "$since=(Get-Date).AddHours(-24); "
+        "(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since} -ErrorAction Stop | Measure-Object).Count"
+    )
+    ev_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_ev], timeout=15)
+    if ev_res.returncode == 0 and ev_res.stdout.strip().isdigit():
+        count = int(ev_res.stdout.strip())
+        meta["failed_logons_24h"] = count
+        if count >= 20:
+            findings.append(
+                Finding(
+                    id="runtime:windows:failed-logons-24h",
+                    category="runtime",
+                    severity=Severity.MEDIUM,
+                    title=f"{count} failed logon(s) (Event 4625) in the last 24h",
+                    detail="Failed authentication activity recorded in the Security log.",
+                    remediation="Inspect Event Viewer -> Security (Event ID 4625).",
+                    source="Get-WinEvent 4625",
+                )
+            )
+    else:
+        findings.append(
+            Finding(
+                id="runtime:windows:eventlog-unprivileged",
+                category="runtime",
+                severity=Severity.INFO,
+                title="Security log (Event 4625) unreadable without Administrator rights",
+                detail="Running unprivileged; Security Event Log audit skipped.",
+                remediation="Run the scheduled task as SYSTEM/Administrator to audit Event ID 4625.",
+                source="Get-WinEvent 4625",
+            )
+        )
+
+    # 3. Stopped Automatic (non-delayed) Windows services
+    ps_svc = (
+        "Get-CimInstance Win32_Service -Filter \"StartMode='Auto' AND State!='Running'\" -ErrorAction Stop | "
+        "Where-Object { -not $_.DelayedAutoStart } | Select-Object -ExpandProperty Name | ConvertTo-Json -Compress"
+    )
+    svc_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_svc], timeout=12)
+    if svc_res.returncode == 0 and svc_res.stdout.strip():
+        tools.append("Win32_Service")
+        ignored_transient = {
+            "sppsvc",
+            "gupdate",
+            "edgeupdate",
+            "MapsBroker",
+            "WbioSrvc",
+            "RemoteRegistry",
+            "WaaSMedicSvc",
+            "cbdhsvc",
+        }
+        try:
+            raw_svcs = json.loads(svc_res.stdout.strip())
+            svc_list = raw_svcs if isinstance(raw_svcs, list) else [raw_svcs]
+            stopped = sorted(
+                str(s) for s in svc_list if s and str(s) not in ignored_transient and not str(s).startswith("cbdhsvc_")
+            )
+            meta["stopped_auto_services"] = stopped
+            if stopped:
+                findings.append(
+                    Finding(
+                        id="runtime:windows:stopped-auto-services",
+                        category="runtime",
+                        severity=Severity.MEDIUM,
+                        title=f"{len(stopped)} stopped Automatic Windows service(s)",
+                        detail=", ".join(stopped[:10]),
+                        remediation="Inspect stopped services via Get-Service or services.msc.",
+                        source="Win32_Service",
+                    )
+                )
+        except json.JSONDecodeError:
+            pass
+
+    return findings, " + ".join(tools), meta
+
+
+def run_check(config: dict) -> CheckResult:
+    """Check service health, endpoint protection / IDS, and authentication failure spikes."""
+    _ = config
+    if os.name == "nt":
+        findings, tool_used, meta = _check_windows_runtime()
+    else:
+        findings, tool_used, meta = _check_linux_runtime()
+
+    status = Severity.highest([f.severity for f in findings], default=Severity.OK)
+    if findings:
+        summary = "; ".join(f.title for f in findings[:2])
+    else:
+        summary = "Runtime services and protections nominal"
+
+    return CheckResult(
+        name="runtime",
+        category="runtime",
+        status=status,
+        summary=summary,
+        tool_used=tool_used,
+        available=True,
+        findings=findings,
+        metadata=meta,
+    )

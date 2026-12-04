@@ -1,0 +1,8 @@
+state/
+reports/
+config.json
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db

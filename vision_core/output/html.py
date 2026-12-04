@@ -1,0 +1,839 @@
+"""Self-contained static HTML dashboard generator (Master-Detail App Shell, zero external deps)."""
+
+from __future__ import annotations
+
+import html
+from pathlib import Path
+from typing import Any
+
+from vision_core.models import CheckResult, Finding, Report, Severity
+
+_SEV_COLORS = {
+    Severity.CRITICAL: "#ff4d4f",
+    Severity.HIGH: "#ff7a45",
+    Severity.MEDIUM: "#faad14",
+    Severity.LOW: "#36cfc9",
+    Severity.INFO: "#69b1ff",
+    Severity.NOT_INSTALLED: "#a371f7",
+    Severity.OK: "#52c41a",
+}
+
+_ACTION_SEVS = {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}
+
+
+def _pct_color(pct: float) -> str:
+    if pct >= 90:
+        return "#ff4d4f"
+    if pct >= 80:
+        return "#ff7a45"
+    if pct >= 65:
+        return "#faad14"
+    return "#52c41a"
+
+
+def _progress_bar(pct: float, label: str = "") -> str:
+    clamped = max(0.0, min(100.0, float(pct)))
+    color = _pct_color(clamped)
+    txt = html.escape(label) if label else f"{clamped:.1f}%"
+    return (
+        "<div class='prog-wrap'>"
+        f"<div class='progress-bar'><div class='progress-fill' style='width:{clamped:.1f}%;background:{color};'></div></div>"
+        f"<span class='prog-lbl' style='color:{color};'>{txt}</span>"
+        "</div>"
+    )
+
+
+def _metric_tile(label: str, value: str, accent: str = "#e6edf3") -> str:
+    return (
+        "<div class='m-tile'>"
+        f"<div class='m-lbl'>{html.escape(label)}</div>"
+        f"<div class='m-val' style='color:{accent};'>{html.escape(value)}</div>"
+        "</div>"
+    )
+
+
+def _render_finding_card(f: Finding, extra_class: str) -> str:
+    fc = _SEV_COLORS.get(f.severity, "#8c8c8c")
+    detail_html = f"<pre class='detail'>{html.escape(f.detail)}</pre>" if f.detail else ""
+    rem_html = (
+        f"<div class='fix-box'><strong>Fix:</strong> {html.escape(f.remediation)}</div>"
+        if f.remediation
+        else ""
+    )
+    return (
+        f"<div class='card {extra_class}' style='border-left:4px solid {fc};' "
+        f"data-sev='{html.escape(f.severity)}' data-cat='{html.escape(f.category)}'>"
+        f"<div class='f-head'>"
+        f"<span class='badge' style='background:{fc}22;color:{fc};border:1px solid {fc}55'>{html.escape(f.severity)}</span>"
+        f"<span class='cat-tag'>{html.escape(f.category)}</span>"
+        f"<span class='f-title'>{html.escape(f.title)}</span>"
+        f"</div>"
+        f"{detail_html}"
+        f"{rem_html}"
+        f"</div>"
+    )
+
+
+def _render_system_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    disks = meta.get("disks", []) or []
+    tiles = [
+        _metric_tile("Python", str(meta.get("python_version", "n/a"))),
+    ]
+    if "windows_build" in meta:
+        tiles.append(_metric_tile("Windows Build", str(meta["windows_build"])))
+    if "os_id" in meta:
+        tiles.append(_metric_tile("Distro", f"{meta['os_id']} {meta.get('os_version_id', '')}".strip()))
+    if "os_eol_date" in meta:
+        tiles.append(_metric_tile("EOL Date", str(meta["os_eol_date"])))
+
+    disks_html = ""
+    if disks:
+        rows = "".join(
+            f"<tr><td><code>{html.escape(str(d.get('mount', '')))}</code></td>"
+            f"<td style='min-width:170px;'>{_progress_bar(float(d.get('used_percent', 0)))}</td>"
+            f"<td>{d.get('free_gb', 0)} GB</td>"
+            f"<td>{d.get('total_gb', 0)} GB</td></tr>"
+            for d in disks
+        )
+        disks_html = (
+            "<table><thead><tr><th>Mount</th><th>Usage</th><th>Free</th><th>Total</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>"
+        )
+    return f"<div class='m-grid'>{''.join(tiles)}</div>{disks_html}"
+
+
+def _render_storage_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    ram = meta.get("ram") or {}
+    tiles = []
+    ram_bar = ""
+    if ram:
+        used_pct = float(ram.get("used_percent", 0))
+        ram_bar = (
+            "<div class='sub-block'>"
+            "<div class='sub-lbl'>Physical Memory (RAM)</div>"
+            + _progress_bar(used_pct, f"{used_pct:.1f}% ({ram.get('avail_gb', 0)} GB free / {ram.get('total_gb', 0)} GB)")
+            + "</div>"
+        )
+    if "swap_used_percent" in ram:
+        tiles.append(_metric_tile("Swap Used", f"{ram['swap_used_percent']}%"))
+    if "root_inode_used_percent" in meta:
+        ipct = float(meta["root_inode_used_percent"])
+        tiles.append(_metric_tile("Root Inodes", f"{ipct}%", _pct_color(ipct)))
+    if "loadavg_1m_5m_15m" in meta:
+        la = meta["loadavg_1m_5m_15m"]
+        tiles.append(_metric_tile("Load Avg (1/5/15m)", f"{la[0]} / {la[1]} / {la[2]}"))
+    if "oom_kills_recent" in meta:
+        oom = int(meta["oom_kills_recent"])
+        tiles.append(_metric_tile("OOM Kills (24h)", str(oom), "#ff4d4f" if oom else "#52c41a"))
+
+    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+    return f"{ram_bar}{tiles_html}"
+
+
+def _render_network_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    exposed = meta.get("exposed_details", []) or []
+    tiles = [
+        _metric_tile("Listening Sockets", str(meta.get("total_listeners", 0))),
+        _metric_tile("Exposed (0.0.0.0 / ::)", str(len(exposed)), "#ff7a45" if meta.get("unexpected_count") else "#52c41a"),
+        _metric_tile("Outside Whitelist", str(meta.get("unexpected_count", 0)), "#ff4d4f" if meta.get("unexpected_count") else "#52c41a"),
+    ]
+    if "windows_inbound_allow_rules" in meta:
+        tiles.append(_metric_tile("Inbound Allow Rules", str(meta["windows_inbound_allow_rules"])))
+
+    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>"
+    if not exposed:
+        return tiles_html + "<p class='muted'>No listening sockets bound to 0.0.0.0 or :: detected.</p>"
+
+    rows = []
+    for item in exposed:
+        wl = bool(item.get("whitelisted", False))
+        badge = (
+            "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Whitelisted</span>"
+            if wl
+            else "<span class='badge' style='background:#ff7a4522;color:#ff7a45;border:1px solid #ff7a4555'>Unexpected</span>"
+        )
+        rows.append(
+            f"<tr>"
+            f"<td><code>{html.escape(str(item.get('proto', '')).upper())}/{html.escape(str(item.get('port', '')))}</code></td>"
+            f"<td><code>{html.escape(str(item.get('addr', '')))}</code></td>"
+            f"<td>{html.escape(str(item.get('proc', '') or 'unknown'))}</td>"
+            f"<td>{badge}</td>"
+            f"</tr>"
+        )
+    return (
+        tiles_html
+        + "<table><thead><tr><th>Port</th><th>Bind Address</th><th>Process</th><th>Policy</th></tr></thead>"
+        + f"<tbody>{rows_html(rows)}</tbody></table>"
+    )
+
+
+def rows_html(rows: list[str]) -> str:
+    return "".join(rows)
+
+
+def _render_persistence_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    services = meta.get("startup_services", []) or []
+    tp_count = int(meta.get("third_party_startup_services_count", 0) or 0)
+
+    tiles = [
+        _metric_tile("Auto-Start Services", str(meta.get("startup_services_count", len(services)))),
+    ]
+    if tp_count or "third_party_startup_services_count" in meta:
+        tiles.append(_metric_tile("3rd-Party Services", str(tp_count), "#faad14" if tp_count else "#52c41a"))
+    if "run_keys_count" in meta:
+        tiles.append(_metric_tile("Run Keys", str(meta["run_keys_count"])))
+    if "custom_schtasks_count" in meta:
+        tiles.append(_metric_tile("Custom Tasks", str(meta["custom_schtasks_count"])))
+    if "local_admins_count" in meta:
+        tiles.append(_metric_tile("Local Admins", str(meta["local_admins_count"])))
+    if "sudo_members_count" in meta:
+        tiles.append(_metric_tile("Sudo/Wheel Users", str(meta["sudo_members_count"])))
+    if "ssh_authorized_keys_count" in meta:
+        tiles.append(_metric_tile("SSH Keys", str(meta["ssh_authorized_keys_count"])))
+
+    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>"
+    if not services:
+        return tiles_html + "<p class='muted'>No startup services inventory collected on this run.</p>"
+
+    rows = []
+    for svc in services:
+        name = str(svc.get("name", ""))
+        detail = str(svc.get("detail", ""))
+        is_tp = bool(svc.get("third_party", False))
+        badge = (
+            "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455'>3rd-party</span>"
+            if is_tp
+            else "<span class='badge' style='background:#69b1ff22;color:#69b1ff;border:1px solid #69b1ff55'>OS / Std</span>"
+        )
+        rows.append(
+            f"<tr class='svc-row' data-tp='{'1' if is_tp else '0'}' data-search='{html.escape((name + ' ' + detail).lower())}'>"
+            f"<td><strong>{html.escape(name)}</strong></td>"
+            f"<td>{badge}</td>"
+            f"<td class='muted' style='word-break:break-all;'>{html.escape(detail)}</td>"
+            f"</tr>"
+        )
+
+    tp_toggle = (
+        "<label class='chk-lbl'><input type='checkbox' id='svc-tp-only' onchange='filterServices()'> Third-party only</label>"
+        if tp_count
+        else ""
+    )
+    return (
+        tiles_html
+        + "<div class='svc-toolbar'>"
+        + "<input type='text' id='svc-search' placeholder='Search startup services by name or binary path...' oninput='filterServices()'>"
+        + tp_toggle
+        + "</div>"
+        + "<div class='tbl-scroll'>"
+        + "<table><thead><tr><th>Service</th><th>Origin</th><th>Binary / State</th></tr></thead>"
+        + f"<tbody>{''.join(rows)}</tbody></table>"
+        + "</div>"
+    )
+
+
+def _render_updates_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    reboot = bool(meta.get("reboot_required"))
+    tiles = [
+        _metric_tile("Reboot Required", "YES" if reboot else "No", "#faad14" if reboot else "#52c41a"),
+    ]
+    if "latest_hotfix_age_days" in meta:
+        age = int(meta["latest_hotfix_age_days"])
+        tiles.append(_metric_tile("Latest HotFix Age", f"{age}d", "#faad14" if age > 45 else "#52c41a"))
+    if "winget_upgradable_count" in meta:
+        wc = int(meta["winget_upgradable_count"])
+        tiles.append(_metric_tile("Winget Upgrades", str(wc), "#36cfc9" if wc else "#52c41a"))
+    if "pending_total" in meta:
+        pt = int(meta["pending_total"])
+        tiles.append(_metric_tile("Pending Packages", str(pt), "#faad14" if pt else "#52c41a"))
+    if "pending_security" in meta:
+        ps = int(meta["pending_security"])
+        tiles.append(_metric_tile("Security Updates", str(ps), "#ff7a45" if ps else "#52c41a"))
+
+    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+    hotfixes = meta.get("recent_hotfixes", []) or []
+    hf_html = ""
+    if hotfixes:
+        rows = "".join(
+            f"<tr><td><code>{html.escape(str(h.get('HotFixID', '')))}</code></td>"
+            f"<td>{html.escape(str(h.get('Description', '')))}</td>"
+            f"<td>{html.escape(str(h.get('InstalledOn', '')))}</td></tr>"
+            for h in hotfixes
+        )
+        hf_html = (
+            "<table><thead><tr><th>HotFix ID</th><th>Description</th><th>Installed On</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>"
+        )
+    return f"{tiles_html}{hf_html}"
+
+
+def _render_crypto_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    ssh_ver = meta.get("ssh_major_minor") or ("absent" if not meta.get("ssh_version") else "detected")
+    ssh_color = "#faad14" if (meta.get("ssh_major_minor") and tuple(map(int, str(meta["ssh_major_minor"]).split("."))) < (9, 8)) else "#52c41a"
+    if not meta.get("ssh_version"):
+        ssh_color = "#8b949e"
+
+    tiles = [
+        _metric_tile("OpenSSH Client", str(ssh_ver), ssh_color),
+        _metric_tile("SSH Server (sshd)", "Installed" if meta.get("sshd_installed") else "Not installed", "#69b1ff" if meta.get("sshd_installed") else "#8b949e"),
+        _metric_tile("OpenSSL CLI", str(meta.get("openssl_version") or "Not installed")),
+        _metric_tile("Python SSL", str(meta.get("python_ssl_version", "n/a"))),
+        _metric_tile("Local Certs Checked", str(meta.get("local_certs_checked", 0))),
+        _metric_tile("TLS Targets", str(meta.get("tls_targets_count", 0))),
+    ]
+    full_ssh = f"<div class='meta-row'><span><strong>SSH Banner:</strong> <code>{html.escape(str(meta['ssh_version']))}</code></span></div>" if meta.get("ssh_version") else ""
+
+    pqc_entries = meta.get("pqc_posture", []) or []
+    pqc_html = ""
+    if pqc_entries:
+        pqc_colors = {
+            "HYBRID ENFORCED": "#52c41a",
+            "HYBRID": "#36cfc9",
+            "CLASSICAL": "#faad14",
+        }
+        pqc_rows = []
+        for entry in pqc_entries:
+            mode = str(entry.get("mode", "UNKNOWN"))
+            mc = pqc_colors.get(mode, "#8b949e")
+            pqc_rows.append(
+                f"<tr><td><code>{html.escape(str(entry.get('target', '')))}</code></td>"
+                f"<td>{html.escape(str(entry.get('protocol', '')))}</td>"
+                f"<td><span class='badge' style='background:{mc}22;color:{mc};border:1px solid {mc}55'>{html.escape(mode)}</span></td></tr>"
+            )
+        pqc_html = (
+            "<table><thead><tr><th>Target</th><th>Protocol</th><th>PQC Mode</th></tr></thead>"
+            f"<tbody>{''.join(pqc_rows)}</tbody></table>"
+        )
+
+    return f"<div class='m-grid'>{''.join(tiles)}</div>{full_ssh}{pqc_html}"
+
+
+def _render_hardening_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    tiles = []
+    if "uac_enable_lua" in meta:
+        uac_ok = meta["uac_enable_lua"] == 1
+        tiles.append(_metric_tile("UAC (EnableLUA)", "Enabled" if uac_ok else f"Disabled ({meta['uac_enable_lua']})", "#52c41a" if uac_ok else "#ff7a45"))
+    if "rdp_disabled" in meta:
+        rdp_off = bool(meta["rdp_disabled"])
+        tiles.append(_metric_tile("RDP", "Disabled" if rdp_off else "Enabled", "#52c41a" if rdp_off else "#faad14"))
+    if "smbv1_enabled" in meta:
+        smb_bad = bool(meta["smbv1_enabled"])
+        tiles.append(_metric_tile("SMBv1", "ENABLED" if smb_bad else "Disabled", "#ff7a45" if smb_bad else "#52c41a"))
+    if "lsa_run_as_ppl" in meta:
+        ppl_ok = meta["lsa_run_as_ppl"] in {1, 2}
+        tiles.append(_metric_tile("LSA RunAsPPL", "Enabled" if ppl_ok else "Off", "#52c41a" if ppl_ok else "#69b1ff"))
+    if "secure_boot_enabled" in meta:
+        sb_ok = bool(meta["secure_boot_enabled"])
+        tiles.append(_metric_tile("Secure Boot", "Enabled" if sb_ok else "Disabled", "#52c41a" if sb_ok else "#faad14"))
+    if "hvci_enabled" in meta:
+        hv_ok = bool(meta["hvci_enabled"])
+        tiles.append(_metric_tile("HVCI (Memory Integrity)", "Enabled" if hv_ok else "Disabled", "#52c41a" if hv_ok else "#36cfc9"))
+    if "bitlocker_c" in meta:
+        bl = str(meta["bitlocker_c"])
+        bl_color = "#52c41a" if bl == "On" else ("#faad14" if bl == "Off" else "#8b949e")
+        tiles.append(_metric_tile("BitLocker (C:)", bl, bl_color))
+    if "luks_detected" in meta:
+        lk = bool(meta["luks_detected"])
+        tiles.append(_metric_tile("LUKS Encryption", "Detected" if lk else "Not detected", "#52c41a" if lk else "#8b949e"))
+    for k, v in (meta.get("sysctls") or {}).items():
+        tiles.append(_metric_tile(k, str(v)))
+    if "lynis_hardening_index" in meta:
+        tiles.append(_metric_tile("Lynis Index", str(meta["lynis_hardening_index"])))
+    return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+
+
+def _render_runtime_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    tiles = []
+    if "defender_realtime" in meta:
+        rt = bool(meta["defender_realtime"])
+        tiles.append(_metric_tile("Defender Real-Time", "ON" if rt else "OFF", "#52c41a" if rt else "#ff4d4f"))
+    if "defender_sig_age_days" in meta and meta["defender_sig_age_days"] is not None:
+        age = int(meta["defender_sig_age_days"])
+        tiles.append(_metric_tile("Signature Age", f"{age}d", "#faad14" if age > 7 else "#52c41a"))
+    if "failed_logons_24h" in meta:
+        fl = int(meta["failed_logons_24h"])
+        tiles.append(_metric_tile("Failed Logons (24h)", str(fl), "#faad14" if fl >= 20 else "#52c41a"))
+    if "stopped_auto_services" in meta:
+        st = len(meta["stopped_auto_services"])
+        tiles.append(_metric_tile("Stopped Auto Services", str(st), "#faad14" if st else "#52c41a"))
+    if "failed_units" in meta:
+        fu = len(meta["failed_units"])
+        tiles.append(_metric_tile("Failed Systemd Units", str(fu), "#ff7a45" if fu else "#52c41a"))
+    if "crowdsec_decisions" in meta:
+        tiles.append(_metric_tile("CrowdSec Decisions", str(meta["crowdsec_decisions"])))
+    if "ssh_failures_recent" in meta:
+        sf = int(meta["ssh_failures_recent"])
+        tiles.append(_metric_tile("SSH Failures (24h)", str(sf), "#faad14" if sf >= 50 else "#52c41a"))
+    return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+
+
+def _render_databases_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    dbs = meta.get("detected_databases", []) or []
+    exp_ports = meta.get("exposed_db_ports", []) or []
+    eol_count = int(meta.get("eol_count", 0) or 0)
+    tiles = [
+        _metric_tile("Detected Engines", str(len(dbs))),
+        _metric_tile("Exposed DB Ports", str(len(exp_ports)), "#ff4d4f" if exp_ports else "#52c41a"),
+        _metric_tile("EOL Engines", str(eol_count), "#ff7a45" if eol_count else "#52c41a"),
+    ]
+    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>"
+    if not dbs:
+        return tiles_html + "<p class='muted'>No local or Docker database engines detected.</p>"
+
+    rows = []
+    for d in dbs:
+        eol = bool(d.get("eol"))
+        badge = (
+            "<span class='badge' style='background:#ff7a4522;color:#ff7a45;border:1px solid #ff7a4555'>EOL</span>"
+            if eol
+            else "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Supported</span>"
+        )
+        rows.append(
+            f"<tr><td><strong>{html.escape(str(d.get('engine', '')))}</strong></td>"
+            f"<td><code>{html.escape(str(d.get('version', '')))}</code></td>"
+            f"<td class='muted'>{html.escape(str(d.get('source', '')))}</td>"
+            f"<td>{badge}</td></tr>"
+        )
+    return (
+        tiles_html
+        + "<table><thead><tr><th>Engine</th><th>Version</th><th>Source</th><th>Status</th></tr></thead>"
+        + f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def _render_appsec_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    ts = meta.get("tools_status", {}) or {}
+    tiles = [
+        _metric_tile("Configured Paths", str(meta.get("paths_count", 0))),
+        _metric_tile("SCA", str(ts.get("sca", "n/a")), "#a371f7" if ts.get("sca") == "not installed" else "#52c41a"),
+        _metric_tile("Secrets", str(ts.get("secrets", "n/a")), "#a371f7" if ts.get("secrets") == "not installed" else "#52c41a"),
+        _metric_tile("IaC", str(ts.get("iac", "n/a")), "#a371f7" if ts.get("iac") == "not installed" else "#52c41a"),
+        _metric_tile("SAST (--sast)", str(ts.get("sast", "on-demand (--sast)")), "#69b1ff"),
+    ]
+    return f"<div class='m-grid'>{''.join(tiles)}</div>"
+
+
+def _render_simple_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    tiles = []
+    if chk.name == "cve":
+        tiles.append(_metric_tile("Trivy Scanner", "Available" if chk.available else "Not installed", "#52c41a" if chk.available else "#69b1ff"))
+        tiles.append(_metric_tile("Targets Scanned", str(len(meta.get("scanned_targets", [])))))
+    elif chk.name == "containers":
+        tiles.append(_metric_tile("Docker Daemon", "Running" if chk.available else "Not available", "#52c41a" if chk.available else "#69b1ff"))
+        if "running_count" in meta:
+            tiles.append(_metric_tile("Running Containers", str(meta["running_count"])))
+    elif chk.name == "backups":
+        tiles.append(_metric_tile("Configured Targets", str(meta.get("targets_count", 0))))
+    return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+
+
+def _render_category_visibility_card(chk: CheckResult) -> str:
+    sc = _SEV_COLORS.get(chk.status, "#8c8c8c")
+    info_findings = [f for f in chk.findings if f.severity not in _ACTION_SEVS]
+
+    extra_html = ""
+    if chk.name == "system":
+        extra_html = _render_system_inventory(chk)
+    elif chk.name == "storage":
+        extra_html = _render_storage_inventory(chk)
+    elif chk.name == "updates":
+        extra_html = _render_updates_inventory(chk)
+    elif chk.name == "network":
+        extra_html = _render_network_inventory(chk)
+    elif chk.name == "crypto":
+        extra_html = _render_crypto_inventory(chk)
+    elif chk.name == "databases":
+        extra_html = _render_databases_inventory(chk)
+    elif chk.name == "appsec":
+        extra_html = _render_appsec_inventory(chk)
+    elif chk.name == "hardening":
+        extra_html = _render_hardening_inventory(chk)
+    elif chk.name == "persistence":
+        extra_html = _render_persistence_inventory(chk)
+    elif chk.name == "runtime":
+        extra_html = _render_runtime_inventory(chk)
+    else:
+        extra_html = _render_simple_inventory(chk)
+
+    info_cards = "".join(_render_finding_card(f, extra_class="info-card") for f in info_findings)
+    if not extra_html and not info_cards:
+        extra_html = "<p class='muted'>Status nominal. No extra inventory or notes for this category.</p>"
+
+    return (
+        f"<div class='card vis-card' data-vis-cat='{html.escape(chk.category)}' style='border-top:3px solid {sc};'>"
+        f"<div class='vis-head'>"
+        f"<div class='vis-title'>"
+        f"<strong>{html.escape(chk.category.upper())}</strong>"
+        f"<span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(chk.status)}</span>"
+        f"</div>"
+        f"<span class='tool-pill'>{html.escape(chk.tool_used)}</span>"
+        f"</div>"
+        f"<div class='vis-summary'>{html.escape(chk.summary)}</div>"
+        f"{extra_html}"
+        f"{info_cards}"
+        f"</div>"
+    )
+
+
+def render_html(
+    report: Report,
+    diff: dict[str, Any] | None = None,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a standalone static HTML dashboard using a zero-scroll Master-Detail App Shell."""
+    counts = report.summary.get("counts", {})
+    overall = report.summary.get("overall_status", Severity.OK)
+    overall_color = _SEV_COLORS.get(overall, "#8c8c8c")
+
+    all_findings = [f for chk in report.checks for f in chk.findings]
+    all_findings.sort(key=lambda f: -Severity.rank(f.severity))
+    action_findings = [f for f in all_findings if f.severity in _ACTION_SEVS]
+
+    # Left Sidebar items
+    sidebar_items = [
+        f"<button type='button' class='nav-item active' data-nav-cat='ALL' onclick=\"selectCategory('ALL', this)\">"
+        f"<span class='nav-left'><span class='dot' style='background:{overall_color};'></span><span>All Categories</span></span>"
+        f"<span class='nav-count'>{len(action_findings)} fix</span>"
+        f"</button>"
+    ]
+    for chk in report.checks:
+        sc = _SEV_COLORS.get(chk.status, "#8c8c8c")
+        n_act = sum(1 for f in chk.findings if f.severity in _ACTION_SEVS)
+        is_warn = chk.status in {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}
+        dot_style = f"background:{sc};box-shadow:0 0 8px {sc};" if is_warn else f"background:{sc};"
+        row_bg = f"background:{sc}0f;" if is_warn else ""
+        if n_act > 0:
+            right_badge = (
+                f"<span class='nav-count' style='color:{sc};border-color:{sc}66;background:{sc}22;font-weight:700;'>"
+                f"{n_act} fix</span>"
+            )
+        else:
+            right_badge = (
+                f"<span class='nav-count' style='color:{sc};border-color:{sc}55;background:{sc}18;font-weight:600;'>"
+                f"{html.escape(chk.status)}</span>"
+            )
+        sidebar_items.append(
+            f"<button type='button' class='nav-item' style='{row_bg}' data-nav-cat='{html.escape(chk.category)}' "
+            f"onclick=\"selectCategory('{html.escape(chk.category)}', this)\">"
+            f"<span class='nav-left'><span class='dot' style='{dot_style}'></span><span>{html.escape(chk.category.capitalize())}</span></span>"
+            f"{right_badge}"
+            f"</button>"
+        )
+
+    action_cards_html = "\n".join(_render_finding_card(f, extra_class="action-card") for f in action_findings)
+    vis_cards_html = "\n".join(_render_category_visibility_card(chk) for chk in report.checks)
+
+    # History & Diff view
+    diff_summary_txt = "First scan"
+    diff_detail_html = "<p class='muted'>First scan (no previous baseline).</p>"
+    if diff and diff.get("has_previous"):
+        added = diff.get("added", [])
+        resolved = diff.get("resolved", [])
+        diff_summary_txt = f"+{len(added)} / -{len(resolved)}"
+        diff_detail_html = (
+            f"<div class='meta-row'>"
+            f"<span><strong>Previous baseline:</strong> <code>{html.escape(str(diff.get('previous_timestamp', '')))}</code></span>"
+            f"<span style='color:#ff7a45;'><strong>+{len(added)} new</strong></span>"
+            f"<span style='color:#52c41a;'><strong>-{len(resolved)} resolved</strong></span>"
+            f"</div>"
+        )
+
+    hist_count = len(history) if history else 0
+    history_table = "<p class='muted'>No scan history recorded yet.</p>"
+    if history:
+        hist_rows = []
+        for h in reversed(history[-15:]):
+            hst = h.get("overall_status", Severity.OK)
+            hc = _SEV_COLORS.get(hst, "#8c8c8c")
+            hcounts = h.get("counts", {})
+            hist_rows.append(
+                f"<tr>"
+                f"<td><code>{html.escape(str(h.get('timestamp', '')))}</code></td>"
+                f"<td><span class='badge' style='background:{hc}22;color:{hc};border:1px solid {hc}55'>{html.escape(hst)}</span></td>"
+                f"<td>{hcounts.get(Severity.CRITICAL, 0)}</td>"
+                f"<td>{hcounts.get(Severity.HIGH, 0)}</td>"
+                f"<td>{hcounts.get(Severity.MEDIUM, 0)}</td>"
+                f"<td>{hcounts.get(Severity.INFO, 0)}</td>"
+                f"</tr>"
+            )
+        history_table = (
+            "<table><thead><tr><th>Date UTC</th><th>Status</th><th>CRIT</th><th>HIGH</th><th>MED</th><th>INFO</th></tr></thead>"
+            f"<tbody>{''.join(hist_rows)}</tbody></table>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vision - {html.escape(report.hostname)}</title>
+<style>
+  :root {{ --bg:#0b0f14; --panel:#141a22; --panel2:#1b232e; --border:#2a3441; --text:#f0f6fc; --muted:#8b949e; --accent:#2f81f7; }}
+  * {{ box-sizing:border-box; }}
+  html, body {{ height:100%; margin:0; padding:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }}
+  .app-shell {{ display:flex; flex-direction:column; height:100vh; overflow:hidden; }}
+  .topbar {{ min-height:58px; padding:8px 16px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0; }}
+  .brand {{ display:flex; align-items:center; gap:10px; }}
+  .brand-title {{ font-weight:800; font-size:1.02rem; letter-spacing:0.02em; }}
+  .host-meta {{ color:var(--muted); font-size:0.82rem; }}
+  .mode-switch {{ display:inline-flex; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:3px; gap:4px; }}
+  .mode-btn {{ background:transparent; color:var(--muted); border:none; border-radius:6px; padding:6px 14px; font-size:0.86rem; font-weight:600; cursor:pointer; }}
+  .mode-btn.active {{ background:var(--accent); color:#fff; }}
+  .top-right {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
+  .kpi-pill {{ background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:4px 9px; font-size:0.78rem; font-weight:700; cursor:pointer; color:var(--text); }}
+  .kpi-pill:hover {{ border-color:var(--accent); }}
+  .hist-btn {{ background:var(--panel2); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:0.8rem; color:var(--text); cursor:pointer; }}
+  .hist-btn.active {{ border-color:var(--accent); background:#1f6feb33; }}
+
+  .workspace {{ display:flex; flex:1; min-height:0; }}
+  .sidebar {{ width:245px; background:var(--panel); border-right:1px solid var(--border); padding:10px 8px; overflow-y:auto; flex-shrink:0; display:flex; flex-direction:column; gap:3px; }}
+  .nav-item {{ width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 10px; border:1px solid transparent; border-left:3px solid transparent; border-radius:6px; background:transparent; color:var(--text); cursor:pointer; font-size:0.87rem; text-align:left; }}
+  .nav-item:hover {{ background:var(--panel2); }}
+  .nav-item.active {{ background:#1f6feb22; border-left-color:var(--accent); font-weight:600; }}
+  .nav-left {{ display:flex; align-items:center; gap:9px; min-width:0; }}
+  .dot {{ width:10px; height:10px; border-radius:50%; flex-shrink:0; }}
+  .nav-count {{ font-size:0.72rem; color:var(--muted); padding:1px 6px; border-radius:999px; border:1px solid var(--border); white-space:nowrap; }}
+
+  .main-panel {{ flex:1; overflow-y:auto; padding:20px 24px; min-width:0; }}
+  .panel-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; padding-bottom:12px; border-bottom:1px solid var(--border); }}
+  .panel-title {{ font-size:1.18rem; font-weight:700; margin:0; }}
+  .quick-toggle {{ background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:0.83rem; cursor:pointer; }}
+  .quick-toggle:hover {{ border-color:var(--accent); }}
+
+  .filters {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:14px; }}
+  .filters button {{ background:var(--panel); color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:5px 12px; cursor:pointer; font-size:0.83rem; font-weight:600; }}
+  .filters button.active {{ border-color:var(--accent); background:#1f6feb33; color:var(--text); }}
+
+  .card {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:15px 16px; margin-bottom:12px; }}
+  .f-head {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; }}
+  .f-title {{ font-size:0.98rem; font-weight:600; color:var(--text); }}
+  .cat-tag {{ font-size:0.72rem; color:var(--muted); background:var(--panel2); padding:2px 7px; border-radius:4px; text-transform:uppercase; font-weight:600; }}
+  pre.detail {{ margin:8px 0; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:6px; overflow-x:auto; font-size:0.84rem; color:#c9d1d9; white-space:pre-wrap; }}
+  .fix-box {{ margin-top:8px; padding:9px 12px; background:#1f6feb16; border:1px solid #2f81f744; border-radius:6px; font-size:0.88rem; color:#a5d6ff; }}
+
+  .vis-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
+  .vis-title {{ display:flex; align-items:center; gap:8px; font-size:1rem; }}
+  .vis-summary {{ color:var(--muted); font-size:0.88rem; margin-bottom:12px; }}
+  .tool-pill {{ font-size:0.76rem; color:var(--muted); background:var(--bg); border:1px solid var(--border); padding:2px 8px; border-radius:999px; }}
+
+  .m-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:12px; }}
+  .m-tile {{ background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:9px 11px; }}
+  .m-lbl {{ font-size:0.75rem; color:var(--muted); margin-bottom:3px; }}
+  .m-val {{ font-size:0.98rem; font-weight:700; }}
+  .sub-block {{ background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:10px 12px; margin-bottom:12px; }}
+  .sub-lbl {{ font-size:0.8rem; color:var(--muted); margin-bottom:6px; }}
+  .meta-row {{ display:flex; flex-wrap:wrap; gap:14px; font-size:0.85rem; padding:9px 12px; background:var(--bg); border:1px solid var(--border); border-radius:6px; margin-bottom:12px; }}
+
+  .prog-wrap {{ display:flex; align-items:center; gap:10px; }}
+  .progress-bar {{ flex:1; height:8px; background:#21262d; border-radius:999px; overflow:hidden; min-width:80px; }}
+  .progress-fill {{ height:100%; border-radius:999px; }}
+  .prog-lbl {{ font-size:0.82rem; font-weight:700; white-space:nowrap; }}
+
+  table {{ width:100%; border-collapse:collapse; margin-top:4px; }}
+  th, td {{ text-align:left; padding:8px; border-bottom:1px solid var(--border); font-size:0.85rem; }}
+  th {{ color:var(--muted); font-weight:600; font-size:0.78rem; text-transform:uppercase; position:sticky; top:0; background:var(--panel); }}
+  .tbl-scroll {{ max-height:420px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; }}
+  .badge {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.73rem; font-weight:700; white-space:nowrap; }}
+  .muted {{ color:var(--muted); font-size:0.86rem; }}
+
+  .svc-toolbar {{ display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:8px; }}
+  .svc-toolbar input[type=text] {{ flex:1; min-width:220px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); }}
+  .chk-lbl {{ font-size:0.85rem; color:var(--muted); display:flex; align-items:center; gap:6px; cursor:pointer; }}
+
+  @media (max-width: 820px) {{
+    .app-shell {{ height:auto; overflow:visible; }}
+    .workspace {{ flex-direction:column; }}
+    .sidebar {{ width:100%; flex-direction:row; overflow-x:auto; border-right:none; border-bottom:1px solid var(--border); }}
+    .nav-item {{ width:auto; flex-shrink:0; }}
+    .main-panel {{ overflow-y:visible; padding:14px; }}
+  }}
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge" style="background:{overall_color}22;color:{overall_color};border:1px solid {overall_color}55;">{html.escape(overall)}</span>
+      <div>
+        <div class="brand-title">Vision &mdash; {html.escape(report.hostname)}</div>
+        <div class="host-meta">{html.escape(report.os_name)} {html.escape(report.os_version)} &bull; {html.escape(report.timestamp)}</div>
+      </div>
+    </div>
+
+    <div class="mode-switch">
+      <button type="button" class="mode-btn active" id="mode-btn-actions" onclick="switchMode('actions')">Action Required ({len(action_findings)})</button>
+      <button type="button" class="mode-btn" id="mode-btn-visibility" onclick="switchMode('visibility')">Visibility ({len(report.checks)})</button>
+    </div>
+
+    <div class="top-right">
+      <button type="button" class="kpi-pill" style="color:#ff4d4f;" onclick="jumpActionSev('CRITICAL')">CRIT {counts.get(Severity.CRITICAL, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#ff7a45;" onclick="jumpActionSev('HIGH')">HIGH {counts.get(Severity.HIGH, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#faad14;" onclick="jumpActionSev('MEDIUM')">MED {counts.get(Severity.MEDIUM, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#36cfc9;" onclick="jumpActionSev('LOW')">LOW {counts.get(Severity.LOW, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#69b1ff;" onclick="switchMode('visibility')">INFO {counts.get(Severity.INFO, 0)}</button>
+      <button type="button" class="hist-btn" id="btn-history" onclick="openHistory()">History ({diff_summary_txt} &bull; {hist_count})</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      {''.join(sidebar_items)}
+    </aside>
+
+    <main class="main-panel">
+      <div class="panel-head">
+        <h1 class="panel-title" id="panel-title">All Categories &mdash; Action Required</h1>
+        <button type="button" class="quick-toggle" id="quick-toggle-btn" onclick="toggleOppositeMode()">Switch to Visibility &rarr;</button>
+      </div>
+
+      <section id="view-actions">
+        <div class="filters">
+          <button class="active" data-sev-btn="ALL" onclick="filterActionSev('ALL', this)">All</button>
+          <button data-sev-btn="CRITICAL" onclick="filterActionSev('CRITICAL', this)">CRITICAL</button>
+          <button data-sev-btn="HIGH" onclick="filterActionSev('HIGH', this)">HIGH</button>
+          <button data-sev-btn="MEDIUM" onclick="filterActionSev('MEDIUM', this)">MEDIUM</button>
+          <button data-sev-btn="LOW" onclick="filterActionSev('LOW', this)">LOW</button>
+        </div>
+        <div id="action-list">{action_cards_html}</div>
+        <div id="action-empty" class="card" style="display:none;border-left:4px solid #52c41a;">
+          <strong style="color:#95de64;">No actions required</strong>
+          <span class="muted" id="action-empty-label"> for this category.</span>
+          <button type="button" class="quick-toggle" style="margin-left:10px;" onclick="switchMode('visibility')">Open Visibility &rarr;</button>
+        </div>
+      </section>
+
+      <section id="view-visibility" style="display:none;">
+        {vis_cards_html}
+      </section>
+
+      <section id="view-history" style="display:none;">
+        <div class="card">
+          <h2 style="margin-top:0;font-size:1rem;">Baseline Diff &amp; Scan History</h2>
+          {diff_detail_html}
+          {history_table}
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script>
+let currentMode = 'actions';
+let currentSev = 'ALL';
+let currentCat = 'ALL';
+
+function applyState() {{
+  document.getElementById('view-actions').style.display = (currentMode === 'actions') ? 'block' : 'none';
+  document.getElementById('view-visibility').style.display = (currentMode === 'visibility') ? 'block' : 'none';
+  document.getElementById('view-history').style.display = (currentMode === 'history') ? 'block' : 'none';
+
+  document.getElementById('mode-btn-actions').classList.toggle('active', currentMode === 'actions');
+  document.getElementById('mode-btn-visibility').classList.toggle('active', currentMode === 'visibility');
+  document.getElementById('btn-history').classList.toggle('active', currentMode === 'history');
+
+  const catLabel = (currentCat === 'ALL') ? 'All Categories' : currentCat.toUpperCase();
+  const modeLabel = (currentMode === 'actions') ? 'Action Required' : (currentMode === 'visibility') ? 'Visibility' : 'History & Diff';
+  document.getElementById('panel-title').textContent = `${{catLabel}} — ${{modeLabel}}`;
+
+  const qt = document.getElementById('quick-toggle-btn');
+  if (currentMode === 'history') {{
+    qt.textContent = 'Back to Action Required';
+  }} else if (currentMode === 'actions') {{
+    qt.textContent = `View ${{catLabel}} Visibility →`;
+  }} else {{
+    qt.textContent = `View ${{catLabel}} Actions →`;
+  }}
+
+  let visibleActions = 0;
+  document.querySelectorAll('.action-card').forEach(el => {{
+    const okSev = (currentSev === 'ALL' || el.dataset.sev === currentSev);
+    const okCat = (currentCat === 'ALL' || el.dataset.cat === currentCat);
+    const show = okSev && okCat;
+    el.style.display = show ? 'block' : 'none';
+    if (show) visibleActions++;
+  }});
+
+  const emptyBox = document.getElementById('action-empty');
+  emptyBox.style.display = (visibleActions === 0) ? 'block' : 'none';
+  document.getElementById('action-empty-label').textContent =
+    (currentCat === 'ALL') ? ' across all categories.' : ` for ${{currentCat.toUpperCase()}}.`;
+
+  document.querySelectorAll('.vis-card').forEach(el => {{
+    el.style.display = (currentCat === 'ALL' || el.dataset.visCat === currentCat) ? 'block' : 'none';
+  }});
+
+  document.querySelector('.main-panel').scrollTop = 0;
+}}
+
+function selectCategory(cat, btn) {{
+  currentCat = cat;
+  if (currentMode === 'history') currentMode = 'actions';
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  applyState();
+}}
+
+function switchMode(mode) {{
+  currentMode = mode;
+  applyState();
+}}
+
+function toggleOppositeMode() {{
+  currentMode = (currentMode === 'actions') ? 'visibility' : 'actions';
+  applyState();
+}}
+
+function openHistory() {{
+  currentMode = (currentMode === 'history') ? 'actions' : 'history';
+  applyState();
+}}
+
+function filterActionSev(sev, btn) {{
+  currentSev = sev;
+  document.querySelectorAll('[data-sev-btn]').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  applyState();
+}}
+
+function jumpActionSev(sev) {{
+  currentMode = 'actions';
+  const btn = document.querySelector(`[data-sev-btn="${{sev}}"]`);
+  filterActionSev(sev, btn);
+}}
+
+function filterServices() {{
+  const q = (document.getElementById('svc-search')?.value || '').trim().toLowerCase();
+  const tpOnly = document.getElementById('svc-tp-only')?.checked || false;
+  document.querySelectorAll('.svc-row').forEach(row => {{
+    const okText = !q || row.dataset.search.includes(q);
+    const okTp = !tpOnly || row.dataset.tp === '1';
+    row.style.display = (okText && okTp) ? '' : 'none';
+  }});
+}}
+
+applyState();
+</script>
+</body>
+</html>
+"""
+
+
+def write_html(
+    report: Report,
+    output_path: Path,
+    diff: dict[str, Any] | None = None,
+    history: list[dict[str, Any]] | None = None,
+) -> None:
+    """Write static HTML report to disk."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(render_html(report, diff, history=history), encoding="utf-8")

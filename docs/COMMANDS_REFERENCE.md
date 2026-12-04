@@ -1,0 +1,145 @@
+# Command & API Reference + Coverage Summary
+
+This document catalogs **every CLI command, system file, and OS API** executed by **Vision** across all 13 modules, what each checks, required privileges, and an overall coverage assessment.
+
+---
+
+## 1. `system` — OS Metadata, Disks, EOL & NTP
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `platform` + `shutil.disk_usage()` | Reads OS metadata and free/used capacity per mounted volume (`/` or `A-Z:\`). | Disk saturation (`85%` HIGH / `95%` CRITICAL), OS/Python version. | Standard user |
+| **Linux** | `timedatectl show -p NTPSynchronized --value` / `chronyc tracking` | Checks whether system clock is NTP-synchronized. | Clock drift (breaks TLS, TOTP, Kerberos, and log correlation). | Standard user |
+| **Windows** | `w32tm /query /status` | Reads Windows Time sync source (`Local CMOS Clock` vs NTP). | Unsynchronized local clock. | Standard user |
+| **Linux / Windows** | `/etc/os-release` / `sys.getwindowsversion().build` | Compares distro version or Windows build against built-in EOL table. | End-Of-Life OS releases no longer receiving security patches. | Standard user |
+
+---
+
+## 2. `storage` — Memory, Inodes, CPU Load, OOM & Disks/RAID
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Windows** | `ctypes.windll.kernel32.GlobalMemoryStatusEx` | Queries global physical memory load via Win32 API (no CIM dependency). | RAM pressure (`90%` threshold). | Standard user |
+| **Linux** | `/proc/meminfo` | Reads `MemTotal`, `MemAvailable`, `SwapTotal`, `SwapFree`. | RAM pressure and Swap usage. | Standard user |
+| **Linux** | `os.statvfs("/")` | Reads root filesystem inode counters. | Inode exhaustion (`85%` HIGH / `95%` CRITICAL). | Standard user |
+| **Linux** | `journalctl -k --since "24 hours ago" --no-pager` (fallback `dmesg`) | Searches kernel logs for `Out of memory: Killed process`. | Recent OOM Killer events terminating services/containers. | Standard user / `systemd-journal` |
+| **Linux** | `/proc/mdstat` & `zpool status -x` | Checks software RAID (`mdadm`) and ZFS pool health. | Degraded arrays or faulted ZFS pools (`CRITICAL`). | Standard user / `zpool` |
+| **Linux** | `os.getloadavg()` + `os.cpu_count()` | Compares 1m/5m/15m load averages against vCPU count. | CPU runaway or cryptomining (`15m load > 1.5 * vCPU`). | Standard user |
+| **Linux** | `smartctl --scan-open` + `smartctl -H <dev>` | Runs S.M.A.R.T. health check on local physical disks. | Imminent disk hardware failure (`FAILED` -> `CRITICAL`). | `smartmontools` + `sudo` / `root` |
+| **Windows** | `Get-PhysicalDisk \| Select-Object FriendlyName, HealthStatus, OperationalStatus \| ConvertTo-Json` | Queries Windows physical disk health via PowerShell. | Unhealthy physical drives (`CRITICAL`). | PowerShell / CIM |
+
+---
+
+## 3. `updates` — OS Updates, App Upgrades & Pending Reboots
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux (Debian/Ubuntu)** | `apt-get -s upgrade` | Simulates package upgrade without modifying the system. | Pending upgrades, separating `security` repo updates (`HIGH`) from general (`LOW`). | Standard user |
+| **Linux (RHEL/Fedora)** | `dnf -q check-update` | Lists available DNF updates (`exit 100`). | Pending DNF updates. | Standard user |
+| **Linux (Alpine)** | `apk version -l <` | Compares installed packages against APK index. | Outdated APK packages. | Standard user |
+| **Windows** | `Get-HotFix` (PowerShell) | Reads the 3 most recent Windows KB hotfixes and install dates. | Stale Windows patching (warns if latest hotfix > `45` days old). | Standard user |
+| **Windows** | `winget upgrade --accept-source-agreements --disable-interactivity` | Lists third-party/user apps with pending `winget` upgrades. | Outdated applications on workstations/servers. | `winget` available |
+| **Linux** | `/var/run/reboot-required` & `.pkgs` | Checks the kernel/OS pending reboot flag and triggering packages. | Pending system reboot (`MEDIUM`). | Standard user |
+| **Windows** | `winreg` (`RebootRequired`, `RebootPending`, `PendingFileRenameOperations`) | Queries the 3 standard Windows Update / CBS pending reboot keys. | Pending system reboot (`MEDIUM`). | Standard user |
+
+---
+
+## 4. `network` — Listening Sockets & Firewall Posture
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux** | `ss -H -tulpn` (fallback `netstat -tulpn`) | Lists listening TCP/UDP sockets and owning processes. | Ports exposed on `0.0.0.0` / `::` outside whitelist. | Standard user (`sudo` shows all PIDs) |
+| **Windows** | `netstat -ano` + `tasklist /FO CSV /NH` | Lists listening sockets (EN/FR) and maps PIDs to executable names. | Unexpected exposed ports with binary names (`nginx.exe (pid:...)`). | Standard user |
+| **Linux** | `ufw status` / `firewall-cmd --state` / `nft list ruleset` | Checks whether the host firewall is active and non-empty. | Disabled firewall or empty `nftables` ruleset. | `sudo` on some distros |
+| **Windows** | `netsh advfirewall show allprofiles state` | Checks `ON`/`OFF` state across Domain, Private, and Public profiles. | Disabled Windows Firewall profiles. | Standard user |
+| **Windows** | `Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True` | Counts active inbound `Allow` firewall rules. | Rule sprawl (> `150` inbound Allow rules). | PowerShell / CIM |
+
+---
+
+## 5. `crypto` — OpenSSH, PQC Posture & Certificates
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `openssl version` + `openssl s_client -connect <h>:<p> -servername <h> -tls1_3 [-starttls ...]` + `-groups X25519` | Probes configured `tls_targets` (HTTPS, SMTP, IMAP, Postgres, MySQL, etc.) and tests a classical-only handshake. | Classifies PQC posture as `CLASSICAL`, `HYBRID` (fallback), or `HYBRID ENFORCED` (OpenSSL ≥ 3.5), plus TLS 1.3 and cert expiry. | `openssl` CLI (opt-in targets) |
+| **Linux / Windows** | Python `ssl` + `socket` | Fallback TLS handshake and `notAfter` parsing for `tls_targets`. | Certificate expiration (`15d` HIGH / `7d` CRIT), invalid chain, TLS < 1.2. | Opt-in targets |
+| **Linux / Windows** | `ssh -V` + `ssh -G localhost` / `sshd -T` | Reads OpenSSH version and effective client/server KEX algorithms. | Outdated OpenSSH (`< 9.8` `MEDIUM`), missing ML-KEM (`< 9.9`), and SSH PQC posture (`CLASSICAL` / `HYBRID` / `HYBRID ENFORCED`). | Standard user |
+| **Linux** | `ssh-audit -j localhost` or `/etc/ssh/sshd_config` | Audits local SSH server configuration. | OpenSSH CVEs, `PermitRootLogin yes`, `PasswordAuthentication yes`. | `ssh-audit` optional |
+| **Linux** | `openssl x509 -enddate -noout -in <file>` | Inspects local certificate files under `/etc/letsencrypt/live` (zero network). | Imminent local cert expiration / `certbot` timer failures. | Read access to `.pem` |
+| **Windows** | `Get-ChildItem Cert:\LocalMachine\My` (PowerShell) | Inspects the local machine certificate store (zero network). | Local certificates expiring within `15d` / `7d`. | Standard user |
+
+---
+
+## 6. `cve` — OS & Container Vulnerabilities
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `docker ps --format {{.Image}}` | Lists images of currently running containers. | Active container image inventory. | Docker socket/daemon access |
+| **Linux / Windows** | `trivy image --quiet --format json --severity HIGH,CRITICAL --ignore-unfixed <image>` | Scans each running image for fixable severe CVEs. | Actionable `HIGH`/`CRITICAL` container vulnerabilities. | `trivy` installed |
+| **Linux** | `trivy rootfs --quiet --format json --severity HIGH,CRITICAL --ignore-unfixed /` | Optional (`scan_rootfs: true`) host OS & package CVE scan. | OS and language dependency CVEs on the host. | `trivy` installed |
+
+---
+
+## 7. `containers` — Docker Exposure & Hardening
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `docker ps --format "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Ports}}"` | Lists active containers and host port bindings. | Ports published on `0.0.0.0` / `::` outside whitelist (classic UFW bypass). | Docker access |
+| **Linux / Windows** | `docker inspect <ids...>` | Reads `HostConfig.Privileged` per running container. | Containers running with `--privileged`. | Docker access |
+
+---
+
+## 8. `hardening` — OS & Workstation Baseline Hardening
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux** | `os.stat()` (`/etc/shadow`, `/etc/ssh/sshd_config`, `/etc/sudoers`) | Checks POSIX permission bits on sensitive files. | World-readable/writable security files. | Standard user |
+| **Linux** | `/proc/sys/kernel/randomize_va_space`, `fs/protected_symlinks`, `net/ipv4/conf/all/accept_redirects` | Reads active kernel sysctl parameters directly. | Disabled ASLR, missing symlink protection, ICMP redirect acceptance. | Standard user |
+| **Linux** | `lsblk -no FSTYPE` + `mokutil --sb-state` | Checks for `crypto_luks` encrypted volumes and UEFI Secure Boot. | Disk encryption and boot integrity. | Standard user |
+| **Linux** | `lynis audit system --quick --no-colors` (opt-in `run_lynis: true`) | Runs a quick Lynis system audit. | Overall Lynis hardening index. | `lynis` + `sudo` |
+| **Windows** | `winreg` (`EnableLUA`, `fDenyTSConnections`, `UserAuthentication`, `SMB1`, `RunAsPPL`, `UEFISecureBootEnabled`, `HypervisorEnforcedCodeIntegrity`) | Reads 7 core Windows security & hardware integrity registry keys in `HKLM`. | UAC, RDP without NLA, SMBv1, LSA Protection (`RunAsPPL`), UEFI Secure Boot, and HVCI (Memory Integrity). | Standard user |
+| **Windows** | `manage-bde -status C:` | Queries BitLocker protection status on drive `C:`. | Drive encryption (`On` / `Off` / `Unknown (requires Admin)`). | Admin recommended |
+
+---
+
+## 9. `persistence` — Startup Services & Privilege Drift
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux** | `/etc/passwd`, `/etc/group`, `authorized_keys`, `/etc/cron.d/*`, `/var/spool/cron/*`, `/etc/systemd/system/*.timer` | Detects non-root UID `0` accounts and computes deterministic SHA-256 hashes for `sudo`/`wheel`, SSH keys, crons, and custom timers. | Hidden UID `0` accounts, new `sudoers`, SSH keys, cron jobs, or timers (via `--diff`). | File read access (`root` for `/var/spool/cron` & other users' `.ssh`) |
+| **Linux** | `systemctl list-unit-files --type=service --state=enabled --no-legend --plain` | Lists all systemd services enabled at boot + SHA-256 baseline. | Complete startup service inventory and boot additions (via `--diff`). | Standard user |
+| **Windows** | `winreg` (`HKLM\...\Run`, `HKCU\...\Run`), `net localgroup Administrators` / `Administrateurs`, `schtasks /Query /FO CSV /NH` | Sorted SHA-256 baselines for Run autoruns, local admins, and non-Microsoft scheduled tasks. | New autoruns, admin privilege escalation, or suspicious scheduled tasks (via `--diff`). | Standard user |
+| **Windows** | `winreg` (`HKLM\SYSTEM\CurrentControlSet\Services`, `Start=2`, Win32 services) | Inventories all auto-start Win32 services and tags 3rd-party vs OS binaries via `ImagePath`. | Full startup services inventory + new service detection (via `--diff`). | Standard user |
+
+---
+
+## 10. `backups` & `runtime` — Backups, Services & IDS
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `os.walk()` + `os.stat()` (`backups`) | Finds the newest non-empty file in each configured backup directory. | Unconfigured (`LOW`), missing, empty, or stale backups (> `max_age_hours`). | Read access to backup dir |
+| **Linux** | `systemctl --failed --no-legend --plain` | Lists failed systemd units. | Crashed or failed services. | Standard user |
+| **Linux** | `cscli decisions list -o json` / `fail2ban-client` | Detects local IDS presence and active CrowdSec bans. | Missing brute-force protection. | `cscli` / `fail2ban-client` |
+| **Linux** | `journalctl -u ssh -u sshd --since "24 hours ago"` / `/var/log/auth.log` | Counts `Failed password` / `Invalid user` lines. | SSH brute-force spikes (threshold `≥ 50`). | Log read access |
+| **Windows** | `Get-MpComputerStatus` (PowerShell) | Reads `RealTimeProtectionEnabled` and `AntivirusSignatureAge`. | Disabled Defender or stale signatures (> 7 days). | Standard user |
+| **Windows** | `Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since}` | Counts failed logons over the last 24h. | RDP/SMB/local brute-force spikes (threshold `≥ 20`). | Administrator / `SYSTEM` |
+| **Windows** | `Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State!='Running'"` | Lists non-delayed Automatic services that are stopped (excluding known transient ones). | Unexpectedly stopped Windows services. | PowerShell / CIM |
+
+---
+
+## 11. `databases` & `appsec` — Databases & Application Security
+
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `postgres --version`, `psql --version`, `mariadbd --version`, `mysqld --version`, `redis-server --version`, `mongod --version` + `docker ps` | Detects local or containerized DB engines without credentials. | Installed versions and **End-Of-Life** status (PostgreSQL ≤ 13, MariaDB < 10.6, MySQL < 8.0, Redis ≤ 6, MongoDB < 6). | Standard user |
+| **Linux / Windows** | `ss -H -tulpn` / `netstat -ano` + `docker ps` | Inspects standard DB ports (`5432`, `3306`, `6379`, `27017`, `1433`). | `CRITICAL` alert if a database listens on `0.0.0.0` / `::`. | Standard user |
+| **Linux** | Read-only `/etc/redis/redis.conf`, `pg_hba.conf`, `mysqld.cnf` / `50-server.cnf` | Checks bind address and authentication rules. | Redis missing `requirepass` or `bind 0.0.0.0`, PostgreSQL network `trust`, MySQL `bind-address = 0.0.0.0`. | Config read access |
+| **Linux / Windows** | `osv-scanner --format json -r <path>` / `trivy fs` (`appsec`, opt-in) | Scans dependency lockfiles in `appsec.paths`. | Vulnerable application dependencies (**SCA**) with fixes. | `osv-scanner` or `trivy` |
+| **Linux / Windows** | `gitleaks detect --no-git --source <path> --report-format json` (opt-in) | Scans local repos/configs for hardcoded tokens and API keys. | Secret leaks (`CRITICAL`). | `gitleaks` |
+| **Linux / Windows** | `trivy config` + `hadolint --format json Dockerfile` (opt-in) | Audits local `Dockerfile` and `docker-compose.yml` files. | IaC / container misconfigurations. | `trivy` or `hadolint` |
+| **Linux / Windows** | `semgrep --config auto --json --quiet <path>` (**on-demand via `--sast`**) | Static code analysis (**SAST**) excluded from daily automated runs. | Vulnerable code patterns when explicitly invoked with `--sast`. | `semgrep` + `--sast` |
+
+---
+
+## 12. Coverage Summary
+
+With all 13 modules implemented, **Vision v0.2** covers the full **100% local** security posture, exposure, crypto/PQC, database, workstation hardening, and opt-in AppSec surface across Linux and Windows without agents or databases. Items intentionally outside local scope (Fleet Mode multi-host dashboard, CISA KEV lookup, external `nmap` probes, `Diun` registry checks, and native Matrix/Telegram/SMTP connectors) are tracked in [ROADMAP.md](ROADMAP.md).
