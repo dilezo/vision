@@ -422,6 +422,78 @@ def _render_appsec_inventory(chk: CheckResult) -> str:
     return f"<div class='m-grid'>{''.join(tiles)}</div>"
 
 
+def _render_ai_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    runtimes = meta.get("runtimes", []) or []
+    mcps = meta.get("mcp_servers", []) or []
+    skills = meta.get("skills_scanned", []) or []
+    exp_ports = meta.get("exposed_ai_ports", []) or []
+    ext = meta.get("external_scanners", {}) or {}
+    active_ext = [
+        label
+        for label, enabled in [
+            ("skillspector", ext.get("skillspector")),
+            ("snyk-agent-scan", ext.get("snyk_agent_scan")),
+        ]
+        if enabled
+    ]
+
+    tiles = [
+        _metric_tile("AI Runtimes", str(len(runtimes))),
+        _metric_tile("MCP Servers", str(len(mcps))),
+        _metric_tile("Skills Scanned", str(len(skills))),
+        _metric_tile("Exposed AI Ports", str(len(exp_ports)), "#ff4d4f" if exp_ports else "#52c41a"),
+        _metric_tile("External Scanners", ", ".join(active_ext) if active_ext else "Built-in only", "#52c41a" if active_ext else "#69b1ff"),
+    ]
+    parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
+
+    if runtimes:
+        rt_rows = "".join(
+            f"<tr><td><strong>{html.escape(str(r.get('name', '')))}</strong></td>"
+            f"<td><code>{html.escape(str(r.get('version', '')))}</code></td></tr>"
+            for r in runtimes
+        )
+        parts.append(
+            "<div class='svc-head'><strong>AI Runtimes &amp; CLIs</strong></div>"
+            "<table><thead><tr><th>CLI</th><th>Version</th></tr></thead>"
+            f"<tbody>{rt_rows}</tbody></table>"
+        )
+
+    if mcps:
+        mcp_rows = "".join(
+            f"<tr><td><strong>{html.escape(str(m.get('name', '')))}</strong></td>"
+            f"<td><code>{html.escape(str(m.get('transport', '')))}</code></td>"
+            f"<td class='muted' style='word-break:break-all;'><code>{html.escape(str(m.get('target', '')))}</code></td>"
+            f"<td class='muted'>{html.escape(Path(str(m.get('source', ''))).name)}</td></tr>"
+            for m in mcps
+        )
+        parts.append(
+            "<div class='svc-head'><strong>MCP Servers</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Server</th><th>Transport</th><th>Command / URL</th><th>Config</th></tr></thead>"
+            f"<tbody>{mcp_rows}</tbody></table></div>"
+        )
+
+    if skills:
+        sk_rows = []
+        for s in skills:
+            st = str(s.get("status", Severity.OK))
+            sc = _SEV_COLORS.get(st, "#52c41a")
+            sk_rows.append(
+                f"<tr><td><strong>{html.escape(str(s.get('name', '')))}</strong></td>"
+                f"<td><span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(st)}</span></td>"
+                f"<td class='muted' style='word-break:break-all;'>{html.escape(str(s.get('path', '')))}</td></tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Scanned Agent Skills &amp; Rules</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Skill / Rule</th><th>Status</th><th>Path</th></tr></thead>"
+            f"<tbody>{''.join(sk_rows)}</tbody></table></div>"
+        )
+
+    return "".join(parts)
+
+
 def _render_simple_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     tiles = []
@@ -456,6 +528,8 @@ def _render_category_visibility_card(chk: CheckResult) -> str:
         extra_html = _render_databases_inventory(chk)
     elif chk.name == "appsec":
         extra_html = _render_appsec_inventory(chk)
+    elif chk.name == "ai":
+        extra_html = _render_ai_inventory(chk)
     elif chk.name == "hardening":
         extra_html = _render_hardening_inventory(chk)
     elif chk.name == "persistence":

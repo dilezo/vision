@@ -6,7 +6,7 @@
 
 - **What Vision does NOT reinvent**: vulnerability databases and scanning engines (`trivy`, `openssl`, `ssh-audit`, `ss`, `netstat`, `apt`/`dnf`, `CrowdSec`, `Windows Defender`), real-time per-second metrics (Beszel/Prometheus), or heavy SIEM/XDR stacks (Wazuh).
 - **What Vision DOES**:
-  1. Orchestrates 13 local supervision checks (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `hardening`, `persistence`, `backups`, `runtime`).
+  1. Orchestrates 14 local supervision checks (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `hardening`, `persistence`, `backups`, `runtime`).
   2. Applies **strict anti-noise filtering** and tracks **configuration/exposure drift** across runs (`--diff` + rotating local history `state/history.jsonl`).
   3. Outputs a clean **local terminal dashboard**, structured **JSON** (ready for automation or future central aggregation), or a **self-contained static HTML dashboard** (`reports/vision-report.html`) separating **Action Required** from **Server Visibility**.
 
@@ -54,7 +54,7 @@ Register a daily Windows Scheduled Task:
 | `--no-state` | Do not update `state/last_report.json` or `state/history.jsonl`. |
 | `--no-color` | Disable ANSI colors in terminal output. |
 | `--notify` | Send a webhook alert if `alerts.webhook_url` is set and new/HIGH/CRITICAL findings exist. |
-| `--check MODULE` | Run a single module (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `hardening`, `persistence`, `backups`, `runtime`). |
+| `--check MODULE` | Run a single module (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `hardening`, `persistence`, `backups`, `runtime`). |
 | `--sast` | Enable Semgrep SAST scan inside `appsec` (on-demand only, disabled during daily runs). |
 
 ## Configuration (`config.json`)
@@ -66,6 +66,7 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - `crypto.tls_targets`: explicit TLS endpoints `{"host": "example.com", "port": 443, "expect_pqc": true, "starttls": ""}` (empty by default so runs stay 100% offline).
 - `backups.targets`: local paths to monitor `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}`.
 - `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks`), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
+- `ai.enabled` / `run_external_scanners` / `extra_mcp_configs` / `extra_skill_paths`: audit installed AI runtimes (`ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`), exposed inference ports (`11434`, `1234`, `8188`), MCP configs, and agent skills (`SKILL.md`). Optionally wraps NVIDIA [`skillspector`](https://github.com/NVIDIA/skillspector) (`skillspector scan <dir> --no-llm --format json`, 100% offline) and `snyk-agent-scan` / `mcp-scan` (`pip install snyk-agent-scan`) when installed on `PATH`.
 - `hardening.run_lynis`: enable `lynis audit system --quick` if installed (`false` by default).
 - `history.enabled` / `history.max_entries`: local rotating scan history `state/history.jsonl` (default `true`, `90` entries).
 

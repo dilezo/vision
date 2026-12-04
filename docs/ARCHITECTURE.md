@@ -15,6 +15,7 @@ This document defines the technical boundaries and architecture of **Vision** (*
 | **CVE (OS & Images)** | `trivy` | Strict `--severity HIGH,CRITICAL --ignore-unfixed` filter, aggregated per target, `NOT INSTALLED` status if absent. |
 | **Containers** | `docker ps`, `docker inspect` | Catches containers binding `0.0.0.0` (bypassing UFW) and `--privileged` flags. |
 | **AppSec (Opt-In)** | `osv-scanner`, `trivy fs`, `gitleaks`, `trivy config`, `hadolint`, `semgrep` (`--sast`) | Scans configured local repos for vulnerable dependencies (SCA), secret leaks, IaC issues, and on-demand SAST. |
+| **AI, MCP & Skills** | `ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`, MCP JSONs, `SKILL.md` / `.mdc` | Inventories AI CLIs, checks exposed inference ports (`11434`, `1234`, `8188`), audits MCP secrets/HTTP/shell wrappers, and scans skills for prompt injection, hidden Unicode, RCE, and exfiltration. |
 | **Local Hardening** | `os.stat`, `/proc/sys`, `lsblk`, `mokutil`, `lynis`, `winreg`, `manage-bde` | Critical file perms, ASLR/sysctl, LUKS/Secure Boot on Linux; UAC, RDP/NLA, SMBv1, LSA `RunAsPPL`, Secure Boot, HVCI, BitLocker on Windows. |
 | **Persistence** | `/etc/passwd`, `/etc/group`, `authorized_keys`, `/etc/cron.d`, `/var/spool/cron`, `systemctl`, `winreg`, `net localgroup`, `schtasks` | Deterministic SHA-256 baselines for startup services, Run keys, scheduled tasks, admins/sudoers, and SSH keys to catch drift in `--diff`. |
 | **Local Backups** | `os.walk` / `os.stat` | Verifies presence, non-zero size, and freshness (`max_age_hours`) on configured backup directories. |
@@ -41,6 +42,7 @@ vision_core/
     cve.py                 # Filtered Trivy JSON wrapper
     containers.py          # Docker exposed ports + --privileged audit
     appsec.py              # Opt-in SCA, Secrets, IaC + on-demand --sast
+    ai.py                  # AI runtimes, exposed inference ports, MCP audit, skill vulnerability scanner
     hardening.py           # Linux & Windows baseline OS & workstation hardening
     persistence.py         # Startup services, Run keys, tasks/crons, admins/sudo/SSH baselines
     backups.py             # Local backup freshness check

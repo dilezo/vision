@@ -50,6 +50,12 @@
     "enable_iac": true,
     "enable_sast": false
   },
+  "ai": {
+    "enabled": true,
+    "run_external_scanners": true,
+    "extra_mcp_configs": [],
+    "extra_skill_paths": []
+  },
   "alerts": {
     "webhook_url": ""
   }

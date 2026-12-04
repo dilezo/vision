@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from vision_core.checks.ai import run_check as check_ai
 from vision_core.checks.appsec import run_check as check_appsec
 from vision_core.checks.backups import run_check as check_backups
 from vision_core.checks.containers import run_check as check_containers
@@ -31,6 +32,7 @@ CHECK_REGISTRY: list[tuple[str, CheckFn]] = [
     ("cve", check_cve),
     ("containers", check_containers),
     ("appsec", check_appsec),
+    ("ai", check_ai),
     ("hardening", check_hardening),
     ("persistence", check_persistence),
     ("backups", check_backups),

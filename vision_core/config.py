@@ -60,6 +60,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enable_iac": True,
         "enable_sast": False,
     },
+    "ai": {
+        "enabled": True,
+        "run_external_scanners": True,
+        "extra_mcp_configs": [],
+        "extra_skill_paths": [],
+    },
     "alerts": {
         "webhook_url": "",
     },

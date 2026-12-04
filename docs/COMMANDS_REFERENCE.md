@@ -1,6 +1,6 @@
 # Command & API Reference + Coverage Summary
 
-This document catalogs **every CLI command, system file, and OS API** executed by **Vision** across all 13 modules, what each checks, required privileges, and an overall coverage assessment.
+This document catalogs **every CLI command, system file, and OS API** executed by **Vision** across all 14 modules, what each checks, required privileges, and an overall coverage assessment.
 
 ---
 
@@ -140,6 +140,19 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 
 ---
 
-## 12. Coverage Summary
+## 12. `ai` — AI Runtimes, MCP Servers & Agent Skills
 
-With all 13 modules implemented, **Vision v0.2** covers the full **100% local** security posture, exposure, crypto/PQC, database, workstation hardening, and opt-in AppSec surface across Linux and Windows without agents or databases. Items intentionally outside local scope (Fleet Mode multi-host dashboard, CISA KEV lookup, external `nmap` probes, `Diun` registry checks, and native Matrix/Telegram/SMTP connectors) are tracked in [ROADMAP.md](ROADMAP.md).
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows** | `ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm` (`--version`) + `OLLAMA_HOST` | Inventories installed AI runtimes/agent CLIs and checks `OLLAMA_HOST` bind address. | Installed AI tooling and insecure `OLLAMA_HOST=0.0.0.0` binding (`HIGH`). | Standard user |
+| **Linux / Windows** | `ss -H -tulpn` / `netstat -ano` | Checks standard local AI inference ports (`11434`, `1234`, `8188`). | `CRITICAL` alert if Ollama, LM Studio, or ComfyUI listens on `0.0.0.0` / `::`. | Standard user |
+| **Linux / Windows** | JSON audit of Cursor, Claude Desktop/Code, Antigravity & Gemini MCP configs | Parses `mcpServers` (including `projects.*.mcpServers`) and hashes the inventory. | Hardcoded secrets in `env` (`HIGH`), plaintext remote HTTP (`HIGH`), shell wrappers (`MEDIUM`), and MCP config drift (`--diff`). | User read access |
+| **Linux / Windows** | Static scanner on `SKILL.md` and `.md`/`.mdc` agent rules | Scans skill/rule files across user & workspace agent directories. | Hidden Unicode tag smuggling (`CRITICAL`), prompt injection (`HIGH`), pipe-to-shell RCE (`HIGH`), credential exfiltration (`HIGH`), and skill tampering (`--diff`). | User read access |
+| **Linux / Windows** | `skillspector scan <dir> --no-llm --format json` (optional) | Runs NVIDIA SkillSpector offline when installed (`run_external_scanners: true`). | Deep AST/YARA prompt injection, tool poisoning, and supply-chain skill findings. | `skillspector` on `PATH` |
+| **Linux / Windows** | `snyk-agent-scan --json` / `mcp-scan --json` (optional) | Runs Snyk Agent Scan (legacy `mcp-scan`) when installed (`run_external_scanners: true`). | MCP tool poisoning, cross-origin shadowing, and toxic flows in local agent configs. | `snyk-agent-scan` on `PATH` |
+
+---
+
+## 13. Coverage Summary
+
+With all 14 modules implemented, **Vision v0.2** covers the full **100% local** security posture, exposure, crypto/PQC, database, AI/MCP/skill, workstation hardening, and opt-in AppSec surface across Linux and Windows without agents or databases. Items intentionally outside local scope (Fleet Mode multi-host dashboard, CISA KEV lookup, external `nmap` probes, `Diun` registry checks, and native Matrix/Telegram/SMTP connectors) are tracked in [ROADMAP.md](ROADMAP.md).
