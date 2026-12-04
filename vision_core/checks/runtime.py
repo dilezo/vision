@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
+import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -220,11 +222,58 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
     return findings, " + ".join(tools), meta
 
 
+def _check_macos_runtime() -> tuple[list[Finding], str, dict]:
+    findings: list[Finding] = []
+    tools: list[str] = []
+    meta: dict = {}
+
+    xp_paths = [
+        Path("/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"),
+        Path("/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"),
+    ]
+    xp_found = False
+    for xp in xp_paths:
+        if xp.is_file():
+            xp_found = True
+            tools.append("XProtect")
+            try:
+                pdata = plistlib.loads(xp.read_bytes())
+                ver = str(pdata.get("CFBundleShortVersionString") or pdata.get("CFBundleVersion") or "present")
+                meta["xprotect_version"] = ver
+            except (OSError, plistlib.InvalidFileException):
+                meta["xprotect_version"] = "present"
+            break
+
+    if not xp_found:
+        findings.append(
+            Finding(
+                id="runtime:macos:xprotect-missing",
+                category="runtime",
+                severity=Severity.MEDIUM,
+                title="XProtect bundle not found in standard macOS paths",
+                detail="Unable to locate XProtect Info.plist to verify built-in malware definitions.",
+                remediation="Run softwareupdate --background-critical or verify macOS security data updates.",
+                source="XProtect",
+            )
+        )
+
+    if which("launchctl"):
+        tools.append("launchctl")
+        res = run_cmd(["launchctl", "list"], timeout=10)
+        if res.returncode == 0 and res.stdout:
+            lines = [ln for ln in res.stdout.splitlines()[1:] if ln.strip()]
+            meta["launchctl_count"] = len(lines)
+
+    return findings, " + ".join(tools) or "macos-proc", meta
+
+
 def run_check(config: dict) -> CheckResult:
     """Check service health, endpoint protection / IDS, and authentication failure spikes."""
     _ = config
     if os.name == "nt":
         findings, tool_used, meta = _check_windows_runtime()
+    elif sys.platform == "darwin":
+        findings, tool_used, meta = _check_macos_runtime()
     else:
         findings, tool_used, meta = _check_linux_runtime()
 

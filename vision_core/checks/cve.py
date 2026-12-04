@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections import Counter
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -62,11 +63,12 @@ def _list_docker_images() -> list[str]:
 def run_check(config: dict) -> CheckResult:
     """Run Trivy on running Docker images and/or rootfs when installed."""
     if not which("trivy"):
-        install_hint = (
-            "winget install AquaSecurity.Trivy"
-            if os.name == "nt"
-            else "Install trivy from https://trivy.dev"
-        )
+        if os.name == "nt":
+            install_hint = "winget install AquaSecurity.Trivy"
+        elif sys.platform == "darwin":
+            install_hint = "brew install trivy"
+        else:
+            install_hint = "Install trivy from https://trivy.dev"
         return CheckResult(
             name="cve",
             category="cve",
@@ -108,7 +110,7 @@ def run_check(config: dict) -> CheckResult:
             if res.returncode == 0:
                 findings.extend(_parse_trivy_results(res.stdout, image))
 
-    if scan_rootfs and os.name != "nt":
+    if scan_rootfs and sys.platform.startswith("linux"):
         args = ["trivy", "rootfs", "--quiet", "--format", "json", "--severity", severities]
         if ignore_unfixed:
             args.append("--ignore-unfixed")

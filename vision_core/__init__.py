@@ -1,3 +1,3 @@
-"""Vision — Lightweight security & exposure supervision (Linux & Windows)."""
+"""Vision — Lightweight security & exposure supervision (Linux, Windows & macOS)."""
 
 __version__ = "0.2.0"

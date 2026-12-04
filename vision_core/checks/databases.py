@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -139,6 +140,18 @@ def _scan_exposed_db_ports() -> list[tuple[int, str]]:
                             addr_clean = addr.strip("[]")
                             if pstr.isdigit() and int(pstr) in _DB_PORTS and addr_clean in {"0.0.0.0", "::", "*"}:
                                 exposed[int(pstr)] = f"pid:{parts[-1]}"
+    elif sys.platform == "darwin" and which("lsof"):
+        res = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=12)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.search(r"\bTCP\s+(\S+)\s+\(LISTEN\)$", line.strip(), re.IGNORECASE)
+                if m and ":" in m.group(1):
+                    addr, pstr = m.group(1).rsplit(":", 1)
+                    addr_clean = addr.strip("[]")
+                    if pstr.isdigit() and int(pstr) in _DB_PORTS and addr_clean in {"0.0.0.0", "::", "*"}:
+                        parts = line.split()
+                        proc = f"{parts[0]} (pid:{parts[1]})" if len(parts) >= 2 else "local"
+                        exposed[int(pstr)] = proc
     else:
         if which("ss"):
             res = run_cmd(["ss", "-H", "-tulpn"], timeout=12)
@@ -158,7 +171,7 @@ def _scan_exposed_db_ports() -> list[tuple[int, str]]:
 
 def _check_linux_db_configs() -> list[Finding]:
     findings: list[Finding] = []
-    if os.name == "nt":
+    if not sys.platform.startswith("linux"):
         return findings
 
     # 1. Redis config (read-only)

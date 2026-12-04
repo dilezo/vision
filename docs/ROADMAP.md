@@ -6,7 +6,7 @@ This document tracks **Vision** capabilities, strictly separating:
 
 ---
 
-## 1. Implemented in v0.2 (100% Local, Linux & Windows)
+## 1. Implemented in v0.2 (100% Local, Linux, Windows & macOS)
 
 - **RAM / Swap, CPU Load, Inodes, OOM & RAID/ZFS/S.M.A.R.T.** ([storage.py](../vision_core/checks/storage.py)): `GlobalMemoryStatusEx` on Windows; `/proc/meminfo`, `os.statvfs("/")`, `os.getloadavg()`, OOM killer log scan (`journalctl`/`dmesg`), `/proc/mdstat`, `zpool status -x`, `smartctl -H` on Linux; `Get-PhysicalDisk` on Windows.
 - **NTP Time Sync & OS End-Of-Life (EOL)** ([system.py](../vision_core/checks/system.py)): `timedatectl` / `chronyc` on Linux, `w32tm /query /status` on Windows, plus built-in local EOL lookup (`/etc/os-release` & Windows build).
@@ -16,7 +16,7 @@ This document tracks **Vision** capabilities, strictly separating:
 - **Databases (Zero Credentials)** ([databases.py](../vision_core/checks/databases.py)): local & Docker DB engine detection + EOL checks (PostgreSQL, MariaDB, MySQL, Redis, MongoDB), `CRITICAL` alert on exposed DB ports (`0.0.0.0`/`::`), read-only config hardening (`redis.conf`, `pg_hba.conf`, `mysqld.cnf`).
 - **AppSec (Opt-In + `--sast`)** ([appsec.py](../vision_core/checks/appsec.py)): SCA (`osv-scanner` / `trivy fs`), Secrets (`gitleaks`), IaC/Docker (`trivy config` / `hadolint`), and on-demand SAST (`semgrep` via `--sast`).
 - **AI Runtimes, MCP Servers & Skill Scanner** ([ai.py](../vision_core/checks/ai.py)): local AI CLI inventory, exposed inference ports (`11434`, `1234`, `8188`), MCP JSON security audit (hardcoded secrets, plaintext HTTP, shell wrappers, baseline diff), built-in static scanning of agent `SKILL.md`/`.mdc` files (hidden Unicode smuggling, prompt injection, pipe-to-shell RCE, credential exfiltration), and optional wrappers for NVIDIA `skillspector` (`--no-llm`) and `snyk-agent-scan` / `mcp-scan`.
-- **OS & Workstation Hardening** ([hardening.py](../vision_core/checks/hardening.py)): file permissions, `sysctl`, LUKS (`lsblk`), Secure Boot (`mokutil`), optional `lynis` on Linux; UAC, RDP/NLA, SMBv1, LSA `RunAsPPL`, UEFI Secure Boot, HVCI (Memory Integrity), and BitLocker (`manage-bde`) on Windows.
+- **OS & Workstation Hardening** ([hardening.py](../vision_core/checks/hardening.py)): file permissions, `sysctl`, LUKS (`lsblk`), Secure Boot (`mokutil`), optional `lynis` on Linux; UAC, RDP/NLA, SMBv1, LSA `RunAsPPL`, UEFI Secure Boot, HVCI (Memory Integrity), and BitLocker (`manage-bde`) on Windows; FileVault (`fdesetup`), SIP (`csrutil`), and Gatekeeper (`spctl`) on macOS.
 - **Startup Services & Persistence Baselines** ([persistence.py](../vision_core/checks/persistence.py)): deterministic SHA-256 baselines for startup services (`systemctl list-unit-files` / `winreg Services`), Run keys, scheduled tasks (`schtasks` / `cron.d` / user crons / systemd timers), admins/`sudo`, and SSH `authorized_keys`.
 - **Local Backups & Runtime** ([backups.py](../vision_core/checks/backups.py), [runtime.py](../vision_core/checks/runtime.py)): backup freshness, `systemctl --failed`, CrowdSec/Fail2ban, SSH brute-force logs, Defender status, Event 4625, stopped `Automatic` Windows services.
 - **Master-Detail HTML Dashboard & Local History** ([html.py](../vision_core/output/html.py), [history.py](../vision_core/history.py)): `Action Required` vs `Visibility` separation, `NOT INSTALLED` status with 1-sentence fixes, rotating `state/history.jsonl`.

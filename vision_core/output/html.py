@@ -253,6 +253,12 @@ def _render_updates_inventory(chk: CheckResult) -> str:
     if "pending_security" in meta:
         ps = int(meta["pending_security"])
         tiles.append(_metric_tile("Security Updates", str(ps), "#ff7a45" if ps else "#52c41a"))
+    if "macos_pending_updates" in meta:
+        mp = int(meta["macos_pending_updates"])
+        tiles.append(_metric_tile("macOS Updates", str(mp), "#ff7a45" if mp else "#52c41a"))
+    if "brew_outdated_count" in meta:
+        bc = int(meta["brew_outdated_count"])
+        tiles.append(_metric_tile("Homebrew Outdated", str(bc), "#36cfc9" if bc else "#52c41a"))
 
     tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
     hotfixes = meta.get("recent_hotfixes", []) or []
@@ -341,6 +347,15 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
     if "luks_detected" in meta:
         lk = bool(meta["luks_detected"])
         tiles.append(_metric_tile("LUKS Encryption", "Detected" if lk else "Not detected", "#52c41a" if lk else "#8b949e"))
+    if "filevault_enabled" in meta:
+        fv = bool(meta["filevault_enabled"])
+        tiles.append(_metric_tile("FileVault", "On" if fv else "Off", "#52c41a" if fv else "#ff7a45"))
+    if "sip_enabled" in meta:
+        sip = bool(meta["sip_enabled"])
+        tiles.append(_metric_tile("SIP", "Enabled" if sip else "DISABLED", "#52c41a" if sip else "#ff4d4f"))
+    if "gatekeeper_enabled" in meta:
+        gk = bool(meta["gatekeeper_enabled"])
+        tiles.append(_metric_tile("Gatekeeper", "Enabled" if gk else "Disabled", "#52c41a" if gk else "#ff7a45"))
     for k, v in (meta.get("sysctls") or {}).items():
         tiles.append(_metric_tile(k, str(v)))
     if "lynis_hardening_index" in meta:
@@ -371,6 +386,10 @@ def _render_runtime_inventory(chk: CheckResult) -> str:
     if "ssh_failures_recent" in meta:
         sf = int(meta["ssh_failures_recent"])
         tiles.append(_metric_tile("SSH Failures (24h)", str(sf), "#faad14" if sf >= 50 else "#52c41a"))
+    if "xprotect_version" in meta:
+        tiles.append(_metric_tile("XProtect", str(meta["xprotect_version"]), "#52c41a"))
+    if "launchctl_count" in meta:
+        tiles.append(_metric_tile("launchctl Services", str(meta["launchctl_count"])))
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
 
 

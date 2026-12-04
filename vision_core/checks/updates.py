@@ -1,4 +1,4 @@
-"""Pending OS and package updates check for Linux (apt/dnf/apk) and Windows."""
+"""Pending OS and package updates check for Linux (apt/dnf/apk), Windows, and macOS."""
 
 from __future__ import annotations
 
@@ -229,21 +229,77 @@ def _check_windows_reboot() -> tuple[bool, str, list[str]]:
     return bool(reasons), ", ".join(reasons), notes
 
 
+def _check_macos_updates() -> tuple[list[Finding], str, bool, dict, bool, str]:
+    findings: list[Finding] = []
+    meta: dict = {}
+    tools: list[str] = []
+    reboot_required = False
+    reboot_detail = ""
+
+    if which("softwareupdate"):
+        tools.append("softwareupdate")
+        res = run_cmd(["softwareupdate", "-l", "--no-scan"], timeout=15)
+        if not res.not_found and not res.timed_out:
+            pending_labels = [
+                ln.strip()
+                for ln in (res.stdout + "\n" + res.stderr).splitlines()
+                if ln.strip().startswith("* Label:") or ln.strip().startswith("Title:")
+            ]
+            meta["macos_pending_updates"] = len(pending_labels)
+            if pending_labels:
+                findings.append(
+                    Finding(
+                        id="updates:macos:softwareupdate",
+                        category="updates",
+                        severity=Severity.HIGH,
+                        title=f"{len(pending_labels)} pending macOS Software Update(s)",
+                        detail="\n".join(pending_labels[:6]),
+                        remediation="Install pending macOS updates via System Settings or softwareupdate -i -a.",
+                        source="softwareupdate",
+                    )
+                )
+            if "restart" in (res.stdout + "\n" + res.stderr).lower() and pending_labels:
+                reboot_required = True
+                reboot_detail = "Pending macOS update requires a system restart."
+
+    if which("brew"):
+        tools.append("brew")
+        bres = run_cmd(["brew", "outdated", "--quiet"], timeout=20)
+        if not bres.not_found and not bres.timed_out and bres.returncode == 0:
+            outdated = [ln.strip() for ln in bres.stdout.splitlines() if ln.strip()]
+            meta["brew_outdated_count"] = len(outdated)
+            if outdated:
+                findings.append(
+                    Finding(
+                        id="updates:brew:outdated",
+                        category="updates",
+                        severity=Severity.LOW,
+                        title=f"{len(outdated)} Homebrew package(s) pending upgrade",
+                        detail=", ".join(outdated[:12]),
+                        remediation="Run brew upgrade to update outdated Homebrew packages.",
+                        source="brew outdated",
+                    )
+                )
+
+    return findings, " + ".join(tools) or "none", bool(tools), meta, reboot_required, reboot_detail
+
+
 def run_check(config: dict) -> CheckResult:
     """Check pending OS updates, package upgrades, and pending reboot flags."""
     upd_cfg = config.get("updates", {})
-    if os.name == "nt":
-        findings, tool_used, available, meta = _check_windows_updates(upd_cfg)
-    else:
-        findings, tool_used, available, meta = _check_linux_updates()
-
     reboot_required = False
     reboot_detail = ""
     reg_notes: list[str] = []
+
     if os.name == "nt":
+        findings, tool_used, available, meta = _check_windows_updates(upd_cfg)
         reboot_required, reboot_detail, reg_notes = _check_windows_reboot()
-    elif sys.platform.startswith("linux"):
-        reboot_required, reboot_detail = _check_linux_reboot()
+    elif sys.platform == "darwin":
+        findings, tool_used, available, meta, reboot_required, reboot_detail = _check_macos_updates()
+    else:
+        findings, tool_used, available, meta = _check_linux_updates()
+        if sys.platform.startswith("linux"):
+            reboot_required, reboot_detail = _check_linux_reboot()
 
     meta["reboot_required"] = reboot_required
     if reboot_required:

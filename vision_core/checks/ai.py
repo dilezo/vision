@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
@@ -97,6 +98,16 @@ def _scan_exposed_ai_ports() -> tuple[list[int], list[Finding]]:
                             addr, pstr = ep.rsplit(":", 1)
                             if pstr.isdigit() and int(pstr) in _AI_PORTS and addr.strip("[]") in {"0.0.0.0", "::", "*"}:
                                 exposed[int(pstr)] = f"pid:{parts[-1]}"
+    elif sys.platform == "darwin" and which("lsof"):
+        res = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=12)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.search(r"\bTCP\s+(\S+)\s+\(LISTEN\)$", line.strip(), re.IGNORECASE)
+                if m and ":" in m.group(1):
+                    addr, pstr = m.group(1).rsplit(":", 1)
+                    if pstr.isdigit() and int(pstr) in _AI_PORTS and addr.strip("[]") in {"0.0.0.0", "::", "*"}:
+                        parts = line.split()
+                        exposed[int(pstr)] = f"{parts[0]} (pid:{parts[1]})" if len(parts) >= 2 else "local"
     elif which("ss"):
         res = run_cmd(["ss", "-H", "-tulpn"], timeout=12)
         if res.returncode == 0:
@@ -152,6 +163,7 @@ def _audit_mcp_configs(extra_paths: list[str]) -> tuple[list[dict], list[Finding
             home / ".claude.json",
             home / ".claude" / "settings.json",
             home / ".config" / "Claude" / "claude_desktop_config.json",
+            home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
             home / ".gemini" / "antigravity" / "mcp_config.json",
             home / ".gemini" / "settings.json",
         ])

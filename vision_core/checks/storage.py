@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -269,8 +270,134 @@ def _check_windows_disks() -> tuple[list[Finding], list[str], dict]:
     return findings, tools, meta
 
 
+def _parse_macos_vm_stat(vm_out: str, total_bytes: int) -> dict | None:
+    """Parse macOS vm_stat output and hw.memsize into memory utilization metrics."""
+    if total_bytes <= 0 or not vm_out:
+        return None
+    ps_match = re.search(r"page size of (\d+) bytes", vm_out, re.IGNORECASE)
+    page_size = int(ps_match.group(1)) if ps_match else 16384
+
+    pages: dict[str, int] = {}
+    for line in vm_out.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        num_str = v.strip().rstrip(".")
+        if num_str.isdigit():
+            pages[k.strip().lower()] = int(num_str)
+
+    free_pages = pages.get("pages free", 0) + pages.get("pages inactive", 0) + pages.get("pages speculative", 0)
+    avail_bytes = min(total_bytes, free_pages * page_size)
+    used_pct = round(((total_bytes - avail_bytes) / total_bytes) * 100.0, 1)
+    return {
+        "used_percent": max(0.0, min(100.0, used_pct)),
+        "total_gb": round(total_bytes / (1024**3), 1),
+        "avail_gb": round(avail_bytes / (1024**3), 1),
+    }
+
+
+def _macos_ram_stats() -> dict | None:
+    res_mem = run_cmd(["sysctl", "-n", "hw.memsize"], timeout=5)
+    res_vm = run_cmd(["vm_stat"], timeout=5)
+    if res_mem.returncode != 0 or res_vm.returncode != 0:
+        return None
+    try:
+        total_bytes = int(res_mem.stdout.strip())
+    except ValueError:
+        return None
+    return _parse_macos_vm_stat(res_vm.stdout, total_bytes)
+
+
+def _check_macos_storage(sys_cfg: dict) -> tuple[list[Finding], list[str], dict]:
+    findings: list[Finding] = []
+    tools: list[str] = ["vm_stat"]
+    meta: dict = {}
+
+    inode_warn = float(sys_cfg.get("inode_warn_percent", 85))
+    inode_crit = float(sys_cfg.get("inode_crit_percent", 95))
+
+    if hasattr(os, "statvfs"):
+        tools.append("statvfs")
+        try:
+            st = os.statvfs("/")
+            if st.f_files > 0:
+                used_inodes = st.f_files - st.f_ffree
+                inode_pct = round((used_inodes / st.f_files) * 100.0, 1)
+                meta["root_inode_percent"] = inode_pct
+                if inode_pct >= inode_crit:
+                    findings.append(
+                        Finding(
+                            id="storage:inode:root:crit",
+                            category="storage",
+                            severity=Severity.CRITICAL,
+                            title=f"Root inode usage critical ({inode_pct}%)",
+                            detail=f"Used {used_inodes}/{st.f_files} inodes on /.",
+                            remediation="Clean up directories containing massive numbers of small files.",
+                            source="os.statvfs",
+                        )
+                    )
+                elif inode_pct >= inode_warn:
+                    findings.append(
+                        Finding(
+                            id="storage:inode:root:warn",
+                            category="storage",
+                            severity=Severity.HIGH,
+                            title=f"Root inode usage high ({inode_pct}%)",
+                            detail=f"Used {used_inodes}/{st.f_files} inodes on /.",
+                            remediation="Identify directories with high small-file counts.",
+                            source="os.statvfs",
+                        )
+                    )
+        except OSError:
+            pass
+
+    if hasattr(os, "getloadavg"):
+        try:
+            l1, l5, l15 = os.getloadavg()
+            cpus = os.cpu_count() or 1
+            meta["load_avg"] = {"1m": round(l1, 2), "5m": round(l5, 2), "15m": round(l15, 2), "cpus": cpus}
+            if l15 > cpus * 1.5 and l15 > 2.0:
+                findings.append(
+                    Finding(
+                        id="storage:cpu:load-high",
+                        category="storage",
+                        severity=Severity.MEDIUM,
+                        title=f"Sustained high CPU load (15m={l15:.2f} for {cpus} vCPU)",
+                        detail=f"Load average: {l1:.2f} / {l5:.2f} / {l15:.2f}",
+                        remediation="Identify CPU-intensive processes with top or Activity Monitor.",
+                        source="getloadavg",
+                    )
+                )
+        except OSError:
+            pass
+
+    if which("diskutil"):
+        tools.append("diskutil")
+        dres = run_cmd(["diskutil", "info", "/"], timeout=10)
+        if dres.returncode == 0 and dres.stdout:
+            for line in dres.stdout.splitlines():
+                if "smart status:" in line.lower():
+                    smart_val = line.split(":", 1)[1].strip()
+                    meta["macos_smart_status"] = smart_val
+                    if "failing" in smart_val.lower():
+                        findings.append(
+                            Finding(
+                                id="storage:smart:macos-failing",
+                                category="storage",
+                                severity=Severity.CRITICAL,
+                                title=f"macOS root disk S.M.A.R.T. failure: {smart_val}",
+                                detail=line.strip(),
+                                remediation="Back up data immediately and replace the failing Apple SSD/drive.",
+                                source="diskutil",
+                            )
+                        )
+                    break
+
+    return findings, tools, meta
+
+
 def run_check(config: dict) -> CheckResult:
-    """Check local RAM/Swap pressure, Linux inodes/OOM, and local RAID/ZFS/Disk health."""
+    """Check local RAM/Swap pressure, Linux/macOS inodes, and local RAID/ZFS/Disk health."""
     sys_cfg = config.get("system", {})
     ram_warn = float(sys_cfg.get("ram_warn_percent", 90))
 
@@ -282,6 +409,9 @@ def run_check(config: dict) -> CheckResult:
         ram = _windows_ram_stats()
         tools.append("GlobalMemoryStatusEx")
         extra_findings, extra_tools, extra_meta = _check_windows_disks()
+    elif sys.platform == "darwin":
+        ram = _macos_ram_stats()
+        extra_findings, extra_tools, extra_meta = _check_macos_storage(sys_cfg)
     else:
         ram = _linux_ram_stats()
         extra_findings, extra_tools, extra_meta = _check_linux_storage(sys_cfg)

@@ -6,6 +6,7 @@ import csv
 import io
 import os
 import re
+import sys
 
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
@@ -122,6 +123,61 @@ def _scan_windows_sockets() -> tuple[list[dict], str, bool]:
                 proc = f"{exe} (pid:{pid})" if exe else f"pid:{pid}"
                 listeners.append({"proto": "udp", "addr": parsed[0], "port": parsed[1], "proc": proc})
     return listeners, "netstat -ano", True
+
+
+def _parse_macos_lsof(output: str) -> list[dict]:
+    """Parse `lsof -nP -iTCP -sTCP:LISTEN` lines into listener dicts."""
+    listeners: list[dict] = []
+    for line in output.splitlines():
+        line_s = line.strip()
+        if not line_s or line_s.startswith("COMMAND"):
+            continue
+        m = re.search(r"\b(TCP|UDP)\s+(\S+)(?:\s+\(LISTEN\))?$", line_s, re.IGNORECASE)
+        if not m:
+            continue
+        proto = m.group(1).lower()
+        endpoint = m.group(2)
+        parsed = _split_host_port(endpoint)
+        if not parsed:
+            continue
+        parts = line_s.split()
+        cmd = parts[0] if len(parts) >= 2 else "local"
+        pid = parts[1] if len(parts) >= 2 and parts[1].isdigit() else "?"
+        listeners.append({"proto": proto, "addr": parsed[0], "port": parsed[1], "proc": f"{cmd} (pid:{pid})"})
+    return listeners
+
+
+def _scan_macos_sockets() -> tuple[list[dict], str, bool]:
+    if not which("lsof"):
+        return [], "lsof (missing)", False
+    res = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=12)
+    if res.returncode not in {0, 1} or not res.stdout.strip():
+        return [], "lsof", res.returncode == 0
+    return _parse_macos_lsof(res.stdout), "lsof", True
+
+
+def _check_macos_firewall() -> tuple[list[Finding], str, dict]:
+    findings: list[Finding] = []
+    meta: dict = {}
+    fw_bin = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+    if not os.path.exists(fw_bin):
+        return findings, "none", meta
+    res = run_cmd([fw_bin, "--getglobalstate"], timeout=8)
+    out = (res.stdout + res.stderr).strip()
+    meta["macos_firewall"] = out[:120]
+    if res.returncode == 0 and "disabled" in out.lower():
+        findings.append(
+            Finding(
+                id="network:firewall:macos-disabled",
+                category="network",
+                severity=Severity.HIGH,
+                title="macOS Application Firewall is disabled",
+                detail=out,
+                remediation="Enable the firewall in System Settings -> Network -> Firewall (or socketfilterfw --setglobalstate on).",
+                source="socketfilterfw",
+            )
+        )
+    return findings, "socketfilterfw", meta
 
 
 def _check_linux_firewall() -> tuple[list[Finding], str]:
@@ -257,6 +313,9 @@ def run_check(config: dict) -> CheckResult:
     if os.name == "nt":
         listeners, sock_tool, available = _scan_windows_sockets()
         fw_findings, fw_tool, fw_meta = _check_windows_firewall()
+    elif sys.platform == "darwin":
+        listeners, sock_tool, available = _scan_macos_sockets()
+        fw_findings, fw_tool, fw_meta = _check_macos_firewall()
     else:
         listeners, sock_tool, available = _scan_linux_sockets()
         fw_findings, fw_tool = _check_linux_firewall()
@@ -273,9 +332,11 @@ def run_check(config: dict) -> CheckResult:
     for (proto, port), item in sorted(seen_exposed.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         if port not in whitelist:
             unexpected.append(item)
-            # On Windows, standard RPC/NetBIOS/mDNS ports are flagged as MEDIUM to reduce noise vs Linux 0.0.0.0 services
-            is_win_ephemeral = os.name == "nt" and (port >= 49152 or port in {135, 139, 445, 5353, 5355})
-            sev = Severity.MEDIUM if is_win_ephemeral else Severity.HIGH
+            # On Windows/macOS, standard RPC/NetBIOS/mDNS/AirPlay/ephemeral ports are flagged as MEDIUM to reduce noise
+            is_ephemeral_desktop = (os.name == "nt" and (port >= 49152 or port in {135, 139, 445, 5353, 5355})) or (
+                sys.platform == "darwin" and (port >= 49152 or port in {5000, 5353, 7000})
+            )
+            sev = Severity.MEDIUM if is_ephemeral_desktop else Severity.HIGH
             findings.append(
                 Finding(
                     id=f"network:port:{proto}:{port}",

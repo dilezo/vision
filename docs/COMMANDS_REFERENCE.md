@@ -12,6 +12,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `timedatectl show -p NTPSynchronized --value` / `chronyc tracking` | Checks whether system clock is NTP-synchronized. | Clock drift (breaks TLS, TOTP, Kerberos, and log correlation). | Standard user |
 | **Windows** | `w32tm /query /status` | Reads Windows Time sync source (`Local CMOS Clock` vs NTP). | Unsynchronized local clock. | Standard user |
 | **Linux / Windows** | `/etc/os-release` / `sys.getwindowsversion().build` | Compares distro version or Windows build against built-in EOL table. | End-Of-Life OS releases no longer receiving security patches. | Standard user |
+| **macOS** | `sw_vers -productVersion` + `pgrep -x timed` | Checks macOS version against built-in EOL table and verifies the `timed` NTP daemon. | End-Of-Life macOS releases and stopped system clock sync. | Standard user |
 
 ---
 
@@ -27,6 +28,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `os.getloadavg()` + `os.cpu_count()` | Compares 1m/5m/15m load averages against vCPU count. | CPU runaway or cryptomining (`15m load > 1.5 * vCPU`). | Standard user |
 | **Linux** | `smartctl --scan-open` + `smartctl -H <dev>` | Runs S.M.A.R.T. health check on local physical disks. | Imminent disk hardware failure (`FAILED` -> `CRITICAL`). | `smartmontools` + `sudo` / `root` |
 | **Windows** | `Get-PhysicalDisk \| Select-Object FriendlyName, HealthStatus, OperationalStatus \| ConvertTo-Json` | Queries Windows physical disk health via PowerShell. | Unhealthy physical drives (`CRITICAL`). | PowerShell / CIM |
+| **macOS** | `sysctl -n hw.memsize`, `vm_stat`, `os.statvfs("/")`, `os.getloadavg()`, `diskutil info /` | Measures macOS memory pressure, root inodes, CPU load, and Apple SSD S.M.A.R.T. status. | High RAM usage, inode exhaustion, sustained CPU load, or failing S.M.A.R.T. status. | Standard user |
 
 ---
 
@@ -41,6 +43,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Windows** | `winget upgrade --accept-source-agreements --disable-interactivity` | Lists third-party/user apps with pending `winget` upgrades. | Outdated applications on workstations/servers. | `winget` available |
 | **Linux** | `/var/run/reboot-required` & `.pkgs` | Checks the kernel/OS pending reboot flag and triggering packages. | Pending system reboot (`MEDIUM`). | Standard user |
 | **Windows** | `winreg` (`RebootRequired`, `RebootPending`, `PendingFileRenameOperations`) | Queries the 3 standard Windows Update / CBS pending reboot keys. | Pending system reboot (`MEDIUM`). | Standard user |
+| **macOS** | `softwareupdate -l --no-scan` + `brew outdated --quiet` | Inspects cached macOS Software Updates (incl. restart flags) and outdated Homebrew formulae. | Pending macOS updates, required reboots, and outdated Homebrew packages (`LOW`). | Standard user |
 
 ---
 
@@ -53,6 +56,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `ufw status` / `firewall-cmd --state` / `nft list ruleset` | Checks whether the host firewall is active and non-empty. | Disabled firewall or empty `nftables` ruleset. | `sudo` on some distros |
 | **Windows** | `netsh advfirewall show allprofiles state` | Checks `ON`/`OFF` state across Domain, Private, and Public profiles. | Disabled Windows Firewall profiles. | Standard user |
 | **Windows** | `Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True` | Counts active inbound `Allow` firewall rules. | Rule sprawl (> `150` inbound Allow rules). | PowerShell / CIM |
+| **macOS** | `lsof -nP -iTCP -sTCP:LISTEN` + `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate` | Lists listening TCP sockets and checks macOS Application Firewall global state. | Unexpected exposed ports (`0.0.0.0`/`::`/`*`) and disabled firewall. | Standard user |
 
 ---
 
@@ -98,6 +102,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `lynis audit system --quick --no-colors` (opt-in `run_lynis: true`) | Runs a quick Lynis system audit. | Overall Lynis hardening index. | `lynis` + `sudo` |
 | **Windows** | `winreg` (`EnableLUA`, `fDenyTSConnections`, `UserAuthentication`, `SMB1`, `RunAsPPL`, `UEFISecureBootEnabled`, `HypervisorEnforcedCodeIntegrity`) | Reads 7 core Windows security & hardware integrity registry keys in `HKLM`. | UAC, RDP without NLA, SMBv1, LSA Protection (`RunAsPPL`), UEFI Secure Boot, and HVCI (Memory Integrity). | Standard user |
 | **Windows** | `manage-bde -status C:` | Queries BitLocker protection status on drive `C:`. | Drive encryption (`On` / `Off` / `Unknown (requires Admin)`). | Admin recommended |
+| **macOS** | `fdesetup status`, `csrutil status`, `spctl --status`, `os.stat()` (`/etc/sudoers`, `/etc/ssh/sshd_config`) | Checks FileVault disk encryption, System Integrity Protection (SIP), Gatekeeper, and sensitive permissions. | Disabled FileVault (`HIGH`), disabled SIP (`CRITICAL`), disabled Gatekeeper (`HIGH`), world-writable config files. | Standard user |
 
 ---
 
@@ -109,6 +114,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `systemctl list-unit-files --type=service --state=enabled --no-legend --plain` | Lists all systemd services enabled at boot + SHA-256 baseline. | Complete startup service inventory and boot additions (via `--diff`). | Standard user |
 | **Windows** | `winreg` (`HKLM\...\Run`, `HKCU\...\Run`), `net localgroup Administrators` / `Administrateurs`, `schtasks /Query /FO CSV /NH` | Sorted SHA-256 baselines for Run autoruns, local admins, and non-Microsoft scheduled tasks. | New autoruns, admin privilege escalation, or suspicious scheduled tasks (via `--diff`). | Standard user |
 | **Windows** | `winreg` (`HKLM\SYSTEM\CurrentControlSet\Services`, `Start=2`, Win32 services) | Inventories all auto-start Win32 services and tags 3rd-party vs OS binaries via `ImagePath`. | Full startup services inventory + new service detection (via `--diff`). | Standard user |
+| **macOS** | `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`, `dscl . -read /Groups/admin`, `~/.ssh/authorized_keys`, `crontab -l` | Inventories launchd `.plist` startup items (tagging non-`com.apple.*` third-party items), local admins, SSH keys, and user crons. | New persistence items or admin privilege additions (via `--diff`). | Standard user |
 
 ---
 
@@ -123,6 +129,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Windows** | `Get-MpComputerStatus` (PowerShell) | Reads `RealTimeProtectionEnabled` and `AntivirusSignatureAge`. | Disabled Defender or stale signatures (> 7 days). | Standard user |
 | **Windows** | `Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since}` | Counts failed logons over the last 24h. | RDP/SMB/local brute-force spikes (threshold `≥ 20`). | Administrator / `SYSTEM` |
 | **Windows** | `Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State!='Running'"` | Lists non-delayed Automatic services that are stopped (excluding known transient ones). | Unexpectedly stopped Windows services. | PowerShell / CIM |
+| **macOS** | `plistlib` (`XProtect.bundle/Contents/Info.plist`) + `launchctl list` | Reads local XProtect signature version and counts active launchd jobs. | Missing XProtect bundle (`MEDIUM`) and launchd runtime visibility. | Standard user |
 
 ---
 

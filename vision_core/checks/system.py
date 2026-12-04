@@ -21,6 +21,12 @@ _LINUX_EOL_DATES: dict[str, dict[str, str]] = {
     "almalinux": {"8": "2029-05-31", "9": "2032-05-31"},
 }
 
+_MACOS_EOL_DATES: dict[str, str] = {
+    "12": "2024-09-30",
+    "13": "2025-11-30",
+    "14": "2026-11-30",
+}
+
 
 def _check_os_eol() -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
@@ -54,6 +60,30 @@ def _check_os_eol() -> tuple[list[Finding], dict]:
                     source="sys.getwindowsversion",
                 )
             )
+        return findings, meta
+
+    if sys.platform == "darwin":
+        res = run_cmd(["sw_vers", "-productVersion"], timeout=5)
+        ver = res.stdout.strip() if res.returncode == 0 else platform.mac_ver()[0]
+        if ver:
+            meta["os_id"] = "macos"
+            meta["os_version_id"] = ver
+            major = ver.split(".", 1)[0]
+            eol_str = _MACOS_EOL_DATES.get(major)
+            if eol_str:
+                meta["os_eol_date"] = eol_str
+                if today > date.fromisoformat(eol_str):
+                    findings.append(
+                        Finding(
+                            id="system:os:eol",
+                            category="system",
+                            severity=Severity.HIGH,
+                            title=f"macOS {ver} reached End-Of-Life on {eol_str}",
+                            detail="This macOS release no longer receives Apple security updates.",
+                            remediation="Upgrade macOS to a supported release via System Settings -> Software Update.",
+                            source="sw_vers",
+                        )
+                    )
         return findings, meta
 
     os_release = Path("/etc/os-release")
@@ -110,6 +140,27 @@ def _check_ntp_sync() -> tuple[list[Finding], str, dict]:
                     )
                 )
             return findings, "w32tm", meta
+        return findings, "none", meta
+
+    if sys.platform == "darwin":
+        res = run_cmd(["pgrep", "-x", "timed"], timeout=5)
+        if res.returncode == 0:
+            meta["ntp_synchronized"] = True
+            return findings, "timed", meta
+        if not res.not_found:
+            meta["ntp_synchronized"] = False
+            findings.append(
+                Finding(
+                    id="system:ntp:macos-timed-stopped",
+                    category="system",
+                    severity=Severity.MEDIUM,
+                    title="macOS time sync daemon (timed) is not running",
+                    detail="pgrep -x timed did not find an active time synchronization daemon.",
+                    remediation="Enable 'Set time and date automatically' in System Settings -> General -> Date & Time.",
+                    source="pgrep",
+                )
+            )
+            return findings, "pgrep", meta
         return findings, "none", meta
 
     if which("timedatectl"):
@@ -216,7 +267,12 @@ def run_check(config: dict) -> CheckResult:
 
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     disk_summary = ", ".join(f"{d['mount']} {d['used_percent']}%" for d in disks[:3]) or "n/a"
-    summary = f"{platform.system()} {platform.release()} | Disks: {disk_summary}"
+    if sys.platform == "darwin":
+        mac_ver = eol_meta.get("os_version_id") or platform.mac_ver()[0] or platform.release()
+        os_label = f"macOS {mac_ver}"
+    else:
+        os_label = f"{platform.system()} {platform.release()}"
+    summary = f"{os_label} | Disks: {disk_summary}"
     tool_used = "stdlib (platform, shutil)" + (f" + {ntp_tool}" if ntp_tool != "none" else "")
 
     return CheckResult(

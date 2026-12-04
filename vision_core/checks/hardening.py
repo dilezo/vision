@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -280,11 +281,101 @@ def _check_windows_hardening() -> tuple[list[Finding], str, dict]:
     return findings, " + ".join(tools_list), meta
 
 
+def _check_macos_hardening() -> tuple[list[Finding], str, dict]:
+    findings: list[Finding] = []
+    tools: list[str] = ["stat"]
+    meta: dict = {}
+
+    if which("fdesetup"):
+        tools.append("fdesetup")
+        res = run_cmd(["fdesetup", "status"], timeout=10)
+        out = (res.stdout + " " + res.stderr).lower()
+        if "filevault is off" in out:
+            meta["filevault_enabled"] = False
+            findings.append(
+                Finding(
+                    id="hardening:macos:filevault-off",
+                    category="hardening",
+                    severity=Severity.HIGH,
+                    title="FileVault disk encryption is disabled",
+                    detail=(res.stdout or res.stderr).strip(),
+                    remediation="Enable FileVault in System Settings -> Privacy & Security -> FileVault.",
+                    source="fdesetup",
+                )
+            )
+        elif "filevault is on" in out:
+            meta["filevault_enabled"] = True
+
+    if which("csrutil"):
+        tools.append("csrutil")
+        res = run_cmd(["csrutil", "status"], timeout=10)
+        out = (res.stdout + " " + res.stderr).lower()
+        if "disabled" in out:
+            meta["sip_enabled"] = False
+            findings.append(
+                Finding(
+                    id="hardening:macos:sip-disabled",
+                    category="hardening",
+                    severity=Severity.CRITICAL,
+                    title="System Integrity Protection (SIP) is disabled",
+                    detail=(res.stdout or res.stderr).strip(),
+                    remediation="Boot into macOS Recovery and run csrutil enable to restore System Integrity Protection.",
+                    source="csrutil",
+                )
+            )
+        elif "enabled" in out:
+            meta["sip_enabled"] = True
+
+    if which("spctl"):
+        tools.append("spctl")
+        res = run_cmd(["spctl", "--status"], timeout=10)
+        out = (res.stdout + " " + res.stderr).lower()
+        if "assessments disabled" in out:
+            meta["gatekeeper_enabled"] = False
+            findings.append(
+                Finding(
+                    id="hardening:macos:gatekeeper-disabled",
+                    category="hardening",
+                    severity=Severity.HIGH,
+                    title="macOS Gatekeeper is disabled",
+                    detail=(res.stdout or res.stderr).strip(),
+                    remediation="Enable Gatekeeper with sudo spctl --master-enable or in System Settings -> Privacy & Security.",
+                    source="spctl",
+                )
+            )
+        elif "assessments enabled" in out:
+            meta["gatekeeper_enabled"] = True
+
+    for path_str in ("/etc/ssh/sshd_config", "/etc/sudoers"):
+        p = Path(path_str)
+        if p.exists():
+            try:
+                mode = stat.S_IMODE(p.stat().st_mode)
+                if mode & 0o002:
+                    findings.append(
+                        Finding(
+                            id=f"hardening:macos:perm:{p.name}",
+                            category="hardening",
+                            severity=Severity.HIGH,
+                            title=f"{path_str} is world-writable ({oct(mode)})",
+                            detail=f"Permissions {oct(mode)} allow unprivileged modifications.",
+                            remediation=f"Restrict permissions on {path_str} (chmod 600 or 440).",
+                            source=path_str,
+                        )
+                    )
+            except OSError:
+                pass
+
+    return findings, " + ".join(tools), meta
+
+
 def run_check(config: dict) -> CheckResult:
     """Audit baseline local OS hardening settings."""
     h_cfg = config.get("hardening", {})
     if os.name == "nt":
         findings, tool_used, meta = _check_windows_hardening()
+    elif sys.platform == "darwin":
+        findings, tool_used, meta = _check_macos_hardening()
     else:
         findings, tool_used, meta = _check_linux_hardening(h_cfg)
 

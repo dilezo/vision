@@ -446,7 +446,7 @@ def _check_openssh_version() -> tuple[list[Finding], str | None, dict]:
                     severity=Severity.MEDIUM,
                     title=f"OpenSSH {maj}.{min_v} is outdated (< 9.8)",
                     detail=raw,
-                    remediation="Update OpenSSH (Linux: apt/dnf upgrade; Windows: winget install Microsoft.OpenSSH.Beta or Windows Update) for recent security fixes and PQC support.",
+                    remediation="Update OpenSSH (Linux: apt/dnf upgrade; macOS: brew install openssh; Windows: winget install Microsoft.OpenSSH.Beta or Windows Update) for recent security fixes and PQC support.",
                     source="ssh -V",
                 )
             )

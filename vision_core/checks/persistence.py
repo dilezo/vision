@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import os
+import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -349,6 +350,117 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
     return findings, "winreg + net localgroup + schtasks", meta
 
 
+def _check_macos_persistence() -> tuple[list[Finding], str, dict]:
+    findings: list[Finding] = []
+    meta: dict = {}
+    tools: list[str] = ["launchd-plists"]
+
+    # 1. LaunchDaemons & LaunchAgents (.plist)
+    plist_dirs = [Path("/Library/LaunchDaemons"), Path("/Library/LaunchAgents")]
+    try:
+        plist_dirs.append(Path.home() / "Library" / "LaunchAgents")
+    except RuntimeError:
+        pass
+
+    launch_items: list[dict] = []
+    launch_hash_inputs: list[str] = []
+    for d in plist_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for p in sorted(d.glob("*.plist")):
+                is_third_party = not p.name.startswith("com.apple.")
+                launch_items.append({
+                    "name": p.name,
+                    "detail": str(d),
+                    "third_party": is_third_party,
+                })
+                launch_hash_inputs.append(f"{d}:{p.name}")
+        except OSError:
+            pass
+
+    if launch_items:
+        launch_items.sort(key=lambda item: item["name"].lower())
+        svc_digest = _short_hash(launch_hash_inputs)
+        tp_count = sum(1 for item in launch_items if item["third_party"])
+        meta["startup_services"] = launch_items
+        meta["startup_services_count"] = len(launch_items)
+        meta["third_party_startup_services_count"] = tp_count
+        findings.append(
+            Finding(
+                id=f"persistence:macos:launch-items:{svc_digest}",
+                category="persistence",
+                severity=Severity.INFO,
+                title=f"macOS LaunchDaemons/Agents baseline ({len(launch_items)} total, {tp_count} third-party, hash {svc_digest})",
+                detail=", ".join(item["name"] for item in launch_items if item["third_party"])[:200] or "No third-party items",
+                remediation="Any newly added LaunchDaemon or LaunchAgent will appear in the diff.",
+                source="launchd-plists",
+            )
+        )
+
+    # 2. Local admin group membership
+    if which("dscl"):
+        tools.append("dscl")
+        res = run_cmd(["dscl", ".", "-read", "/Groups/admin", "GroupMembership"], timeout=8)
+        if res.returncode == 0 and "GroupMembership:" in res.stdout:
+            members = sorted(res.stdout.split("GroupMembership:", 1)[1].split())
+            if members:
+                a_digest = _short_hash(members)
+                findings.append(
+                    Finding(
+                        id=f"persistence:macos:admins:{a_digest}",
+                        category="persistence",
+                        severity=Severity.INFO,
+                        title=f"macOS admin group baseline ({len(members)}, hash {a_digest})",
+                        detail=", ".join(members),
+                        remediation="Verify any unexpected admin account reported in the diff.",
+                        source="dscl",
+                    )
+                )
+
+    # 3. Current user's SSH authorized_keys
+    try:
+        ak = Path.home() / ".ssh" / "authorized_keys"
+        if ak.is_file():
+            keys = [ln.strip() for ln in ak.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip() and not ln.startswith("#")]
+            if keys:
+                k_digest = _short_hash(keys)
+                findings.append(
+                    Finding(
+                        id=f"persistence:macos:ssh-keys:{k_digest}",
+                        category="persistence",
+                        severity=Severity.INFO,
+                        title=f"SSH authorized_keys baseline ({len(keys)} key(s), hash {k_digest})",
+                        detail=str(ak),
+                        remediation="Check diff alerts if an unexpected SSH key appears.",
+                        source="authorized_keys",
+                    )
+                )
+    except (RuntimeError, OSError):
+        pass
+
+    # 4. User crontab entries
+    if which("crontab"):
+        cres = run_cmd(["crontab", "-l"], timeout=5)
+        if cres.returncode == 0:
+            lines = [ln.strip() for ln in cres.stdout.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            if lines:
+                c_digest = _short_hash(lines)
+                findings.append(
+                    Finding(
+                        id=f"persistence:macos:user-crons:{c_digest}",
+                        category="persistence",
+                        severity=Severity.INFO,
+                        title=f"User crontab baseline ({len(lines)} entry(s), hash {c_digest})",
+                        detail="; ".join(lines[:5]),
+                        remediation="Inspect newly added user cron jobs reported in the diff.",
+                        source="crontab",
+                    )
+                )
+
+    return findings, " + ".join(tools), meta
+
+
 def run_check(config: dict) -> CheckResult:
     """Track local persistence and privilege baselines for diff detection."""
     if not config.get("persistence", {}).get("enabled", True):
@@ -365,6 +477,8 @@ def run_check(config: dict) -> CheckResult:
 
     if os.name == "nt":
         findings, tool_used, meta = _check_windows_persistence()
+    elif sys.platform == "darwin":
+        findings, tool_used, meta = _check_macos_persistence()
     else:
         findings, tool_used, meta = _check_linux_persistence()
 

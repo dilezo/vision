@@ -1,6 +1,6 @@
-# Vision — Lightweight Security & Exposure Supervision (Linux & Windows)
+# Vision — Lightweight Security & Exposure Supervision (Linux, Windows & macOS)
 
-**Vision** (`v0.2.0`) is a **100% local-first** security posture and exposure aggregator for **Linux** and **Windows** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
+**Vision** (`v0.2.0`) is a **100% local-first** security posture and exposure aggregator for **Linux**, **Windows**, and **macOS** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
 
 ## Philosophy: "Posture Snapshot + Diff"
 
@@ -41,6 +41,20 @@ Register a daily Windows Scheduled Task:
 
 ```powershell
 .\deploy\windows\register-task.ps1
+```
+
+### macOS
+
+```bash
+python3 vision.py --format all --diff
+open reports/vision-report.html
+```
+
+Install as a daily `launchd` LaunchAgent (`~/Library/LaunchAgents/com.vision.audit.plist`):
+
+```bash
+chmod +x deploy/macos/install.sh
+./deploy/macos/install.sh
 ```
 
 ## CLI Options
