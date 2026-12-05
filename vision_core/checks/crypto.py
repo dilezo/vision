@@ -294,6 +294,18 @@ def _check_ssh_local() -> tuple[list[Finding], str, dict | None]:
                         source="sshd_config",
                     )
                 )
+            if re.search(r"^\s*PermitEmptyPasswords\s+yes\b", content, re.MULTILINE | re.IGNORECASE):
+                findings.append(
+                    Finding(
+                        id="crypto:ssh:empty-passwords",
+                        category="crypto",
+                        severity=Severity.CRITICAL,
+                        title="SSH allows PermitEmptyPasswords yes",
+                        detail="/etc/ssh/sshd_config permits SSH logins with empty passwords.",
+                        remediation="Set PermitEmptyPasswords no in /etc/ssh/sshd_config and reload sshd.",
+                        source="sshd_config",
+                    )
+                )
             return findings, "sshd_config", ssh_pqc
         except OSError:
             pass

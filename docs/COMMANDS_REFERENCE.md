@@ -96,12 +96,13 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 
 | OS | Command / API Used | Purpose | What It Monitors | Privileges |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux** | `os.stat()` (`/etc/shadow`, `/etc/ssh/sshd_config`, `/etc/sudoers`) | Checks POSIX permission bits on sensitive files. | World-readable/writable security files. | Standard user |
+| **Linux** | `os.stat()` (`/etc/shadow`, `/etc/ssh/sshd_config`, `/etc/sudoers`, `/tmp`) + `/etc/shadow` | Checks POSIX permission bits (incl. `/tmp` sticky bit `1777`) and empty password hashes (when readable). | World-readable/writable security files, missing `/tmp` sticky bit, and empty password hashes (`CRITICAL`). | Standard user (`root` for `/etc/shadow`) |
+| **Linux** | `/etc/apt/apt.conf.d/20auto-upgrades` / `dnf-automatic.timer` | Checks whether unattended security updates are enabled. | Auto-patching visibility. | Standard user |
 | **Linux** | `/proc/sys/kernel/randomize_va_space`, `fs/protected_symlinks`, `net/ipv4/conf/all/accept_redirects` | Reads active kernel sysctl parameters directly. | Disabled ASLR, missing symlink protection, ICMP redirect acceptance. | Standard user |
 | **Linux** | `lsblk -no FSTYPE` + `mokutil --sb-state` | Checks for `crypto_luks` encrypted volumes and UEFI Secure Boot. | Disk encryption and boot integrity. | Standard user |
 | **Linux** | `lynis audit system --quick --no-colors` (opt-in `run_lynis: true`) | Runs a quick Lynis system audit. | Overall Lynis hardening index. | `lynis` + `sudo` |
 | **Windows** | `winreg` (`EnableLUA`, `fDenyTSConnections`, `UserAuthentication`, `SMB1`, `RunAsPPL`, `UEFISecureBootEnabled`, `HypervisorEnforcedCodeIntegrity`) | Reads 7 core Windows security & hardware integrity registry keys in `HKLM`. | UAC, RDP without NLA, SMBv1, LSA Protection (`RunAsPPL`), UEFI Secure Boot, and HVCI (Memory Integrity). | Standard user |
-| **Windows** | `manage-bde -status C:` | Queries BitLocker protection status on drive `C:`. | Drive encryption (`On` / `Off` / `Unknown (requires Admin)`). | Admin recommended |
+| **Windows** | `manage-bde -status C:` + `Get-LocalUser` | Queries BitLocker protection status and audits enabled local accounts (`Guest` / `PasswordRequired`). | Drive encryption, enabled `Guest` account (`HIGH`), and local accounts without password requirements (`HIGH`). | Admin recommended (`manage-bde`) |
 | **macOS** | `fdesetup status`, `csrutil status`, `spctl --status`, `os.stat()` (`/etc/sudoers`, `/etc/ssh/sshd_config`) | Checks FileVault disk encryption, System Integrity Protection (SIP), Gatekeeper, and sensitive permissions. | Disabled FileVault (`HIGH`), disabled SIP (`CRITICAL`), disabled Gatekeeper (`HIGH`), world-writable config files. | Standard user |
 
 ---
@@ -126,6 +127,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `systemctl --failed --no-legend --plain` | Lists failed systemd units. | Crashed or failed services. | Standard user |
 | **Linux** | `cscli decisions list -o json` / `fail2ban-client` | Detects local IDS presence and active CrowdSec bans. | Missing brute-force protection. | `cscli` / `fail2ban-client` |
 | **Linux** | `journalctl -u ssh -u sshd --since "24 hours ago"` / `/var/log/auth.log` | Counts `Failed password` / `Invalid user` lines. | SSH brute-force spikes (threshold `≥ 50`). | Log read access |
+| **Linux** | `systemctl is-active auditd` + `clamd` / `clamscan` | Checks whether `auditd` auditing and optional ClamAV are present/active. | Security audit daemon & AV visibility. | Standard user |
 | **Windows** | `Get-MpComputerStatus` (PowerShell) | Reads `RealTimeProtectionEnabled` and `AntivirusSignatureAge`. | Disabled Defender or stale signatures (> 7 days). | Standard user |
 | **Windows** | `Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since}` | Counts failed logons over the last 24h. | RDP/SMB/local brute-force spikes (threshold `≥ 20`). | Administrator / `SYSTEM` |
 | **Windows** | `Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State!='Running'"` | Lists non-delayed Automatic services that are stopped (excluding known transient ones). | Unexpectedly stopped Windows services. | PowerShell / CIM |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -104,6 +105,62 @@ def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
         mres = run_cmd(["mokutil", "--sb-state"], timeout=8)
         if mres.returncode == 0:
             meta["secure_boot_enabled"] = "secureboot enabled" in mres.stdout.lower()
+
+    # Sticky bit on /tmp
+    tmp_dir = Path("/tmp")
+    if tmp_dir.is_dir():
+        try:
+            tmp_mode = stat.S_IMODE(tmp_dir.stat().st_mode)
+            if not (tmp_mode & stat.S_ISVTX):
+                findings.append(
+                    Finding(
+                        id="hardening:linux:tmp-no-sticky",
+                        category="hardening",
+                        severity=Severity.MEDIUM,
+                        title="/tmp is missing the sticky bit (1777)",
+                        detail=f"Current permissions: {oct(tmp_mode)} (users may delete or rename others' temp files).",
+                        remediation="Run: sudo chmod 1777 /tmp",
+                        source="os.stat",
+                    )
+                )
+        except OSError:
+            pass
+
+    # Empty password accounts in /etc/shadow (only when readable, e.g., root)
+    if shadow.is_file():
+        try:
+            empty_pw_users: list[str] = []
+            for line in shadow.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":")
+                if len(parts) >= 2 and parts[1] == "" and parts[0] and parts[0] != "nobody":
+                    empty_pw_users.append(parts[0])
+            if empty_pw_users:
+                findings.append(
+                    Finding(
+                        id="hardening:linux:empty-passwords",
+                        category="hardening",
+                        severity=Severity.CRITICAL,
+                        title=f"Account(s) with empty password hash in /etc/shadow: {', '.join(empty_pw_users)}",
+                        detail="Accounts without password hashes can allow unauthenticated local login.",
+                        remediation="Lock or set strong passwords for accounts with empty hashes (sudo passwd -l <user>).",
+                        source="/etc/shadow",
+                    )
+                )
+        except OSError:
+            pass
+
+    # Automatic security updates visibility (unattended-upgrades / dnf-automatic)
+    auto_apt = Path("/etc/apt/apt.conf.d/20auto-upgrades")
+    if auto_apt.is_file():
+        try:
+            txt = auto_apt.read_text(encoding="utf-8", errors="replace")
+            meta["auto_updates_enabled"] = 'Unattended-Upgrade "1"' in txt
+        except OSError:
+            pass
+    elif which("dnf") and which("systemctl"):
+        dres = run_cmd(["systemctl", "is-enabled", "dnf-automatic.timer"], timeout=5)
+        if not dres.not_found:
+            meta["auto_updates_enabled"] = (dres.returncode == 0 and dres.stdout.strip().lower() == "enabled")
 
     return findings, " + ".join(tools), meta
 
@@ -277,6 +334,59 @@ def _check_windows_hardening() -> tuple[list[Finding], str, dict]:
             meta["bitlocker_c"] = "Unknown (requires Admin)"
     else:
         meta["bitlocker_c"] = "Unavailable"
+
+    # 8. Enabled Guest account or local users with PasswordRequired=False
+    ps_exe = which("powershell") or which("pwsh")
+    if ps_exe:
+        lu_cmd = (
+            "Get-LocalUser -ErrorAction Stop | Where-Object { $_.Enabled -eq $true } "
+            "| Select-Object Name, PasswordRequired, @{N='Sid';E={$_.SID.Value}} "
+            "| ConvertTo-Json -Compress"
+        )
+        lu_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", lu_cmd], timeout=12)
+        if lu_res.returncode == 0 and lu_res.stdout.strip():
+            try:
+                raw_u = json.loads(lu_res.stdout.strip())
+                users = raw_u if isinstance(raw_u, list) else [raw_u]
+                tools_list.append("Get-LocalUser")
+                guest_on = False
+                nopass_users: list[str] = []
+                for u in users:
+                    if not isinstance(u, dict):
+                        continue
+                    uname = str(u.get("Name") or "")
+                    sid = str(u.get("Sid") or "")
+                    if sid.endswith("-501") or uname.lower() in {"guest", "invité"}:
+                        guest_on = True
+                    if u.get("PasswordRequired") is False and not sid.endswith("-501"):
+                        nopass_users.append(uname)
+                meta["guest_account_enabled"] = guest_on
+                if guest_on:
+                    findings.append(
+                        Finding(
+                            id="hardening:windows:guest-enabled",
+                            category="hardening",
+                            severity=Severity.HIGH,
+                            title="Windows local Guest account is enabled",
+                            detail="Built-in Guest account (SID *-501) is active.",
+                            remediation="Disable the local Guest account (Disable-LocalUser -Name Guest).",
+                            source="Get-LocalUser",
+                        )
+                    )
+                if nopass_users:
+                    findings.append(
+                        Finding(
+                            id="hardening:windows:nopass-local-users",
+                            category="hardening",
+                            severity=Severity.HIGH,
+                            title=f"Enabled Windows account(s) without password requirement: {', '.join(nopass_users)}",
+                            detail="Local account(s) reported PasswordRequired=False.",
+                            remediation="Require passwords on all enabled local accounts (net user <name> /passwordreq:yes).",
+                            source="Get-LocalUser",
+                        )
+                    )
+            except (json.JSONDecodeError, ValueError):
+                pass
 
     return findings, " + ".join(tools_list), meta
 

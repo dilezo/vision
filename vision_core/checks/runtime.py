@@ -92,6 +92,15 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
             )
         )
     meta["ssh_failures_recent"] = ssh_failures
+
+    # Visibility for auditd and optional ClamAV daemon
+    if which("systemctl"):
+        ares = run_cmd(["systemctl", "is-active", "auditd"], timeout=5)
+        if not ares.not_found:
+            meta["auditd_active"] = (ares.returncode == 0 and ares.stdout.strip().lower() == "active")
+    if which("clamd") or which("clamscan"):
+        meta["clamav_installed"] = True
+
     return findings, " + ".join(tools) or "linux-proc", meta
 
 

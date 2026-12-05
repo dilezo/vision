@@ -385,6 +385,12 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
     if "gatekeeper_enabled" in meta:
         gk = bool(meta["gatekeeper_enabled"])
         tiles.append(_metric_tile("Gatekeeper", "Enabled" if gk else "Disabled", "#52c41a" if gk else "#ff7a45"))
+    if "auto_updates_enabled" in meta:
+        au = bool(meta["auto_updates_enabled"])
+        tiles.append(_metric_tile("Auto Updates", "Enabled" if au else "Off", "#52c41a" if au else "#faad14"))
+    if "guest_account_enabled" in meta:
+        ga = bool(meta["guest_account_enabled"])
+        tiles.append(_metric_tile("Guest Account", "ENABLED" if ga else "Disabled", "#ff7a45" if ga else "#52c41a"))
     for k, v in (meta.get("sysctls") or {}).items():
         tiles.append(_metric_tile(k, str(v)))
     if "lynis_hardening_index" in meta:
@@ -419,6 +425,11 @@ def _render_runtime_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile("XProtect", str(meta["xprotect_version"]), "#52c41a"))
     if "launchctl_count" in meta:
         tiles.append(_metric_tile("launchctl Services", str(meta["launchctl_count"])))
+    if "auditd_active" in meta:
+        ad = bool(meta["auditd_active"])
+        tiles.append(_metric_tile("auditd", "Active" if ad else "Inactive", "#52c41a" if ad else "#faad14"))
+    if meta.get("clamav_installed"):
+        tiles.append(_metric_tile("ClamAV", "Installed", "#52c41a"))
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
 
 
