@@ -135,39 +135,68 @@ def _render_storage_inventory(chk: CheckResult) -> str:
 def _render_network_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     exposed = meta.get("exposed_details", []) or []
+    fw_rules = meta.get("firewall_open_rules", []) or []
     tiles = [
         _metric_tile("Listening Sockets", str(meta.get("total_listeners", 0))),
         _metric_tile("Exposed (0.0.0.0 / ::)", str(len(exposed)), "#ff7a45" if meta.get("unexpected_count") else "#52c41a"),
         _metric_tile("Outside Whitelist", str(meta.get("unexpected_count", 0)), "#ff4d4f" if meta.get("unexpected_count") else "#52c41a"),
     ]
+    if "firewall_open_count" in meta or fw_rules:
+        fw_cnt = int(meta.get("firewall_open_count", len(fw_rules)))
+        tiles.append(_metric_tile("Firewall Open Rules", str(fw_cnt)))
     if "windows_inbound_allow_rules" in meta:
         tiles.append(_metric_tile("Inbound Allow Rules", str(meta["windows_inbound_allow_rules"])))
 
-    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>"
+    parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
     if not exposed:
-        return tiles_html + "<p class='muted'>No listening sockets bound to 0.0.0.0 or :: detected.</p>"
+        parts.append("<p class='muted'>No listening sockets bound to 0.0.0.0 or :: detected.</p>")
+    else:
+        rows = []
+        for item in exposed:
+            wl = bool(item.get("whitelisted", False))
+            badge = (
+                "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Whitelisted</span>"
+                if wl
+                else "<span class='badge' style='background:#ff7a4522;color:#ff7a45;border:1px solid #ff7a4555'>Unexpected</span>"
+            )
+            rows.append(
+                f"<tr>"
+                f"<td><code>{html.escape(str(item.get('proto', '')).upper())}/{html.escape(str(item.get('port', '')))}</code></td>"
+                f"<td><code>{html.escape(str(item.get('addr', '')))}</code></td>"
+                f"<td>{html.escape(str(item.get('proc', '') or 'unknown'))}</td>"
+                f"<td>{badge}</td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<table><thead><tr><th>Port</th><th>Bind Address</th><th>Process</th><th>Policy</th></tr></thead>"
+            f"<tbody>{rows_html(rows)}</tbody></table>"
+        )
 
-    rows = []
-    for item in exposed:
-        wl = bool(item.get("whitelisted", False))
-        badge = (
-            "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Whitelisted</span>"
-            if wl
-            else "<span class='badge' style='background:#ff7a4522;color:#ff7a45;border:1px solid #ff7a4555'>Unexpected</span>"
+    if fw_rules:
+        fw_rows = []
+        for r in fw_rules:
+            if r.get("whitelisted"):
+                badge = "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Whitelisted</span>"
+            elif not r.get("from_any", True):
+                badge = "<span class='badge' style='background:#69b1ff22;color:#69b1ff;border:1px solid #69b1ff55'>Restricted</span>"
+            else:
+                badge = "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455'>Open</span>"
+            fw_rows.append(
+                f"<tr>"
+                f"<td><code>{html.escape(str(r.get('target', '')))}</code></td>"
+                f"<td>{html.escape(str(r.get('action', '')))}</td>"
+                f"<td class='muted'>{html.escape(str(r.get('source', '')))}</td>"
+                f"<td>{badge}</td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Firewall Inbound Allow Rules</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Port / Target</th><th>Action</th><th>Source / Rule</th><th>Policy</th></tr></thead>"
+            f"<tbody>{rows_html(fw_rows)}</tbody></table></div>"
         )
-        rows.append(
-            f"<tr>"
-            f"<td><code>{html.escape(str(item.get('proto', '')).upper())}/{html.escape(str(item.get('port', '')))}</code></td>"
-            f"<td><code>{html.escape(str(item.get('addr', '')))}</code></td>"
-            f"<td>{html.escape(str(item.get('proc', '') or 'unknown'))}</td>"
-            f"<td>{badge}</td>"
-            f"</tr>"
-        )
-    return (
-        tiles_html
-        + "<table><thead><tr><th>Port</th><th>Bind Address</th><th>Process</th><th>Policy</th></tr></thead>"
-        + f"<tbody>{rows_html(rows)}</tbody></table>"
-    )
+
+    return "".join(parts)
 
 
 def rows_html(rows: list[str]) -> str:

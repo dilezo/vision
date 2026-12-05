@@ -53,9 +53,9 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | :--- | :--- | :--- | :--- | :--- |
 | **Linux** | `ss -H -tulpn` (fallback `netstat -tulpn`) | Lists listening TCP/UDP sockets and owning processes. | Ports exposed on `0.0.0.0` / `::` outside whitelist. | Standard user (`sudo` shows all PIDs) |
 | **Windows** | `netstat -ano` + `tasklist /FO CSV /NH` | Lists listening sockets (EN/FR) and maps PIDs to executable names. | Unexpected exposed ports with binary names (`nginx.exe (pid:...)`). | Standard user |
-| **Linux** | `ufw status` / `firewall-cmd --state` / `nft list ruleset` | Checks whether the host firewall is active and non-empty. | Disabled firewall or empty `nftables` ruleset. | `sudo` on some distros |
+| **Linux** | `ufw status` / `firewall-cmd --state` + `--list-ports` / `--list-services` / `nft list ruleset` | Checks host firewall state and parses inbound `ALLOW` ports/services (`ufw` / `firewalld`). | Disabled firewall, empty `nftables` ruleset, non-whitelisted open inbound ports (`MEDIUM`), and rule drift (`--diff`). | `sudo` on some distros |
 | **Windows** | `netsh advfirewall show allprofiles state` | Checks `ON`/`OFF` state across Domain, Private, and Public profiles. | Disabled Windows Firewall profiles. | Standard user |
-| **Windows** | `Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True` | Counts active inbound `Allow` firewall rules. | Rule sprawl (> `150` inbound Allow rules). | PowerShell / CIM |
+| **Windows** | `Get-NetFirewallRule` + `Get-NetFirewallPortFilter` | Counts enabled inbound `Allow` rules and inventories explicit numeric `LocalPort` rules. | Rule sprawl (> `150` rules), sensitive exposed firewall ports (`MEDIUM`), and rule drift (`--diff`). | PowerShell / CIM |
 | **macOS** | `lsof -nP -iTCP -sTCP:LISTEN` + `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate` | Lists listening TCP sockets and checks macOS Application Firewall global state. | Unexpected exposed ports (`0.0.0.0`/`::`/`*`) and disabled firewall. | Standard user |
 
 ---

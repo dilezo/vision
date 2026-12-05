@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -180,8 +182,9 @@ def _check_macos_firewall() -> tuple[list[Finding], str, dict]:
     return findings, "socketfilterfw", meta
 
 
-def _check_linux_firewall() -> tuple[list[Finding], str]:
+def _check_linux_firewall(whitelist: set[int]) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
+    meta: dict = {}
     if which("ufw"):
         res = run_cmd(["ufw", "status"], timeout=10)
         out = (res.stdout + res.stderr).lower()
@@ -197,9 +200,11 @@ def _check_linux_firewall() -> tuple[list[Finding], str]:
                     source="ufw status",
                 )
             )
-            return findings, "ufw"
+            return findings, "ufw", meta
         if "active" in out:
-            return findings, "ufw"
+            rules = _parse_ufw_allow_rules(res.stdout)
+            _collect_firewall_rule_findings(rules, whitelist, "ufw", "Close port {port} in UFW (sudo ufw delete allow {port}/{proto}) or add {port} to exposed_ports_whitelist.", findings, meta)
+            return findings, "ufw", meta
 
     if which("firewall-cmd"):
         res = run_cmd(["firewall-cmd", "--state"], timeout=10)
@@ -215,7 +220,12 @@ def _check_linux_firewall() -> tuple[list[Finding], str]:
                     source="firewall-cmd",
                 )
             )
-        return findings, "firewalld"
+        else:
+            p_res = run_cmd(["firewall-cmd", "--list-ports"], timeout=10)
+            s_res = run_cmd(["firewall-cmd", "--list-services"], timeout=10)
+            rules = _parse_firewalld_open(p_res.stdout if p_res.returncode == 0 else "", s_res.stdout if s_res.returncode == 0 else "")
+            _collect_firewall_rule_findings(rules, whitelist, "firewalld", "Close port {port} in firewalld (sudo firewall-cmd --remove-port={port}/{proto} --permanent && sudo firewall-cmd --reload) or add {port} to exposed_ports_whitelist.", findings, meta)
+        return findings, "firewalld", meta
 
     if which("nft"):
         res = run_cmd(["nft", "list", "ruleset"], timeout=10)
@@ -232,7 +242,7 @@ def _check_linux_firewall() -> tuple[list[Finding], str]:
                         source="nftables",
                     )
                 )
-            return findings, "nftables"
+            return findings, "nftables", meta
 
     findings.append(
         Finding(
@@ -245,10 +255,174 @@ def _check_linux_firewall() -> tuple[list[Finding], str]:
             source="firewall",
         )
     )
-    return findings, "none"
+    return findings, "none", meta
 
 
-def _check_windows_firewall() -> tuple[list[Finding], str, dict]:
+_FIREWALLD_SERVICE_PORTS: dict[str, tuple[int, str]] = {
+    "ssh": (22, "tcp"),
+    "http": (80, "tcp"),
+    "https": (443, "tcp"),
+    "postgresql": (5432, "tcp"),
+    "mysql": (3306, "tcp"),
+    "mariadb": (3306, "tcp"),
+    "redis": (6379, "tcp"),
+    "mongodb": (27017, "tcp"),
+    "dns": (53, "any"),
+    "cockpit": (9090, "tcp"),
+}
+
+
+def _short_hash(items: list[str]) -> str:
+    payload = "\n".join(sorted(items)).encode("utf-8", errors="replace")
+    return hashlib.sha256(payload).hexdigest()[:8]
+
+
+def _parse_ufw_allow_rules(output: str) -> list[dict]:
+    """Parse inbound ALLOW/LIMIT rules from `ufw status` output."""
+    rules: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    past_sep = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if set(stripped.replace(" ", "")) <= {"-"} and stripped.count("-") >= 4:
+            past_sep = True
+            continue
+        if not past_sep:
+            continue
+        m = re.match(
+            r"^(?P<to>.+?)\s+(?P<action>(?:ALLOW|LIMIT)(?:\s+IN|\s+OUT)?|DENY(?:\s+IN|\s+OUT)?|REJECT(?:\s+IN|\s+OUT)?|FWD)\s+(?P<src>.+?)\s*$",
+            stripped,
+            re.IGNORECASE,
+        )
+        if not m:
+            continue
+        action_up = " ".join(m.group("action").upper().split())
+        if action_up not in {"ALLOW", "ALLOW IN", "LIMIT", "LIMIT IN"}:
+            continue
+        action_clean = "LIMIT" if action_up.startswith("LIMIT") else "ALLOW"
+        target_clean = re.sub(r"\s*\(v6\)\s*$", "", m.group("to").strip(), flags=re.IGNORECASE)
+        source_clean = re.sub(r"\s*\(v6\)\s*$", "", m.group("src").strip(), flags=re.IGNORECASE)
+        key = (target_clean, action_clean, source_clean)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        target_base = target_clean.split()[0]
+        port: int | None = None
+        proto = "any"
+        pm = re.match(r"^(\d+)(?:/(tcp|udp))?$", target_base, re.IGNORECASE)
+        if pm:
+            port = int(pm.group(1))
+            proto = (pm.group(2) or "any").lower()
+        elif target_clean.lower() == "openssh":
+            port = 22
+            proto = "tcp"
+
+        from_any = source_clean.lower().startswith("anywhere") or source_clean in {"0.0.0.0/0", "::/0"}
+        rules.append(
+            {
+                "target": target_clean,
+                "port": port,
+                "proto": proto,
+                "action": action_clean,
+                "source": source_clean,
+                "from_any": from_any,
+            }
+        )
+    return rules
+
+
+def _parse_firewalld_open(ports_out: str, services_out: str) -> list[dict]:
+    """Parse open ports and services from `firewall-cmd --list-ports` and `--list-services`."""
+    rules: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for tok in ports_out.split():
+        tok_s = tok.strip()
+        if not tok_s or ("ports" in tok_s and "/" not in tok_s):
+            continue
+        m = re.match(r"^(\d+)(?:-(\d+))?/(tcp|udp)$", tok_s, re.IGNORECASE)
+        if m:
+            port = int(m.group(1)) if not m.group(2) else None
+            proto = m.group(3).lower()
+            if (tok_s, "ALLOW") not in seen:
+                seen.add((tok_s, "ALLOW"))
+                rules.append({"target": tok_s, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True})
+
+    for svc in services_out.split():
+        svc_s = svc.strip().lower()
+        if not svc_s:
+            continue
+        mapped = _FIREWALLD_SERVICE_PORTS.get(svc_s)
+        port = mapped[0] if mapped else None
+        proto = mapped[1] if mapped else "any"
+        tgt = f"{svc_s} ({port}/{proto})" if port else f"service:{svc_s}"
+        if (tgt, "ALLOW") not in seen:
+            seen.add((tgt, "ALLOW"))
+            rules.append({"target": tgt, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True})
+    return rules
+
+
+def _collect_firewall_rule_findings(
+    rules: list[dict],
+    whitelist: set[int],
+    fw_name: str,
+    remediation_tpl: str,
+    findings: list[Finding],
+    meta: dict,
+) -> None:
+    if not rules:
+        meta["firewall_open_count"] = 0
+        meta["firewall_open_rules"] = []
+        return
+
+    enriched: list[dict] = []
+    alerted_ports: set[tuple[str, int]] = set()
+    hash_items: list[str] = []
+
+    for r in rules:
+        port = r.get("port")
+        proto = str(r.get("proto") or "any")
+        from_any = bool(r.get("from_any", True))
+        whitelisted = (port in whitelist) if port is not None else False
+        entry = {**r, "whitelisted": whitelisted}
+        enriched.append(entry)
+        hash_items.append(f"{r.get('target')}:{r.get('action')}:{r.get('source')}")
+
+        if from_any and port is not None and port not in whitelist:
+            key = (proto, int(port))
+            if key not in alerted_ports:
+                alerted_ports.add(key)
+                findings.append(
+                    Finding(
+                        id=f"network:firewall:open-port:{proto}:{port}",
+                        category="network",
+                        severity=Severity.MEDIUM,
+                        title=f"Firewall ({fw_name}) allows inbound port {port}/{proto} from Anywhere",
+                        detail=f"Rule: {r.get('target')} {r.get('action')} {r.get('source')} | Whitelist: {sorted(whitelist)}",
+                        remediation=remediation_tpl.format(port=port, proto=proto),
+                        source=fw_name,
+                    )
+                )
+
+    meta["firewall_open_rules"] = enriched[:100]
+    meta["firewall_open_count"] = len(enriched)
+    digest = _short_hash(hash_items)
+    findings.append(
+        Finding(
+            id=f"network:firewall:rules-baseline:{digest}",
+            category="network",
+            severity=Severity.INFO,
+            title=f"Firewall inbound rules baseline ({len(enriched)} rule(s), hash {digest})",
+            detail=", ".join(str(r.get("target")) for r in enriched[:12]),
+            remediation="Any newly opened inbound firewall port will appear in the diff.",
+            source=fw_name,
+        )
+    )
+
+
+def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     meta: dict = {}
     res = run_cmd(["netsh", "advfirewall", "show", "allprofiles", "state"], timeout=10)
@@ -303,6 +477,80 @@ def _check_windows_firewall() -> tuple[list[Finding], str, dict]:
                     )
                 )
 
+        # Collect explicit numeric inbound LocalPort Allow rules for Visibility + diff
+        pf_cmd = (
+            "Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue "
+            "| ForEach-Object { $r=$_; $_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue "
+            "| Where-Object { $_.LocalPort -match '^\\d+$' } "
+            "| Select-Object @{N='DisplayName';E={$r.DisplayName}}, Protocol, LocalPort } "
+            "| ConvertTo-Json -Compress"
+        )
+        pf_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", pf_cmd], timeout=15)
+        if pf_res.returncode == 0 and pf_res.stdout.strip():
+            try:
+                raw_pf = json.loads(pf_res.stdout.strip())
+                items = raw_pf if isinstance(raw_pf, list) else [raw_pf]
+                rules: list[dict] = []
+                seen_rules: set[tuple[int, str, str]] = set()
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    lp = str(it.get("LocalPort", "")).strip()
+                    if not lp.isdigit():
+                        continue
+                    port = int(lp)
+                    proto = str(it.get("Protocol") or "any").lower()
+                    dname = str(it.get("DisplayName") or "rule").strip()
+                    key = (port, proto, dname)
+                    if key in seen_rules:
+                        continue
+                    seen_rules.add(key)
+                    rules.append({
+                        "target": f"{port}/{proto}",
+                        "port": port,
+                        "proto": proto,
+                        "action": "ALLOW",
+                        "source": dname[:60],
+                        "from_any": True,
+                        "whitelisted": port in whitelist,
+                    })
+                if rules:
+                    rules.sort(key=lambda r: (int(r["port"]), str(r["proto"]), str(r["source"])))
+                    meta["firewall_open_rules"] = rules[:100]
+                    meta["firewall_open_count"] = len(rules)
+                    digest = _short_hash([f"{r['target']}:{r['source']}" for r in rules])
+                    findings.append(
+                        Finding(
+                            id=f"network:firewall:rules-baseline:{digest}",
+                            category="network",
+                            severity=Severity.INFO,
+                            title=f"Windows Firewall explicit inbound ports baseline ({len(rules)} rule(s), hash {digest})",
+                            detail=", ".join(sorted({str(r["target"]) for r in rules})[:15]),
+                            remediation="Any newly opened explicit inbound firewall port will appear in the diff.",
+                            source="Get-NetFirewallPortFilter",
+                        )
+                    )
+                    sensitive_ports = {21, 23, 3389, 5432, 3306, 6379, 27017, 1433, 11434, 1234, 8188, 2375}
+                    alerted_win: set[tuple[str, int]] = set()
+                    for r in rules:
+                        p = int(r["port"])
+                        pr = str(r["proto"])
+                        if p in sensitive_ports and p not in whitelist and (pr, p) not in alerted_win:
+                            alerted_win.add((pr, p))
+                            findings.append(
+                                Finding(
+                                    id=f"network:firewall:open-port:{pr}:{p}",
+                                    category="network",
+                                    severity=Severity.MEDIUM,
+                                    title=f"Windows Firewall allows inbound sensitive port {p}/{pr}",
+                                    detail=f"Rule: {r['source']} | Whitelist: {sorted(whitelist)}",
+                                    remediation=f"Disable or scope the inbound firewall rule for port {p}/{pr} if remote access is unnecessary.",
+                                    source="Get-NetFirewallPortFilter",
+                                )
+                            )
+            except (json.JSONDecodeError, ValueError):
+                pass
+
     return findings, "netsh advfirewall", meta
 
 
@@ -312,13 +560,13 @@ def run_check(config: dict) -> CheckResult:
     fw_meta: dict = {}
     if os.name == "nt":
         listeners, sock_tool, available = _scan_windows_sockets()
-        fw_findings, fw_tool, fw_meta = _check_windows_firewall()
+        fw_findings, fw_tool, fw_meta = _check_windows_firewall(whitelist)
     elif sys.platform == "darwin":
         listeners, sock_tool, available = _scan_macos_sockets()
         fw_findings, fw_tool, fw_meta = _check_macos_firewall()
     else:
         listeners, sock_tool, available = _scan_linux_sockets()
-        fw_findings, fw_tool = _check_linux_firewall()
+        fw_findings, fw_tool, fw_meta = _check_linux_firewall(whitelist)
 
     findings: list[Finding] = list(fw_findings)
     seen_exposed: dict[tuple[str, int], dict] = {}
