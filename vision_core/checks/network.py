@@ -422,6 +422,7 @@ def _parse_ufw_allow_rules(output: str) -> list[dict]:
                 "action": action_clean,
                 "source": source_clean,
                 "from_any": from_any,
+                "from_private": True,
             }
         )
     return rules
@@ -441,7 +442,7 @@ def _parse_firewalld_open(ports_out: str, services_out: str) -> list[dict]:
             proto = m.group(3).lower()
             if (tok_s, "ALLOW") not in seen:
                 seen.add((tok_s, "ALLOW"))
-                rules.append({"target": tok_s, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True})
+                rules.append({"target": tok_s, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True, "from_private": True})
 
     for svc in services_out.split():
         svc_s = svc.strip().lower()
@@ -453,8 +454,149 @@ def _parse_firewalld_open(ports_out: str, services_out: str) -> list[dict]:
         tgt = f"{svc_s} ({port}/{proto})" if port else f"service:{svc_s}"
         if (tgt, "ALLOW") not in seen:
             seen.add((tgt, "ALLOW"))
-            rules.append({"target": tgt, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True})
+            rules.append({"target": tgt, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True, "from_private": True})
     return rules
+
+
+_OS_REQUIRED_INBOUND_PORTS: set[tuple[str, int]] = {("udp", 68), ("udp", 546)}
+_WIN_BUILTIN_NONESSENTIAL_PORTS: set[int] = {67, 500, 547, 1900, 2869, 3540, 3702, 4500, 5353, 5355, 5357, 7680}
+_LINUX_DISCOVERY_PORTS: set[int] = {5353, 5355, 1900}
+
+
+def _evaluate_firewall_rules(
+    rules: list[dict],
+    whitelist: set[int],
+    blocked_public: set[str],
+    blocked_private: set[str],
+    platform_os: str = "nt",
+) -> list[Finding]:
+    """Normalize, annotate effective_status in-place, and emit Zero-Trust findings for inbound firewall rules."""
+    findings: list[Finding] = []
+    alerted: set[tuple[str, int]] = set()
+    is_win = platform_os == "nt"
+    default_scope = not is_win
+    fw_source = "Get-NetFirewallPortFilter" if is_win else "firewall"
+
+    for r in rules:
+        pr = str(r.get("proto") or "any").strip().lower()
+        raw_port = r.get("port")
+        if raw_port is None or (isinstance(raw_port, str) and not raw_port.strip().isdigit()):
+            is_pub = bool(r.get("from_any", default_scope))
+            is_priv = bool(r.get("from_private", default_scope))
+            if not is_pub and not is_priv:
+                r["effective_status"] = "Blocked (overridden)"
+            else:
+                scope_lbl = "Public/Any" if is_pub else "Private/LAN"
+                r["effective_status"] = f"Open ({scope_lbl})"
+            continue
+
+        p = int(raw_port)
+        r["whitelisted"] = p in whitelist
+        src_name = str(r.get("source") or r.get("target") or "rule")
+
+        pub_blocked = f"{pr}:{p}" in blocked_public or f"any:{p}" in blocked_public or (
+            pr == "any" and f"tcp:{p}" in blocked_public and f"udp:{p}" in blocked_public
+        )
+        priv_blocked = f"{pr}:{p}" in blocked_private or f"any:{p}" in blocked_private or (
+            pr == "any" and f"tcp:{p}" in blocked_private and f"udp:{p}" in blocked_private
+        )
+        is_pub_open = bool(r.get("from_any", default_scope)) and not pub_blocked
+        is_priv_open = bool(r.get("from_private", default_scope)) and not priv_blocked
+
+        if not is_pub_open and not is_priv_open:
+            r["effective_status"] = "Blocked (overridden)"
+            continue
+
+        if p in whitelist:
+            r["effective_status"] = "Whitelisted"
+            continue
+
+        scope_lbl = "Public/Any" if is_pub_open else "Private/LAN"
+        key = (pr, p)
+
+        if key in _OS_REQUIRED_INBOUND_PORTS:
+            r["effective_status"] = "OS Required (DHCP)"
+            if key not in alerted:
+                alerted.add(key)
+                findings.append(
+                    Finding(
+                        id=f"network:firewall:dhcp-client:{pr}:{p}",
+                        category="network",
+                        severity=Severity.INFO,
+                        title=f"OS-required DHCP client inbound rule: {p}/{pr.upper()} ({scope_lbl})",
+                        detail=(
+                            f"Rule: {src_name} | Stateful firewalls drop broadcast/multicast DHCP replies "
+                            f"without inbound {p}/{pr.upper()}. (Note: DHCP server UDP/67 is NOT required on workstations.)"
+                        ),
+                        remediation=(
+                            f"Keep enabled for DHCP IP lease acquisition; optionally add {p} "
+                            f"to network.exposed_ports_whitelist to mark it Whitelisted."
+                        ),
+                        source="firewall",
+                    )
+                )
+            continue
+
+        is_optional = (is_win and p in _WIN_BUILTIN_NONESSENTIAL_PORTS) or (
+            not is_win and p in _LINUX_DISCOVERY_PORTS
+        )
+        if is_optional:
+            r["effective_status"] = "Open (Zero-Trust Optional)"
+            if key not in alerted:
+                alerted.add(key)
+                if is_win:
+                    remed = (
+                        f"Zero-Trust optional: disable '{src_name}' or run: "
+                        f"New-NetFirewallRule -DisplayName 'Block {pr.upper()}/{p}' "
+                        f"-Direction Inbound -Protocol {pr.upper()} -LocalPort {p} -Action Block"
+                    )
+                    if p == 67:
+                        remed += " (DHCP server (UDP/67) is unnecessary on a workstation unless ICS/local DHCP server is used.)"
+                else:
+                    remed = (
+                        f"Zero-Trust optional: remove rule (e.g., sudo ufw delete allow {p}/{pr}) "
+                        f"if local LAN discovery is unused."
+                    )
+                findings.append(
+                    Finding(
+                        id=f"network:firewall:open-port:{pr}:{p}",
+                        category="network",
+                        severity=Severity.LOW,
+                        title=f"Firewall allows optional non-essential port {p}/{pr.upper()} ({scope_lbl})",
+                        detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}",
+                        remediation=remed,
+                        source=fw_source,
+                    )
+                )
+            continue
+
+        r["effective_status"] = f"Open ({scope_lbl})"
+        if key not in alerted:
+            alerted.add(key)
+            if is_win:
+                remed = (
+                    f"Disable rule '{src_name}' or run in PowerShell (Admin): "
+                    f"New-NetFirewallRule -DisplayName 'Block {pr.upper()}/{p}' "
+                    f"-Direction Inbound -Protocol {pr.upper()} -LocalPort {p} -Action Block"
+                )
+            else:
+                remed = (
+                    f"Remove or restrict rule: sudo ufw delete allow {p}/{pr} "
+                    f"(or add {p} to network.exposed_ports_whitelist)."
+                )
+            findings.append(
+                Finding(
+                    id=f"network:firewall:open-port:{pr}:{p}",
+                    category="network",
+                    severity=Severity.MEDIUM,
+                    title=f"Firewall allows inbound port {p}/{pr.upper()} outside whitelist ({scope_lbl})",
+                    detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}",
+                    remediation=remed,
+                    source=fw_source,
+                )
+            )
+
+    return findings
 
 
 def _collect_firewall_rule_findings(
@@ -470,34 +612,23 @@ def _collect_firewall_rule_findings(
         meta["firewall_open_rules"] = []
         return
 
-    enriched: list[dict] = []
-    alerted_ports: set[tuple[str, int]] = set()
-    hash_items: list[str] = []
-
-    for r in rules:
-        port = r.get("port")
-        proto = str(r.get("proto") or "any")
-        from_any = bool(r.get("from_any", True))
-        whitelisted = (port in whitelist) if port is not None else False
-        entry = {**r, "whitelisted": whitelisted}
-        enriched.append(entry)
-        hash_items.append(f"{r.get('target')}:{r.get('action')}:{r.get('source')}")
-
-        if from_any and port is not None and port not in whitelist:
-            key = (proto, int(port))
-            if key not in alerted_ports:
-                alerted_ports.add(key)
-                findings.append(
-                    Finding(
-                        id=f"network:firewall:open-port:{proto}:{port}",
-                        category="network",
-                        severity=Severity.MEDIUM,
-                        title=f"Firewall ({fw_name}) allows inbound port {port}/{proto} from Anywhere",
-                        detail=f"Rule: {r.get('target')} {r.get('action')} {r.get('source')} | Whitelist: {sorted(whitelist)}",
-                        remediation=remediation_tpl.format(port=port, proto=proto),
-                        source=fw_name,
-                    )
-                )
+    enriched = [
+        {
+            **r,
+            "from_any": bool(r.get("from_any", True)),
+            "from_private": bool(r.get("from_private", True)),
+        }
+        for r in rules
+    ]
+    eval_findings = _evaluate_firewall_rules(
+        enriched,
+        whitelist,
+        blocked_public=set(),
+        blocked_private=set(),
+        platform_os="linux",
+    )
+    findings.extend(eval_findings)
+    hash_items = [f"{r.get('target')}:{r.get('action')}:{r.get('source')}" for r in enriched]
 
     meta["firewall_open_rules"] = enriched[:100]
     meta["firewall_open_count"] = len(enriched)
@@ -563,18 +694,14 @@ def _expand_port_spec(spec: str) -> set[int]:
     return ports
 
 
-def _windows_public_blocked_ports(blocks: list) -> set[str]:
-    """Return "proto:port" keys blocked inbound on the Public profile by enabled Block rules.
-
-    A Block rule scoped to some interfaces only still counts: it covers the physical NICs
-    where Public exposure matters, and Block takes precedence over any Allow rule.
-    """
+def _windows_blocked_ports_for(blocks: list, match_tokens: set[str]) -> set[str]:
+    """Return 'proto:port' keys blocked inbound on matching profiles by enabled Block rules."""
     blocked: set[str] = set()
     for b in blocks:
         if not isinstance(b, dict):
             continue
         prof = str(b.get("Profile") or "Any").lower()
-        if "public" not in prof and "any" not in prof:
+        if not any(tok in prof for tok in match_tokens):
             continue
         proto = str(b.get("Protocol") or "any").lower()
         protos = ["tcp", "udp", "any"] if proto in {"any", ""} else [proto]
@@ -582,6 +709,11 @@ def _windows_public_blocked_ports(blocks: list) -> set[str]:
             for p in protos:
                 blocked.add(f"{p}:{port}")
     return blocked
+
+
+def _windows_public_blocked_ports(blocks: list) -> set[str]:
+    """Return 'proto:port' keys blocked inbound on the Public profile by enabled Block rules."""
+    return _windows_blocked_ports_for(blocks, {"public", "any", "all"})
 
 
 def _subtract_blocked_ports(public_ports: set[str], blocked: set[str]) -> set[str]:
@@ -679,28 +811,37 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                     seen_rules: set[tuple[int, str, str]] = set()
                     public_ports: set[str] = set()
                     public_apps: set[str] = set()
+                    private_ports: set[str] = set()
+                    private_apps: set[str] = set()
                     os_core_bins = {"system", "svchost.exe", "services.exe", "lsass.exe", "dashost.exe", "spoolsv.exe", "wininit.exe"}
 
                     for it in items:
                         if not isinstance(it, dict):
                             continue
                         prof = str(it.get("Profile") or "Any")
-                        is_public = ("public" in prof.lower()) or ("any" in prof.lower())
+                        prof_low = prof.lower()
+                        is_public = ("public" in prof_low) or ("any" in prof_low) or ("all" in prof_low)
+                        is_private = ("private" in prof_low) or ("domain" in prof_low) or ("any" in prof_low) or ("all" in prof_low)
                         lp = str(it.get("LocalPort") or "").strip()
                         proto = str(it.get("Protocol") or "any").lower()
                         prog = str(it.get("Program") or "").strip()
                         dname = _resolve_rule_display_name(str(it.get("DisplayName") or "rule"), prog)
 
                         if not lp.isdigit():
-                            if is_public and prog and prog.lower() != "any":
+                            if prog and prog.lower() != "any":
                                 exe_base = os.path.basename(prog.replace("\\", "/")).lower()
                                 if exe_base and exe_base not in os_core_bins:
-                                    public_apps.add(exe_base)
+                                    if is_public:
+                                        public_apps.add(exe_base)
+                                    if is_private:
+                                        private_apps.add(exe_base)
                             continue
 
                         port = int(lp)
                         if is_public:
                             public_ports.add(f"{proto}:{port}")
+                        if is_private:
+                            private_ports.add(f"{proto}:{port}")
                         key = (port, proto, dname)
                         if key in seen_rules:
                             continue
@@ -712,17 +853,31 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                             "action": "ALLOW",
                             "source": dname[:60],
                             "from_any": is_public,
+                            "from_private": is_private,
                             "whitelisted": port in whitelist,
                         })
 
-                    raw_blocks = payload.get("Blocks") or []
-                    blocked_public = _windows_public_blocked_ports(raw_blocks if isinstance(raw_blocks, list) else [raw_blocks])
+                    raw_blocks_list = payload.get("Blocks") or []
+                    if not isinstance(raw_blocks_list, list):
+                        raw_blocks_list = [raw_blocks_list]
+                    blocked_public = _windows_public_blocked_ports(raw_blocks_list)
+                    blocked_private = _windows_blocked_ports_for(raw_blocks_list, {"private", "domain", "any", "all"})
                     meta["fw_public_blocked_ports"] = sorted(blocked_public)
                     meta["fw_public_ports"] = sorted(_subtract_blocked_ports(public_ports, blocked_public))
                     meta["fw_public_apps"] = sorted(public_apps)
+                    meta["fw_private_blocked_ports"] = sorted(blocked_private)
+                    meta["fw_private_ports"] = sorted(_subtract_blocked_ports(private_ports, blocked_private))
+                    meta["fw_private_apps"] = sorted(private_apps)
 
                     if rules:
                         rules.sort(key=lambda r: (int(r["port"]), str(r["proto"]), str(r["source"])))
+                        eval_findings = _evaluate_firewall_rules(
+                            rules,
+                            whitelist,
+                            blocked_public=blocked_public,
+                            blocked_private=blocked_private,
+                            platform_os="nt",
+                        )
                         meta["firewall_open_rules"] = rules[:100]
                         meta["firewall_open_count"] = len(rules)
                         digest = _short_hash([f"{r['target']}:{r['source']}" for r in rules])
@@ -737,26 +892,7 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                                 source="Get-NetFirewallPortFilter",
                             )
                         )
-                        sensitive_ports = {21, 23, 3389, 5432, 3306, 6379, 27017, 1433, 11434, 1234, 8188, 2375}
-                        alerted_win: set[tuple[str, int]] = set()
-                        for r in rules:
-                            p = int(r["port"])
-                            pr = str(r["proto"])
-                            if f"{pr}:{p}" in blocked_public or f"any:{p}" in blocked_public:
-                                continue
-                            if r.get("from_any", True) and p in sensitive_ports and p not in whitelist and (pr, p) not in alerted_win:
-                                alerted_win.add((pr, p))
-                                findings.append(
-                                    Finding(
-                                        id=f"network:firewall:open-port:{pr}:{p}",
-                                        category="network",
-                                        severity=Severity.MEDIUM,
-                                        title=f"Windows Firewall allows inbound sensitive port {p}/{pr} (Public/Any)",
-                                        detail=f"Rule: {r['source']} | Whitelist: {sorted(whitelist)}",
-                                        remediation=f"Disable or restrict the inbound rule for port {p}/{pr} to Private/Domain profiles if remote access is unnecessary.",
-                                        source="Get-NetFirewallPortFilter",
-                                    )
-                                )
+                        findings.extend(eval_findings)
             except (json.JSONDecodeError, ValueError, TypeError):
                 pass
 
@@ -779,7 +915,6 @@ def _extract_exe_name(proc: str) -> str:
 
 
 _WIN_DISCOVERY_ROLES: dict[tuple[str, int], str] = {
-    ("udp", 546): "DHCPv6 Client",
     ("udp", 1900): "SSDP / UPnP",
     ("udp", 2177): "qWave Discovery",
     ("udp", 3702): "WS-Discovery",
@@ -816,16 +951,30 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
     fw_known = bool(fw_meta.get("fw_known_rules", False))
     pub_ports = set(fw_meta.get("fw_public_ports") or [])
     pub_apps = set(fw_meta.get("fw_public_apps") or [])
-    is_fw_open = (
+    blocked_ports = set(fw_meta.get("fw_public_blocked_ports") or [])
+    is_fw_blocked_explicit = f"{proto_base}:{port}" in blocked_ports or f"any:{port}" in blocked_ports
+    is_fw_open = (not is_fw_blocked_explicit) and (
         f"{proto_base}:{port}" in pub_ports
         or f"any:{port}" in pub_ports
         or (bool(exe) and exe in pub_apps)
     )
+    priv_ports = set(fw_meta.get("fw_private_ports") or [])
+    priv_apps = set(fw_meta.get("fw_private_apps") or [])
+    priv_blocked = set(fw_meta.get("fw_private_blocked_ports") or [])
+    is_priv_blocked_explicit = f"{proto_base}:{port}" in priv_blocked or f"any:{port}" in priv_blocked
+    is_fw_open_private = (not is_priv_blocked_explicit) and (
+        f"{proto_base}:{port}" in priv_ports
+        or f"any:{port}" in priv_ports
+        or (bool(exe) and exe in priv_apps)
+    )
     unknown_fw = fw_active and not fw_known
-    shielded = fw_active and fw_known and (not is_fw_open) and ("docker" not in exe)
+    shielded = fw_active and fw_known and (not is_fw_open) and (not is_fw_open_private) and ("docker" not in exe)
 
     if port in whitelist:
         return {"role": "Whitelisted", "policy": "Whitelisted", "alert_severity": None, "title": "", "remediation": ""}
+
+    if (proto_base, port) in _OS_REQUIRED_INBOUND_PORTS:
+        return {"role": "DHCP Client", "policy": "OS Required (DHCP)", "alert_severity": None, "title": "", "remediation": ""}
 
     # An OpenSSH server on a Windows workstation is almost never intended: optional installers
     # (e.g. the Win32-OpenSSH MSI) start sshd automatically, unless explicitly whitelisted.
@@ -833,7 +982,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         public_open = is_fw_open or not fw_active
         return {
             "role": "OpenSSH Server (workstation)",
-            "policy": "Firewall OPEN" if public_open else ("Unknown (Need Admin)" if unknown_fw else "Private / Domain only"),
+            "policy": "Firewall OPEN" if public_open else ("Unknown (Need Admin)" if unknown_fw else ("Firewall Blocked" if shielded else "Private / Domain only")),
             "alert_severity": Severity.MEDIUM if public_open else Severity.LOW,
             "title": f"OpenSSH server (sshd) listening on TCP/{port} on a Windows workstation",
             "remediation": (
@@ -853,8 +1002,6 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         return {"role": "Ephemeral UDP", "policy": "OS Ephemeral", "alert_severity": None, "title": "", "remediation": ""}
 
     if sys.platform.startswith("linux"):
-        if proto_base == "udp" and port in {68, 546}:
-            return {"role": "DHCP Client", "policy": "OS Core", "alert_severity": None, "title": "", "remediation": ""}
         if proto_base == "udp" and port == 5353:
             return {"role": "mDNS Discovery", "policy": "Local Discovery", "alert_severity": None, "title": "", "remediation": ""}
 
@@ -863,6 +1010,8 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         if (proto_base == "tcp" and port == 135) or (proto_base == "tcp" and port >= 49152 and exe in rpc_exes):
             if shielded:
                 return {"role": "Windows RPC", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
+            if fw_active and fw_known and (not is_fw_open) and is_fw_open_private:
+                return {"role": "Windows RPC", "policy": "Open on LAN (Private)", "alert_severity": None, "title": "", "remediation": ""}
             if unknown_fw:
                 return {"role": "Windows RPC", "policy": "Unknown (Need Admin)", "alert_severity": None, "title": "", "remediation": ""}
             return {
@@ -879,6 +1028,8 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         if port in {137, 138, 139, 445}:
             if shielded:
                 return {"role": "SMB / NetBIOS", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
+            if fw_active and fw_known and (not is_fw_open) and is_fw_open_private:
+                return {"role": "SMB / NetBIOS", "policy": "Open on LAN (Private)", "alert_severity": None, "title": "", "remediation": ""}
             if unknown_fw:
                 return {"role": "SMB / NetBIOS", "policy": "Unknown (Need Admin)", "alert_severity": None, "title": "", "remediation": ""}
             return {
@@ -895,6 +1046,8 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         if port == 53 and exe == "svchost.exe":
             if shielded:
                 return {"role": "WSL2 / ICS DNS Proxy", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
+            if fw_active and fw_known and (not is_fw_open) and is_fw_open_private:
+                return {"role": "WSL2 / ICS DNS Proxy", "policy": "Open on LAN (Private)", "alert_severity": None, "title": "", "remediation": ""}
             if unknown_fw:
                 return {"role": "WSL2 / ICS DNS Proxy", "policy": "Unknown (Need Admin)", "alert_severity": None, "title": "", "remediation": ""}
             return {
@@ -927,6 +1080,8 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         if port in {902, 903, 912, 913} or "vmware-authd" in exe:
             if not fw_active or is_fw_open:
                 sev, pol = Severity.HIGH, "Firewall OPEN"
+            elif is_fw_open_private:
+                sev, pol = Severity.MEDIUM, "Open on LAN (Private)"
             elif unknown_fw:
                 sev, pol = Severity.LOW, "Unknown (Need Admin)"
             else:
@@ -971,11 +1126,18 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         remed = f"Bind {svc_label} to 127.0.0.1:{port}, or block inbound via UFW: sudo ufw deny {port}/{proto_base} (or add {port} to exposed_ports_whitelist)."
 
     if shielded:
-        sev = Severity.LOW if (os.name == "nt" or sys.platform == "darwin") else Severity.MEDIUM
+        sev: str | None = (
+            None
+            if (is_fw_blocked_explicit and is_priv_blocked_explicit)
+            else (Severity.LOW if (os.name == "nt" or sys.platform == "darwin") else Severity.MEDIUM)
+        )
         pol = "Firewall Blocked"
     elif unknown_fw:
         sev = Severity.MEDIUM
         pol = "Unknown (Need Admin)"
+    elif is_fw_open_private and not is_fw_open and fw_active:
+        sev = Severity.HIGH
+        pol = "Open on LAN (Private)"
     else:
         sev = Severity.HIGH
         pol = "Firewall OPEN" if (is_fw_open or not fw_active) else "Exposed"

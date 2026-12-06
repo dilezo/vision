@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import os
 import re
 import stat
@@ -34,18 +35,120 @@ def _short_hash(items: list[str]) -> str:
     return hashlib.sha256(payload).hexdigest()[:8]
 
 
+def _parse_autorunsc_csv(csv_text: str) -> dict:
+    """Parse Sysinternals autorunsc -a * -c -s -nobanner CSV output for enabled and unsigned entries."""
+    if not csv_text or not csv_text.strip():
+        return {"total_entries": 0, "unsigned_count": 0, "unsigned_entries": []}
+
+    cleaned = csv_text.lstrip("\ufeff").replace("\x00", "")
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+
+    header_idx: int | None = None
+    headers: list[str] = []
+    for idx, ln in enumerate(lines):
+        try:
+            row = next(csv.reader([ln]))
+        except csv.Error:
+            continue
+        cols = [c.strip().lower() for c in row]
+        if "entry location" in cols and "entry" in cols:
+            header_idx = idx
+            headers = cols
+            break
+
+    if header_idx is None:
+        return {"total_entries": 0, "unsigned_count": 0, "unsigned_entries": []}
+
+    total_entries = 0
+    unsigned_count = 0
+    unsigned_entries: list[dict[str, str]] = []
+
+    for row in csv.reader(lines[header_idx + 1 :]):
+        if not row or not any(cell.strip() for cell in row):
+            continue
+        row_map = {
+            headers[i]: (row[i].strip() if i < len(row) else "")
+            for i in range(len(headers))
+        }
+        enabled_val = row_map.get("enabled", "").lower()
+        if enabled_val in {"disabled", "false", "no", "0"}:
+            continue
+
+        total_entries += 1
+        location = row_map.get("entry location", "")
+        entry = row_map.get("entry", "")
+        path = row_map.get("image path", "")
+        signer = row_map.get("signer", "")
+
+        signer_low = signer.lower()
+        is_unsigned = bool(path) and (
+            not signer
+            or "(not verified)" in signer_low
+            or "(not signed)" in signer_low
+            or signer_low in {"not verified", "not signed", "unsigned"}
+        )
+        if is_unsigned:
+            unsigned_count += 1
+            if len(unsigned_entries) < 15:
+                unsigned_entries.append(
+                    {
+                        "location": location,
+                        "entry": entry,
+                        "path": path,
+                        "signer": signer,
+                    }
+                )
+
+    return {
+        "total_entries": total_entries,
+        "unsigned_count": unsigned_count,
+        "unsigned_entries": unsigned_entries,
+    }
+
+
 def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     meta: dict = {}
 
-    # 1. Non-root UID 0 accounts
+    # 1. Non-root UID 0 accounts & unexpected login shells on system accounts
     passwd = Path("/etc/passwd")
     if passwd.is_file():
-        uid0 = []
-        for line in passwd.read_text(encoding="utf-8", errors="replace").splitlines():
+        interactive_shells = {
+            "/bin/bash",
+            "/bin/sh",
+            "/bin/zsh",
+            "/usr/bin/bash",
+            "/usr/bin/zsh",
+            "/bin/dash",
+            "/usr/bin/sh",
+            "/usr/bin/dash",
+        }
+        uid0: list[str] = []
+        sys_shell_accounts: list[str] = []
+        sys_shell_details: list[str] = []
+        try:
+            passwd_lines = passwd.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            passwd_lines = []
+        for line in passwd_lines:
             parts = line.split(":")
             if len(parts) >= 3 and parts[2] == "0" and parts[0] != "root":
                 uid0.append(parts[0])
+            if len(parts) >= 7:
+                uname = parts[0].strip()
+                shell = parts[6].strip()
+                try:
+                    uid_num = int(parts[2].strip())
+                except ValueError:
+                    uid_num = -1
+                if (
+                    0 <= uid_num < 1000
+                    and uname
+                    and uname not in {"root", "sync", "shutdown", "halt"}
+                    and shell in interactive_shells
+                ):
+                    sys_shell_accounts.append(uname)
+                    sys_shell_details.append(f"{uname} (uid={uid_num}, shell={shell})")
         if uid0:
             findings.append(
                 Finding(
@@ -55,6 +158,18 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
                     title=f"Non-root account(s) with UID 0: {', '.join(uid0)}",
                     detail="An account other than root has full root privileges.",
                     remediation="Inspect /etc/passwd and remove or fix the account.",
+                    source="/etc/passwd",
+                )
+            )
+        if sys_shell_accounts:
+            findings.append(
+                Finding(
+                    id="persistence:linux:sys-account-login-shell",
+                    category="persistence",
+                    severity=Severity.MEDIUM,
+                    title=f"System account(s) with interactive login shell: {', '.join(sys_shell_accounts[:8])}",
+                    detail="; ".join(sys_shell_details),
+                    remediation="Set non-interactive shell on system accounts: sudo usermod -s /usr/sbin/nologin <user>",
                     source="/etc/passwd",
                 )
             )
@@ -379,8 +494,10 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
     return findings, "linux-files + systemctl", meta
 
 
-def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
+def _check_windows_persistence(cfg: dict | None = None) -> tuple[list[Finding], str, dict]:
     import winreg  # type: ignore[import-not-found]
+
+    cfg = cfg or {}
 
     findings: list[Finding] = []
     meta: dict = {}
@@ -610,6 +727,60 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
             )
         )
 
+    # 2b. Enabled local users baseline
+    enabled_users: list[str] = []
+    user_source = "Get-LocalUser"
+    ps_exe = which("powershell") or which("pwsh")
+    if ps_exe:
+        lu_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "try { Get-LocalUser -ErrorAction Stop | Where-Object { $_.Enabled -eq $true } "
+            "| Select-Object -ExpandProperty Name | ConvertTo-Json -Compress } catch { '[]' }"
+        )
+        lu_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", lu_cmd], timeout=10)
+        if lu_res.returncode == 0 and lu_res.stdout.strip():
+            try:
+                raw_users = json.loads(lu_res.stdout.strip())
+                if isinstance(raw_users, list):
+                    enabled_users = [str(u).strip() for u in raw_users if str(u).strip()]
+                elif isinstance(raw_users, str) and raw_users.strip():
+                    enabled_users = [raw_users.strip()]
+            except (json.JSONDecodeError, ValueError):
+                enabled_users = []
+
+    if not enabled_users and which("net"):
+        nu_res = run_cmd(["net", "user"], timeout=8)
+        if nu_res.returncode == 0 and nu_res.stdout.strip():
+            user_source = "net user"
+            in_users = False
+            for line in nu_res.stdout.splitlines():
+                s = line.strip()
+                if s.startswith("---"):
+                    in_users = True
+                    continue
+                if in_users:
+                    if not s or "command completed" in s.lower() or "commande s" in s.lower():
+                        break
+                    for tok in re.split(r"\s{2,}", s):
+                        if tok.strip():
+                            enabled_users.append(tok.strip())
+
+    enabled_users = sorted({u for u in enabled_users if u})
+    if enabled_users:
+        u_digest = _short_hash(enabled_users)
+        meta["enabled_local_users_count"] = len(enabled_users)
+        findings.append(
+            Finding(
+                id=f"persistence:win:local-users:{u_digest}",
+                category="persistence",
+                severity=Severity.INFO,
+                title=f"Enabled local users baseline ({len(enabled_users)}, hash {u_digest})",
+                detail=", ".join(enabled_users),
+                remediation="Any enabled or newly created local user account will appear in the diff.",
+                source=user_source,
+            )
+        )
+
     # 3. Non-Microsoft Scheduled Tasks (schtasks /V with /NH fallback)
     sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/V", "/NH"], timeout=15)
     verbose_tasks = sch_res.returncode == 0 and bool(sch_res.stdout.strip())
@@ -781,7 +952,79 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
             )
         )
 
-    return findings, "winreg + WinVerifyTrust + net localgroup + schtasks", meta
+    tools_used = "winreg + WinVerifyTrust + net localgroup + schtasks"
+
+    # 5. Optional Sysinternals autorunsc extended coverage
+    if cfg.get("run_autorunsc", False):
+        autorunsc_exe = which("autorunsc") or which("autorunsc64")
+        if not autorunsc_exe:
+            findings.append(
+                Finding(
+                    id="persistence:win:autorunsc-missing",
+                    category="persistence",
+                    severity=Severity.NOT_INSTALLED,
+                    title="Sysinternals autorunsc is not installed",
+                    detail="Neither autorunsc nor autorunsc64 was found on PATH.",
+                    remediation="Optional: install Microsoft Sysinternals autorunsc64.exe on PATH for extended driver/WMI/LSA autorun coverage.",
+                    source="autorunsc",
+                )
+            )
+        else:
+            tools_used = f"{tools_used} + autorunsc"
+            ares = run_cmd([autorunsc_exe, "-accepteula", "-a", "*", "-c", "-s", "-nobanner"], timeout=45)
+            if ares.timed_out or (ares.returncode != 0 and not ares.stdout.strip()):
+                meta["autorunsc"] = {"total_entries": 0, "unsigned_count": 0}
+                findings.append(
+                    Finding(
+                        id="persistence:win:autorunsc-error",
+                        category="persistence",
+                        severity=Severity.INFO,
+                        title="Sysinternals autorunsc scan did not complete",
+                        detail=(
+                            "autorunsc timed out after 45s."
+                            if ares.timed_out
+                            else f"autorunsc exited with code {ares.returncode}: {(ares.stderr or '').strip()[:160]}"
+                        ),
+                        remediation="Run autorunsc64.exe -a * -c -s -nobanner manually to inspect extended autorun entries.",
+                        source="autorunsc",
+                    )
+                )
+            else:
+                parsed = _parse_autorunsc_csv(ares.stdout)
+                meta["autorunsc"] = {
+                    "total_entries": parsed["total_entries"],
+                    "unsigned_count": parsed["unsigned_count"],
+                }
+                if parsed["unsigned_count"] > 0:
+                    sample_lines = [
+                        f"{item['entry'] or '?'} ({item['location']}): {item['path']} [{item['signer'] or 'empty signer'}]"
+                        for item in parsed["unsigned_entries"][:10]
+                    ]
+                    findings.append(
+                        Finding(
+                            id="persistence:win:autorunsc-unsigned",
+                            category="persistence",
+                            severity=Severity.MEDIUM,
+                            title=f"Sysinternals autorunsc found {parsed['unsigned_count']} unsigned/unverified entry(s)",
+                            detail="; ".join(sample_lines),
+                            remediation="Inspect unsigned or unverified autorunsc entries and remove any unauthorized persistence mechanisms.",
+                            source="autorunsc",
+                        )
+                    )
+                else:
+                    findings.append(
+                        Finding(
+                            id="persistence:win:autorunsc-ok",
+                            category="persistence",
+                            severity=Severity.INFO,
+                            title="Sysinternals autorunsc verified all scanned entries",
+                            detail=f"Scanned {parsed['total_entries']} enabled autorun entry(s); 0 unsigned/unverified.",
+                            remediation="Informational Sysinternals autorunsc persistence baseline.",
+                            source="autorunsc",
+                        )
+                    )
+
+    return findings, tools_used, meta
 
 
 def _check_macos_persistence() -> tuple[list[Finding], str, dict]:
@@ -964,7 +1207,8 @@ def _check_macos_persistence() -> tuple[list[Finding], str, dict]:
 
 def run_check(config: dict) -> CheckResult:
     """Track local persistence and privilege baselines for diff detection."""
-    if not config.get("persistence", {}).get("enabled", True):
+    p_cfg = config.get("persistence", {})
+    if not p_cfg.get("enabled", True):
         return CheckResult(
             name="persistence",
             category="persistence",
@@ -977,7 +1221,7 @@ def run_check(config: dict) -> CheckResult:
         )
 
     if os.name == "nt":
-        findings, tool_used, meta = _check_windows_persistence()
+        findings, tool_used, meta = _check_windows_persistence(p_cfg)
     elif sys.platform == "darwin":
         findings, tool_used, meta = _check_macos_persistence()
     else:

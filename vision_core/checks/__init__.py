@@ -7,6 +7,7 @@ from typing import Callable
 from vision_core.checks.ai import run_check as check_ai
 from vision_core.checks.appsec import run_check as check_appsec
 from vision_core.checks.backups import run_check as check_backups
+from vision_core.checks.browsers import run_check as check_browsers
 from vision_core.checks.containers import run_check as check_containers
 from vision_core.checks.crypto import run_check as check_crypto
 from vision_core.checks.cve import run_check as check_cve
@@ -33,6 +34,7 @@ CHECK_REGISTRY: list[tuple[str, CheckFn]] = [
     ("containers", check_containers),
     ("appsec", check_appsec),
     ("ai", check_ai),
+    ("browsers", check_browsers),
     ("hardening", check_hardening),
     ("persistence", check_persistence),
     ("backups", check_backups),
@@ -50,6 +52,7 @@ MODULE_DESCRIPTIONS: dict[str, str] = {
     "containers": "Audits running Docker containers for 0.0.0.0 port bindings bypassing host firewalls and dangerous --privileged configurations.",
     "appsec": "Runs opt-in application security scans on configured repo paths: SCA (osv-scanner/trivy fs), secrets (gitleaks), IaC/Docker (trivy config/hadolint), and on-demand SAST (--sast).",
     "ai": "Inventories local AI CLIs (Ollama, Claude, Codex, Gemini, LM Studio), checks exposed inference ports, audits MCP configs, and scans agent SKILL.md/.mdc files (plus optional skillspector / snyk-agent-scan).",
+    "browsers": "Audits installed Chrome, Edge, Brave, and Firefox extensions (baseline + high-risk permissions), forced enterprise/malware browser policies, and active system/PAC proxies.",
     "hardening": "Verifies OS & workstation security controls: permissions, sysctl, /tmp sticky bit, LUKS, Secure Boot, Lynis (Linux); UAC, RDP/NLA, SMBv1, LSA RunAsPPL, HVCI, BitLocker, Guest/local accounts (Windows); FileVault, SIP, Gatekeeper (macOS).",
     "persistence": "Tracks SHA-256 baselines and binary trust across startup services, Run/RunOnce keys, AppInit_DLLs/Winlogon/IFEO, ld.so.preload/LD_PRELOAD, DYLD_INSERT_LIBRARIES, scheduled tasks/crons, admins, and SSH keys.",
     "backups": "Monitors local backup directories to confirm backups are configured, non-empty, and fresher than max_age_hours.",

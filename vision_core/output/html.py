@@ -162,8 +162,11 @@ def _render_network_inventory(chk: CheckResult) -> str:
             "Local Discovery": "#69b1ff",
             "OS Ephemeral": "#8b949e",
             "OS Core": "#69b1ff",
+            "OS Required (DHCP)": "#69b1ff",
             "Review (Hardening)": "#faad14",
             "Review (Desktop)": "#faad14",
+            "Private / Domain only": "#faad14",
+            "Open on LAN (Private)": "#faad14",
             "Firewall OPEN": "#ff4d4f",
             "Exposed": "#ff7a45",
         }
@@ -192,12 +195,18 @@ def _render_network_inventory(chk: CheckResult) -> str:
     if fw_rules:
         fw_rows = []
         for r in fw_rules:
-            if r.get("whitelisted"):
-                badge = "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Whitelisted</span>"
-            elif not r.get("from_any", True):
-                badge = "<span class='badge' style='background:#69b1ff22;color:#69b1ff;border:1px solid #69b1ff55'>Restricted</span>"
+            status_lbl = str(r.get("effective_status") or "Open")
+            if status_lbl == "Whitelisted":
+                sc = "#52c41a"
+            elif status_lbl == "OS Required (DHCP)":
+                sc = "#69b1ff"
+            elif status_lbl == "Blocked (overridden)":
+                sc = "#8b949e"
+            elif status_lbl == "Open (Zero-Trust Optional)":
+                sc = "#36cfc9"
             else:
-                badge = "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455'>Open</span>"
+                sc = "#faad14"
+            badge = f"<span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(status_lbl)}</span>"
             fw_rows.append(
                 f"<tr>"
                 f"<td><code>{html.escape(str(r.get('target', '')))}</code></td>"
@@ -209,7 +218,7 @@ def _render_network_inventory(chk: CheckResult) -> str:
         parts.append(
             "<div class='svc-head'><strong>Firewall Inbound Allow Rules</strong></div>"
             "<div class='tbl-scroll'>"
-            "<table><thead><tr><th>Port / Target</th><th>Action</th><th>Source / Rule</th><th>Policy</th></tr></thead>"
+            "<table><thead><tr><th>Port / Target</th><th>Action</th><th>Source / Rule</th><th>Status</th></tr></thead>"
             f"<tbody>{rows_html(fw_rows)}</tbody></table></div>"
         )
 
@@ -485,6 +494,87 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile(k, str(v)))
     if "lynis_hardening_index" in meta:
         tiles.append(_metric_tile("Lynis Index", str(meta["lynis_hardening_index"])))
+    boot = meta.get("boot")
+    if isinstance(boot, dict) and boot:
+        if boot.get("boot_mode"):
+            bm = str(boot["boot_mode"])
+            is_uefi = "uefi" in bm.lower()
+            bm_label = "UEFI" if is_uefi else ("Legacy BIOS" if "legacy" in bm.lower() else bm)
+            tiles.append(_metric_tile("Boot Mode", bm_label, "#52c41a" if is_uefi else "#faad14"))
+        if "tpm_present" in boot:
+            tpm_present = bool(boot["tpm_present"])
+            if not tpm_present:
+                tpm_val, tpm_col = "Absent", "#faad14"
+            elif "tpm_ready" in boot:
+                tpm_ready = bool(boot["tpm_ready"])
+                tpm_val = "Ready" if tpm_ready else "Not Ready"
+                tpm_col = "#52c41a" if tpm_ready else "#faad14"
+            else:
+                tpm_val, tpm_col = "Present", "#52c41a"
+            tiles.append(_metric_tile("TPM 2.0", tpm_val, tpm_col))
+        if boot.get("kernel_lockdown"):
+            ld = str(boot["kernel_lockdown"])
+            ld_low = ld.lower()
+            ld_col = "#52c41a" if ld_low in {"integrity", "confidentiality"} else ("#faad14" if ld_low == "none" else "#8b949e")
+            tiles.append(_metric_tile("Kernel Lockdown", ld, ld_col))
+    partitions = meta.get("partitions")
+    if isinstance(partitions, dict) and partitions:
+        total = int(partitions.get("count", partitions.get("total", 0)) or 0)
+        hidden = int(partitions.get("hidden_count", partitions.get("hidden", 0)) or 0)
+        tiles.append(_metric_tile("Partitions", f"{total} ({hidden} hidden)"))
+    gov = meta.get("governance")
+    if isinstance(gov, dict) and gov:
+        gov_modes: list[str] = []
+        if gov.get("DomainJoined") or gov.get("domain_joined"):
+            gov_modes.append("Domain")
+        if gov.get("AzureAdJoined") or gov.get("entra_joined"):
+            gov_modes.append("Entra ID")
+        if gov.get("MDMUrl") or gov.get("EnterpriseJoined") or gov.get("mdm_enrolled") or gov.get("mgmt_agents"):
+            gov_modes.append("MDM")
+        if not gov_modes and gov.get("WorkplaceJoined"):
+            gov_modes.append("Workplace")
+        gov_val = " + ".join(gov_modes) if gov_modes else (str(gov["join_mode"]) if gov.get("join_mode") else "Workgroup")
+        gov_col = "#69b1ff" if gov_modes else "#8b949e"
+        tiles.append(_metric_tile("Governance", gov_val, gov_col))
+    scanners = meta.get("compliance_scanners")
+    if isinstance(scanners, dict) and scanners:
+        display_names = {
+            "lynis": "Lynis",
+            "hardeningkitty": "HardeningKitty",
+            "openscap": "OpenSCAP",
+            "pingcastle": "PingCastle",
+        }
+        active_scanners: list[str] = []
+        for skey, sval in scanners.items():
+            sname = display_names.get(str(skey).lower(), str(skey))
+            if isinstance(sval, bool):
+                if sval:
+                    active_scanners.append(sname)
+            elif isinstance(sval, dict):
+                status_low = str(sval.get("status", "")).strip().lower()
+                is_active = bool(
+                    sval.get("ran")
+                    or sval.get("executed")
+                    or sval.get("active")
+                    or sval.get("enabled")
+                    or status_low in {"ran", "active", "completed", "ok", "passed", "executed"}
+                )
+                if is_active:
+                    score = sval.get("score") if sval.get("score") is not None else sval.get("index", sval.get("hardening_index"))
+                    active_scanners.append(f"{sname} ({score})" if score is not None else sname)
+            elif isinstance(sval, str):
+                low = sval.strip().lower()
+                if low and low not in {
+                    "false", "no", "none", "absent", "not installed", "not_installed",
+                    "not run", "not_run", "unavailable", "skipped", "inactive", "disabled",
+                }:
+                    if low in {"true", "yes", "ran", "active", "ok", "completed", "executed"}:
+                        active_scanners.append(sname)
+                    else:
+                        active_scanners.append(f"{sname}: {sval.strip()}")
+        scan_str = ", ".join(active_scanners) if active_scanners else "None"
+        scan_col = "#52c41a" if active_scanners else "#8b949e"
+        tiles.append(_metric_tile("Compliance Scanners", scan_str, scan_col))
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
 
 
@@ -525,6 +615,29 @@ def _render_runtime_inventory(chk: CheckResult) -> str:
     if "unsigned_procs_count" in meta:
         up = int(meta["unsigned_procs_count"])
         tiles.append(_metric_tile("Unsigned Non-OS Procs", str(up), "#faad14" if up else "#52c41a"))
+    sysmon = meta.get("sysmon")
+    if isinstance(sysmon, dict) and sysmon:
+        if not sysmon.get("installed"):
+            tiles.append(_metric_tile("Sysmon", "Not installed", "#a371f7"))
+        elif not sysmon.get("running"):
+            tiles.append(_metric_tile("Sysmon", "Stopped", "#ff4d4f"))
+        else:
+            alerts = int(sysmon.get("alerts_24h", 0) or 0)
+            tiles.append(_metric_tile("Sysmon", f"Active ({alerts} alerts)", "#52c41a"))
+    crit_ev = meta.get("critical_events_24h")
+    if isinstance(crit_ev, dict) and crit_ev:
+        if any(k in crit_ev for k in ("log_cleared", "crashes_24h", "defender_alerts_24h", "account_changes_24h")):
+            crit_total = (
+                int(crit_ev.get("log_cleared", 0) or 0)
+                + int(crit_ev.get("crashes_24h", 0) or 0)
+                + int(crit_ev.get("defender_alerts_24h", 0) or 0)
+                + int(crit_ev.get("account_changes_24h", 0) or 0)
+            )
+        else:
+            panic_val = crit_ev.get("kernel_panic_lines")
+            panic_count = len(panic_val) if isinstance(panic_val, (list, tuple, set)) else int(crit_ev.get("kernel_panic_count", 0) or 0)
+            crit_total = int(crit_ev.get("crit_count", 0) or 0) + panic_count
+        tiles.append(_metric_tile("24h Critical Events", str(crit_total), "#ff7a45" if crit_total > 0 else "#52c41a"))
 
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"] if tiles else []
     procs = meta.get("running_third_party_procs", []) or []
@@ -668,6 +781,59 @@ def _render_ai_inventory(chk: CheckResult) -> str:
     return "".join(parts)
 
 
+def _render_browsers_inventory(chk: CheckResult) -> str:
+    meta = chk.metadata or {}
+    browsers_found = meta.get("browsers_found", []) or []
+    extensions = meta.get("extensions", []) or []
+    ext_count = int(meta.get("extensions_count", len(extensions)) or 0)
+    high_risk_count = int(meta.get("high_risk_count", 0) or 0)
+    forced_count = int(meta.get("forced_policies_count", 0) or 0)
+    active_proxy = bool(meta.get("active_proxy"))
+
+    tiles = [
+        _metric_tile("Browsers Found", ", ".join(browsers_found) if browsers_found else "None", "#69b1ff" if browsers_found else "#8b949e"),
+        _metric_tile("Extensions", str(ext_count)),
+        _metric_tile("High-Risk Perms", str(high_risk_count), "#faad14" if high_risk_count else "#52c41a"),
+        _metric_tile("Forced Policies", str(forced_count), "#ff7a45" if forced_count else "#52c41a"),
+        _metric_tile("System Proxy", "Active" if active_proxy else "None", "#faad14" if active_proxy else "#52c41a"),
+    ]
+    parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
+
+    if extensions:
+        max_rows = 100
+        rows = []
+        for ext in extensions[:max_rows]:
+            is_risky = bool(ext.get("high_risk"))
+            risky_perms = ext.get("risky_perms", []) or []
+            if is_risky:
+                perm_txt = ", ".join(str(p) for p in risky_perms)
+                risk_cell = (
+                    "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455'>High-Risk</span>"
+                    + (f" <code class='muted'>{html.escape(perm_txt)}</code>" if perm_txt else "")
+                )
+            else:
+                risk_cell = "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Standard</span>"
+            rows.append(
+                f"<tr>"
+                f"<td><strong>{html.escape(str(ext.get('browser', '')))}</strong></td>"
+                f"<td><strong>{html.escape(str(ext.get('name', '')))}</strong> "
+                f"<code class='muted'>{html.escape(str(ext.get('id', '')))}</code></td>"
+                f"<td><code>{html.escape(str(ext.get('version', '')))}</code></td>"
+                f"<td>{risk_cell}</td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Installed Browser Extensions</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Browser</th><th>Extension</th><th>Version</th><th>Risk</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        )
+        if len(extensions) > max_rows:
+            parts.append(f"<p class='muted'>Showing first {max_rows} of {len(extensions)} extensions.</p>")
+
+    return "".join(parts)
+
+
 def _render_simple_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     tiles = []
@@ -704,6 +870,8 @@ def _render_category_visibility_card(chk: CheckResult) -> str:
         extra_html = _render_appsec_inventory(chk)
     elif chk.name == "ai":
         extra_html = _render_ai_inventory(chk)
+    elif chk.name == "browsers":
+        extra_html = _render_browsers_inventory(chk)
     elif chk.name == "hardening":
         extra_html = _render_hardening_inventory(chk)
     elif chk.name == "persistence":

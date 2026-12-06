@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import sys
+import webbrowser
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from vision_core.checks import CHECK_REGISTRY
 from vision_core.config import load_config
 from vision_core.diff import compute_diff, save_state
 from vision_core.history import append_history, load_history
+from vision_core.installer import detect_missing_tools, has_graphical_ui, prompt_and_install_missing
 from vision_core.models import Report, Severity
 from vision_core.output.console import render_console, render_modules_catalog
 from vision_core.output.html import write_html
@@ -142,7 +144,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--list-modules",
         action="store_true",
-        help="Print all 14 supervision modules with their scope descriptions and exit",
+        help="Print all supervision modules with their scope descriptions and exit",
+    )
+    parser.add_argument(
+        "--launch",
+        action="store_true",
+        help="Auto-detect OS and UI environment: generate & open HTML report on desktop, or run CLI console in headless/SSH sessions.",
+    )
+    parser.add_argument(
+        "--install-missing",
+        action="store_true",
+        help="Prompt interactively to install detected NOT INSTALLED optional security tools (requires user confirmation).",
     )
     args = parser.parse_args(argv)
 
@@ -163,34 +175,60 @@ def main(argv: list[str] | None = None) -> int:
     hist_enabled = bool(hist_cfg.get("enabled", True))
     hist_max = int(hist_cfg.get("max_entries", 90))
 
-    diff = compute_diff(report, state_file) if (args.diff or state_file.is_file()) else None
+    diff_mode = args.diff or args.launch or state_file.is_file()
+    diff = compute_diff(report, state_file) if diff_mode else None
 
     if hist_enabled and not args.no_state and not args.check:
         recent_history = append_history(report, history_file, max_entries=hist_max)
     else:
         recent_history = load_history(history_file, limit=15) if hist_enabled else []
 
-    if args.format in {"console", "all"}:
+    output_format = args.format
+    open_html = False
+    if args.launch:
+        if has_graphical_ui():
+            output_format = "all"
+            open_html = True
+        else:
+            output_format = "console"
+
+    if output_format in {"console", "all"}:
         print(render_console(report, diff=diff, no_color=args.no_color, history=recent_history, show_info=args.info))
 
-    if args.format == "json":
+    if output_format == "json":
         payload = report.to_dict()
         if diff is not None:
             payload["diff"] = diff
         print(json.dumps(payload, indent=2, ensure_ascii=False))
 
-    if args.format in {"html", "all"}:
+    if output_format in {"html", "all"}:
         html_path = (
             Path(args.output_html)
             if args.output_html
             else base_dir / config.get("report_dir", "reports") / "vision-report.html"
         )
         write_html(report, html_path, diff=diff, history=recent_history)
-        if args.format == "all":
+        if output_format == "all":
             print(f"[HTML] Report generated: {html_path}")
+        if open_html:
+            html_uri = html_path.resolve().as_uri()
+            print(f"[HTML] Opening in browser: {html_uri}")
+            try:
+                webbrowser.open(html_uri)
+            except Exception:
+                pass
 
     if not args.no_state and not args.check:
         save_state(report, state_file)
+
+    missing = detect_missing_tools(report)
+    if args.install_missing:
+        return prompt_and_install_missing(report)
+    if args.launch and missing and sys.stdin.isatty():
+        print(
+            f"[Tip] {len(missing)} optional tool(s) are not installed. "
+            "Run 'python vision.py --install-missing' to install them interactively."
+        )
 
     return 0
 

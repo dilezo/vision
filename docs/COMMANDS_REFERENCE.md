@@ -1,6 +1,55 @@
 # Command & API Reference + Coverage Summary
 
-This document catalogs **every CLI command, system file, and OS API** executed by **Vision** across all 14 modules, what each checks, required privileges, and an overall coverage assessment.
+This document catalogs **every CLI command, system file, and OS API** executed by **Vision** across all 15 modules, what each checks, required privileges, CLI flags, opt-in configuration keys, and an overall coverage assessment.
+
+---
+
+## CLI Flags & Opt-In Configuration Keys
+
+### CLI Flags (`vision.py`)
+
+```bash
+python3 vision.py --launch
+python3 vision.py --install-missing
+python3 vision.py --format all --diff
+python3 vision.py --check browsers --info
+python3 vision.py --check hardening --no-state --no-color
+python3 vision.py --check appsec --sast --format console
+python3 vision.py --list-modules
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--launch` | Auto-detect OS and UI environment: generate & open the static HTML report on Windows/macOS/Linux desktops, or fall back to CLI console in SSH/headless sessions; always computes `--diff` and shows a tip if optional tools are missing. |
+| `--install-missing` | Inspect `NOT INSTALLED` findings, print native install commands for the current OS, and prompt `[y/N]` before installing any optional security tool. |
+| `--config PATH` | Path to a custom `config.json`. |
+| `--format console\|json\|html\|all` | Output format (default: `console`). |
+| `--output-html PATH` | Output path for the static HTML report. |
+| `--diff` | Compare against `state/last_report.json` and show `+new / -resolved`. |
+| `--no-state` | Do not update `state/last_report.json` or `state/history.jsonl`. |
+| `--no-color` | Disable ANSI colors in terminal output. |
+| `--check MODULE` | Run a single check module (e.g. `--check browsers`, `--check hardening`, `--check runtime`). |
+| `--sast` | Enable Semgrep SAST scan inside `appsec` (on-demand only, disabled in daily runs). |
+| `--info` | Show module scope descriptions in console output (auto-enabled with `--check`). |
+| `--list-modules` | Print all supervision modules with their scope descriptions and exit. |
+
+### Zero-Prerequisite Bootstrap Scripts (`launch.sh` & `launch.ps1`)
+
+| Script | Platform | Behavior |
+| :--- | :--- | :--- |
+| `./launch.sh` | Linux / macOS | Verifies `python3` (`3.10+`); if missing, prints the native install command (`apt-get`, `dnf`, `pacman`, `apk`, or `brew`), prompts `[y/N]` before installing, and executes `python3 vision.py --launch`. |
+| `.\launch.ps1` | Windows (PowerShell 5.1+ / 7+) | Verifies `python` / `py -3`; if missing, prints the `winget install --id Python.Python.3.12 -e --source winget` command, prompts `[y/N]` before installing, and executes `vision.py --launch`. |
+
+### Opt-In & Module Configuration Keys (`config.json`)
+
+| Config Key | Default | Scope & Behavior |
+| :--- | :--- | :--- |
+| `browsers.enabled` | `true` | Enables/disables the `browsers` module (extensions baseline, high-risk permissions, forced policies, active proxies). |
+| `hardening.run_lynis` | `false` | Opt-in `lynis audit system --quick --no-colors` scan on Linux. |
+| `hardening.run_openscap` | `false` | Opt-in `oscap xccdf eval` compliance scan using SCAP Security Guide (`*-ds.xml`) on Linux. |
+| `hardening.run_hardeningkitty` | `false` | Opt-in `Invoke-HardeningKitty -Mode Audit -SkipMachineInformation` baseline check on Windows. |
+| `hardening.run_pingcastle` | `false` | Opt-in `PingCastle.exe --healthcheck --no-enum-limit` on Windows (**strictly gated to AD domain-joined hosts**; skipped on standalone Workgroup PCs). |
+| `persistence.run_autorunsc` | `false` | Opt-in Sysinternals `autorunsc`/`autorunsc64 -accepteula -a * -c -s -nobanner` extended autorun scan on Windows. |
 
 ---
 
@@ -54,10 +103,16 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `ss -H -tulpn` (fallback `netstat -tulpn`) | Lists listening TCP/UDP sockets and owning processes. | Ports exposed on `0.0.0.0` / `::` outside whitelist. | Standard user (`sudo` shows all PIDs) |
 | **Windows** | `netstat -ano` + `tasklist /FO CSV /NH` | Lists listening sockets (EN/FR) and maps PIDs to executable names. | Unexpected exposed ports with binary names (`nginx.exe (pid:...)`). A process exposing several ports outside the whitelist yields one merged finding with a per-program block command (shared hosts such as `svchost.exe` are never merged). | Standard user |
 | **Windows** | `winreg` (`ProductOptions\ProductType`) + `sshd.exe` listener | Detects an OpenSSH server running on a Windows **workstation** (client edition), even though TCP/22 is in the default whitelist. | `sshd` on a workstation: `LOW` when the firewall limits it to Private/Domain, `MEDIUM` when it is open on Public. Not raised on Windows Server. | Standard user |
-| **Linux** | `ufw status` / `firewall-cmd --state` + `--list-ports` / `--list-services` / `nft list ruleset` | Checks host firewall state and parses inbound `ALLOW` ports/services (`ufw` / `firewalld`). | Disabled firewall, empty `nftables` ruleset, non-whitelisted open inbound ports (`MEDIUM`), and rule drift (`--diff`). | `sudo` on some distros |
+| **Linux** | `ufw status` / `firewall-cmd --state` + `--list-ports` / `--list-services` / `nft list ruleset` | Checks host firewall state and parses inbound `ALLOW` ports/services (`ufw` / `firewalld`). | Disabled firewall, empty `nftables` ruleset, Zero-Trust inbound rule classification (`UDP/68` & `UDP/546` DHCP client `INFO`; discovery ports `5353, 5355, 1900` `LOW`; all other non-whitelisted ports `MEDIUM`), and rule drift (`--diff`). | `sudo` on some distros |
 | **Windows** | `netsh advfirewall show allprofiles state` | Checks `ON`/`OFF` state across Domain, Private, and Public profiles. | Disabled Windows Firewall profiles. | Standard user |
-| **Windows** | `Get-NetFirewallRule` + `Get-NetFirewallPortFilter` | Counts enabled inbound `Allow` rules and inventories explicit numeric `LocalPort` rules. Enabled inbound `Block` rules covering the Public profile are subtracted, since Block always wins over Allow in Windows Firewall. Store/MSIX rules whose names stay unresolved (`ms-resource:...`) are labeled with their executable and package name. | Rule sprawl (> `150` rules), sensitive exposed firewall ports (`MEDIUM`), and rule drift (`--diff`). | PowerShell / CIM |
+| **Windows** | `Get-NetFirewallRule` + `Get-NetFirewallPortFilter` | Counts enabled inbound `Allow` rules and inventories explicit numeric `LocalPort` rules alongside enabled inbound `Block` rules across `Public`, `Private`, `Domain`, and `Any` profiles. Store/MSIX rules whose names stay unresolved (`ms-resource:...`) are labeled with their executable and package name. | Rule sprawl (> `150` rules), explicit `Block` precedence over `Allow`, Zero-Trust inbound rule classification across all profiles (`UDP/68`/`546` DHCP client `INFO`; built-in discovery/P2P ports `LOW`; all other non-whitelisted ports `MEDIUM`), and rule drift (`--diff`). | PowerShell / CIM |
 | **macOS** | `lsof -nP -iTCP -sTCP:LISTEN` + `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate` | Lists listening TCP sockets and checks macOS Application Firewall global state. | Unexpected exposed ports (`0.0.0.0`/`::`/`*`) and disabled firewall. | Standard user |
+
+### Zero-Trust Firewall Rule Model (`network`)
+
+- **OS-Required DHCP Client Visibility (`UDP/68` & `UDP/546`)**: Inbound `UDP/68` (DHCPv4 client) and `UDP/546` (DHCPv6 client) are classified as `OS Required (DHCP)` (`INFO` / Visibility only across Windows, Linux, and macOS), because stateful firewalls cannot match broadcast/multicast `DHCPOFFER`/`DHCPACK` replies against `0.0.0.0:68 -> 255.255.255.255:67`. By contrast, `UDP/67` (DHCP server) is **not** exempted on workstations.
+- **Explicit `Block` Precedence**: Enabled inbound `Block` rules override `Allow` rules across matching profiles (`Public`, `Private`, `Domain`, `Any`). Overridden rules are marked `Blocked (overridden)` in Visibility with **zero** `Action Required` alert.
+- **Discovery / P2P Hardening vs. Non-Whitelisted Ports**: Built-in Windows discovery & P2P rules (`67, 500, 547, 1900, 2869, 3540, 3702, 4500, 5353, 5355, 5357, 7680`) and Linux discovery ports (`5353, 5355, 1900`) emit `LOW` (`Open (Zero-Trust Optional)`). **All other** non-whitelisted, non-blocked inbound `Allow` ports emit `MEDIUM` regardless of profile (`Public`, `Private`, `Domain`, `Any`).
 
 ---
 
@@ -94,34 +149,42 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 
 ---
 
-## 8. `hardening` — OS & Workstation Baseline Hardening
+## 8. `hardening` — OS, Boot/Firmware, Governance & Compliance Scanners
 
 | OS | Command / API Used | Purpose | What It Monitors | Privileges |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux** | `os.stat()` (`/etc/shadow`, `/etc/ssh/sshd_config`, `/etc/sudoers`, `/tmp`) + `/etc/shadow` | Checks POSIX permission bits (incl. `/tmp` sticky bit `1777`) and empty password hashes (when readable). | World-readable/writable security files, missing `/tmp` sticky bit, and empty password hashes (`CRITICAL`). | Standard user (`root` for `/etc/shadow`) |
+| **Linux** | `os.stat()` (`/etc/shadow`, `/etc/ssh/sshd_config`, `/etc/sudoers`, `/tmp`, `/boot`) + `/etc/shadow` | Checks POSIX permission bits (incl. `/tmp` sticky bit `1777` and `/boot` world-writable) and empty password hashes (when readable). | World-readable/writable security files, missing `/tmp` sticky bit, world-writable `/boot`, and empty password hashes (`CRITICAL`). | Standard user (`root` for `/etc/shadow`) |
 | **Linux** | `/etc/apt/apt.conf.d/20auto-upgrades` / `dnf-automatic.timer` | Checks whether unattended security updates are enabled. | Auto-patching visibility. | Standard user |
 | **Linux** | `/proc/sys/kernel/randomize_va_space`, `fs/protected_symlinks`, `net/ipv4/conf/all/accept_redirects` | Reads active kernel sysctl parameters directly. | Disabled ASLR, missing symlink protection, ICMP redirect acceptance. | Standard user |
-| **Linux** | `lsblk -no FSTYPE` + `mokutil --sb-state` | Checks for `crypto_luks` encrypted volumes and UEFI Secure Boot. | Disk encryption and boot integrity. | Standard user |
-| **Linux** | `lynis audit system --quick --no-colors` (opt-in `run_lynis: true`) | Runs a quick Lynis system audit. | Overall Lynis hardening index. | `lynis` + `sudo` |
-| **Windows** | `winreg` (`EnableLUA`, `fDenyTSConnections`, `UserAuthentication`, `SMB1`, `RunAsPPL`, `UEFISecureBootEnabled`, `HypervisorEnforcedCodeIntegrity`) | Reads 7 core Windows security & hardware integrity registry keys in `HKLM`. | UAC, RDP without NLA, SMBv1, LSA Protection (`RunAsPPL`), UEFI Secure Boot, and HVCI (Memory Integrity). | Standard user |
-| **Windows** | `manage-bde -status C:` + `Get-LocalUser` | Queries BitLocker protection status and audits enabled local accounts (`Guest` / `PasswordRequired`). | Drive encryption, enabled `Guest` account (`HIGH`), and local accounts without password requirements (`HIGH`). | Admin recommended (`manage-bde`) |
+| **Linux** | `lsblk -no FSTYPE` + `lsblk -J -o NAME,FSTYPE,PARTTYPE,SIZE,MOUNTPOINT` + `mokutil --sb-state` | Checks `crypto_luks` encrypted volumes, UEFI Secure Boot, and builds a deterministic SHA-256 partition layout baseline. | Disk encryption, boot integrity, and partition layout drift (`--diff`). | Standard user |
+| **Linux** | `/sys/firmware/efi`, `/sys/class/tpm/tpm0`, `/sys/kernel/security/lockdown`, `/proc/sys/kernel/tainted`, `/boot/grub*/grub.cfg`, `systemctl get-default` | Audits UEFI vs Legacy BIOS, TPM presence, kernel lockdown mode, kernel taint bitmask, GRUB password protection, and default systemd target. | Legacy BIOS (`LOW`), kernel taint flags (`LOW`), missing GRUB password (`LOW`), and `rescue.target`/`emergency.target` boot defaults (`MEDIUM`). | Standard user |
+| **Linux** | `realm list`, `/etc/sssd/sssd.conf`, `which(ansible\|salt-minion\|puppet\|fleetd)`, `/etc/security/pwquality.conf`, `/etc/login.defs` | Detects domain join / SSSD / configuration agents and inspects PAM `minlen` and `PASS_MAX_DAYS`. | Domain/MDM governance visibility and weak PAM `minlen < 8` (`LOW`). | Standard user |
+| **Linux** | `lynis audit system --quick --no-colors` (opt-in `hardening.run_lynis: true`) | Runs a quick Lynis system audit. | Overall Lynis hardening index. | `lynis` + `sudo` |
+| **Linux** | `oscap info --profiles` + `oscap xccdf eval` on `/usr/share/xml/scap/ssg/content/*-ds.xml` (opt-in `hardening.run_openscap: true`) | Runs an OpenSCAP XCCDF compliance evaluation against local SCAP Security Guide datastreams. | Pass/fail rule counts and sample failed compliance rules (`MEDIUM` if any fail, or `NOT INSTALLED`). | `oscap` + `scap-security-guide` |
+| **Windows** | `winreg` (`EnableLUA`, `fDenyTSConnections`, `UserAuthentication`, `SMB1`, `RunAsPPL`, `UEFISecureBootEnabled`, `HypervisorEnforcedCodeIntegrity`, `DmaSecurity\AllowedBuses`) | Reads core Windows security, boot, and hardware integrity registry keys in `HKLM`. | UAC, RDP without NLA, SMBv1, LSA Protection (`RunAsPPL`), UEFI Secure Boot, HVCI (Memory Integrity), and Kernel DMA Protection. | Standard user |
+| **Windows** | `bcdedit /enum {current}` + `Get-Tpm` + `Win32_DeviceGuard` + `Win32_Processor` + `Get-Partition` | Audits Boot Configuration Data flags (`testsigning`, `nointegritychecks`, `debug`), TPM 2.0 readiness, VBS/Credential Guard, informative CPU clock speed, and partition baseline (incl. hidden/EFI/recovery counts). | `testsigning` (`HIGH`), `nointegritychecks` (`CRITICAL`), kernel `debug` (`MEDIUM`), unready TPM 2.0 (`LOW`), and partition layout drift (`--diff`). | Standard user (`bcdedit` may need Admin) |
+| **Windows** | `manage-bde -status C:` + `Get-LocalUser` | Queries BitLocker protection status and audits enabled local accounts (`Guest`, `PasswordRequired`, `PasswordNeverExpires`). | Drive encryption, enabled `Guest` (`HIGH`), `PasswordRequired=False` (`HIGH`), and `PasswordNeverExpires=True` (`LOW`). | Admin recommended (`manage-bde`) |
+| **Windows** | `dsregcmd /status` + `winreg` (`HKLM\SOFTWARE\Policies`, `WpcMonSvc`, `Parental Controls\Users`) + `net accounts` | Audits AD/Entra ID/Enterprise/Workplace join, MDM URL, GPO policy key count, Family Safety status, and password/lockout policy. | Governance/MDM/parental-control visibility and `min_password_len = 0` (`LOW`). | Standard user |
+| **Windows** | `Import-Module HardeningKitty; Invoke-HardeningKitty -Mode Audit -SkipMachineInformation` (opt-in `hardening.run_hardeningkitty: true`) | Runs HardeningKitty Microsoft/CIS baseline audit via PowerShell. | Passed / Low / Medium / High compliance counts (`MEDIUM` if Medium/High > 0, or `NOT INSTALLED`). | PowerShell + HardeningKitty module |
+| **Windows** | `PingCastle.exe --healthcheck --no-enum-limit` (opt-in `hardening.run_pingcastle: true`) | Audits Active Directory domain health (**skipped automatically on standalone Workgroup PCs**). | Global Risk Score, Stale Objects, Privileged Accounts, and Trusts scores (`HIGH` ≥ 75, `MEDIUM` ≥ 30, or `NOT INSTALLED`). | AD domain-joined host + `PingCastle.exe` |
 | **macOS** | `fdesetup status`, `csrutil status`, `spctl --status`, `os.stat()` (`/etc/sudoers`, `/etc/ssh/sshd_config`) | Checks FileVault disk encryption, System Integrity Protection (SIP), Gatekeeper, and sensitive permissions. | Disabled FileVault (`HIGH`), disabled SIP (`CRITICAL`), disabled Gatekeeper (`HIGH`), world-writable config files. | Standard user |
 
 ---
 
-## 9. `persistence` — Startup Services & Privilege Drift
+## 9. `persistence` — Startup Services, Privilege Drift & Opt-In `autorunsc`
 
 | OS | Command / API Used | Purpose | What It Monitors | Privileges |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux** | `/etc/passwd`, `/etc/group`, `authorized_keys`, `/etc/cron.d/*`, `/etc/crontab`, `/etc/ld.so.preload`, `/etc/environment`, `/etc/profile*`, `/var/spool/cron/*`, `/etc/systemd/system/*.timer` | Detects non-root UID `0`, `/etc/ld.so.preload` / `LD_PRELOAD` shared-library injection, world-writable or `/tmp`-referencing crons, and SHA-256 baselines. | UID `0`, `ld.so.preload` / `LD_PRELOAD` hijacks (`CRITICAL`), world-writable/temp crons, and baseline drift (`--diff`). | File read access (`root` for `/var/spool/cron` & other users' `.ssh`) |
+| **Linux** | `/etc/passwd`, `/etc/group`, `authorized_keys`, `/etc/cron.d/*`, `/etc/crontab`, `/etc/ld.so.preload`, `/etc/environment`, `/etc/profile*`, `/var/spool/cron/*`, `/etc/systemd/system/*.timer` | Detects non-root UID `0`, system accounts (`uid < 1000`) with interactive login shells, `/etc/ld.so.preload` / `LD_PRELOAD` shared-library injection, world-writable or `/tmp`-referencing crons, and SHA-256 baselines. | UID `0`, interactive system shells (`MEDIUM`), `ld.so.preload` / `LD_PRELOAD` hijacks (`CRITICAL`), world-writable/temp crons, and baseline drift (`--diff`). | File read access (`root` for `/var/spool/cron` & other users' `.ssh`) |
 | **Linux** | `systemctl list-unit-files --type=service --state=enabled` + `/etc/systemd/system/*.service` (`dpkg-query -S` / `rpm -qf`) | Lists startup services, parses `ExecStart=` on custom local units, checks permissions (`0o002`), `/tmp`/`/dev/shm` paths, and package ownership. | World-writable service binaries (`CRITICAL`), temp execution (`HIGH`), unmanaged custom service binaries (`LOW`), and `--diff` drift. | Standard user |
-| **Windows** | `winreg` (`Run`, `RunOnce`, `AppInit_DLLs`, `Winlogon`, `IFEO`), `net localgroup Administrators` / `Administrateurs`, `schtasks /Query /FO CSV /V /NH` | Sorted baselines + audits `AppInit_DLLs` DLL injection, `Winlogon` `Shell`/`Userinit`, `IFEO` `Debugger`, `WinVerifyTrust` Authenticode signatures, and task execution paths. | New autoruns, unsigned/tampered binaries, DLL/IFEO hijacks, or execution from `Temp`/`Downloads`/`Public`. | Standard user |
+| **Windows** | `winreg` (`Run`, `RunOnce`, `AppInit_DLLs`, `Winlogon`, `IFEO`), `net localgroup Administrators` / `Administrateurs`, `Get-LocalUser` / `net user`, `schtasks /Query /FO CSV /V /NH` | Sorted baselines (incl. enabled local users) + audits `AppInit_DLLs` DLL injection, `Winlogon` `Shell`/`Userinit`, `IFEO` `Debugger`, `WinVerifyTrust` Authenticode signatures, and task execution paths. | New autoruns, new local users, unsigned/tampered binaries, DLL/IFEO hijacks, or execution from `Temp`/`Downloads`/`Public`. | Standard user |
 | **Windows** | `winreg` (`HKLM\SYSTEM\CurrentControlSet\Services`, `Start=2`, Win32 services) + `WinVerifyTrust` | Inventories auto-start Win32 services, verifies offline Authenticode signatures for 3rd-party binaries, and checks unquoted service paths. | Unsigned/tampered 3rd-party services, unquoted privilege-escalation service paths (`MEDIUM`), and startup drift (`--diff`). | Standard user |
+| **Windows** | `autorunsc` / `autorunsc64 -accepteula -a * -c -s -nobanner` (opt-in `persistence.run_autorunsc: true`) | Extended Sysinternals Autoruns CSV audit across drivers, WMI, LSA, and logon entries. | Unsigned or unverified enabled autorun entries (`MEDIUM`, or `NOT INSTALLED`). | `autorunsc` / `autorunsc64` on `PATH` |
 | **macOS** | `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`, `codesign -v`, `dscl . -read /Groups/admin`, `~/.ssh/authorized_keys`, `crontab -l` | Inventories launchd `.plist` items, detects `DYLD_INSERT_LIBRARIES` injection, verifies `codesign` signatures on 3rd-party binaries, plus admins/SSH/crons. | `DYLD_INSERT_LIBRARIES` injection (`CRITICAL`), tampered/unsigned LaunchItems, temp paths, and `--diff` drift. | Standard user |
 
 ---
 
-## 10. `backups` & `runtime` — Backups, Services & IDS
+## 10. `backups` & `runtime` — Backups, Services, 24h Critical Events & Passive Sysmon
 
 | OS | Command / API Used | Purpose | What It Monitors | Privileges |
 | :--- | :--- | :--- | :--- | :--- |
@@ -129,10 +192,12 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `systemctl --failed --no-legend --plain` | Lists failed systemd units. | Crashed or failed services. | Standard user |
 | **Linux** | `cscli decisions list -o json` / `fail2ban-client` | Detects local IDS presence and active CrowdSec bans. | Missing brute-force protection. | `cscli` / `fail2ban-client` |
 | **Linux** | `journalctl -u ssh -u sshd --since "24 hours ago"` / `/var/log/auth.log` + `/proc/*/exe` (`dpkg-query -S` / `rpm -qf`) | Counts SSH auth failures and inspects `/proc/<pid>/exe` symlinks for transient/deleted binaries, world-writable executables, and non-package processes. | SSH brute-force spikes, transient/deleted execution (`HIGH`), world-writable running binaries (`CRITICAL`), and unmanaged binaries (`LOW`). | Log read access / Standard user |
-| **Linux** | `systemctl is-active auditd` + `clamd` / `clamscan` | Checks whether `auditd` auditing and optional ClamAV are present/active. | Security audit daemon & AV visibility. | Standard user |
+| **Linux** | `journalctl -p crit..emerg --since "24 hours ago"`, `dmesg`, `journalctl -t sudo` / `/var/log/auth.log` | Summarizes 24h critical/emergency journal entries, kernel panic/oops/MCE lines, and `sudo` authentication failure spikes (`≥ 5`). | Critical journal errors (`MEDIUM`), kernel panics/oops (`HIGH`), and repeated `sudo` failures (`MEDIUM`). | Log read access |
+| **Linux** | `systemctl is-active auditd` + `clamd` / `clamscan` + passive `sysmon` (`systemctl is-active sysmon` + `journalctl -u sysmon --since "24 hours ago"`) | Checks `auditd`, ClamAV, and passively detects `sysmonforlinux` service state and suspicious 24h journal patterns (`/tmp/`, `/dev/shm/`, `memfd:`, `lsass`). | Security audit daemon & AV visibility, stopped `sysmon` (`MEDIUM`), or suspicious 24h Sysmon patterns (`HIGH`). | Standard user / Journal read access |
 | **Windows** | `CreateToolhelp32Snapshot` + `WinVerifyTrust` + `CryptCATAdmin` (ctypes, offline) | Enumerates running processes, checks non-OS executables for offline Authenticode signatures (embedded, then system catalog, then MSIX package signature → `Package-Signed`) and `Temp`/`Downloads`/`Public` paths. | Tampered signatures (`CRITICAL`), transient execution (`HIGH`/`CRITICAL`), and unsigned running binaries (`LOW`). | Standard user |
 | **Windows** | `Get-MpComputerStatus` (PowerShell) | Reads `RealTimeProtectionEnabled` and `AntivirusSignatureAge`. | Disabled Defender or stale signatures (> 7 days). | Standard user |
-| **Windows** | `Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since}` | Counts failed logons over the last 24h. | RDP/SMB/local brute-force spikes (threshold `≥ 20`). | Administrator / `SYSTEM` |
+| **Windows** | `Get-WinEvent` (Security `1102`/`4625`/`4720`/`4732`, System `104`/`41`/`1001`/`7045`, Defender `1116`/`5001`, 24h) | Summarizes 24h critical events: log cleared (`1102`/`104`), crashes/BSOD (`41`/`1001`), new services (`7045`), Defender threat/tamper (`1116`/`5001`), account/admin changes (`4720`/`4732`), and failed logons (`4625` ≥ `20`). | Log clearing (`HIGH`), Defender alerts/tamper (`HIGH`), crashes (`MEDIUM`), account/admin changes (`MEDIUM`), new services (`LOW`), and brute-force spikes (`MEDIUM`). | Administrator / `SYSTEM` (for Security log) |
+| **Windows** | `winreg` (`Sysmon64`/`Sysmon`) + `sc query` / `Get-Service` + passive `Get-WinEvent` (`Microsoft-Windows-Sysmon/Operational`, 24h Events `1`, `7`, `10`) | Passively detects Sysmon (zero driver installation) and summarizes 24h `lsass.exe` access (Event `10`), Temp executions (Event `1`), and unsigned DLL loads (Event `7`). | Missing Sysmon (`NOT INSTALLED`), stopped Sysmon (`MEDIUM`), `lsass.exe` access (`HIGH`), Temp execution (`LOW`), and unsigned DLL loads (`LOW`). | Standard user (Admin for Operational log) |
 | **Windows** | `Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State!='Running'"` | Lists non-delayed Automatic services that are stopped with a non-zero `ExitCode` (excluding known transient ones). Services that ran and exited cleanly (`ExitCode 0`, e.g. updaters and installers) are not reported. | Automatic Windows services stopped with an error. | PowerShell / CIM |
 | **macOS** | `plistlib` (`XProtect.bundle/Contents/Info.plist`), `launchctl list`, `ps -axo pid=,comm=`, `codesign -v` | Reads XProtect version, counts launchd jobs, and verifies `codesign` signatures & execution paths on non-Apple running processes. | Missing XProtect (`MEDIUM`), tampered/unsigned running processes, and execution from `/tmp` or `/Users/Shared`. | Standard user |
 
@@ -165,6 +230,18 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 
 ---
 
-## 13. Coverage Summary
+## 13. `browsers` — Extensions, Forced Policies & System Proxies
 
-With all 14 modules implemented, **Vision v0.2** covers the full **100% local** security posture, exposure, crypto/PQC, database, AI/MCP/skill, workstation hardening, and opt-in AppSec surface across Linux and Windows without agents or databases. Items intentionally outside local scope (Fleet Mode multi-host dashboard, CISA KEV lookup, external `nmap` probes, `Diun` registry checks, and native Matrix/Telegram/SMTP connectors) are tracked in [ROADMAP.md](ROADMAP.md).
+| OS | Command / API Used | Purpose | What It Monitors | Privileges |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux / Windows / macOS** | Profile file parsing (`manifest.json` for Chrome/Chromium/Edge/Brave, `extensions.json` for Firefox) | Inventories installed browser extensions, computes a deterministic SHA-256 baseline, and inspects requested permissions. | Extension baseline drift (`--diff`) and high-risk permissions (`<all_urls>`, `*://*/*`, `http://*/*`, `https://*/*`, `nativeMessaging`, `debugger`, `proxy`, `webRequestBlocking` -> `LOW`). | User read access |
+| **Windows** | `winreg` (`HKLM`/`HKCU` `Software\Policies\{Google\Chrome,Microsoft\Edge,BraveSoftware\Brave,Mozilla\Firefox}`) | Reads managed browser policy registry keys and `ExtensionInstallForcelist`. | Forced policies (`ExtensionInstallForcelist`, `ProxyServer`, `ProxyPacUrl` -> `MEDIUM`, potential enterprise/adware persistence). | Standard user |
+| **Linux** | JSON files in `/etc/opt/chrome/policies/managed`, `/etc/chromium/policies/managed`, `/etc/opt/edge/policies/managed`, `/etc/firefox/policies/policies.json` | Reads system-wide managed Chromium/Firefox browser policies. | Forced `ExtensionInstallForcelist`, `ProxyServer`, or `ProxyPacUrl` policies (`MEDIUM`). | File read access |
+| **macOS** | `plistlib` (`/Library/Managed Preferences/com.google.Chrome.plist`, `com.microsoft.Edge.plist`) | Reads macOS managed browser preference `.plist` files. | Forced `ExtensionInstallForcelist`, `ProxyServer`, or `ProxyPacUrl` policies (`MEDIUM`). | Standard user |
+| **Linux / Windows / macOS** | `winreg` (`Internet Settings\ProxyEnable`, `ProxyServer`, `AutoConfigURL`) + `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars | Detects active system or PAC proxy configurations (redacting `user:pass@` credentials). | Active system proxy or PAC URL (`LOW`). | Standard user |
+
+---
+
+## 14. Coverage Summary
+
+With all 15 modules implemented, **Vision v0.2** covers the full **100% local** security posture, exposure, crypto/PQC, database, AI/MCP/skill, browser, boot/firmware/governance, 24h critical events, passive Sysmon, workstation hardening, and opt-in AppSec/compliance surface across **Linux**, **Windows**, and **macOS** without resident daemons or databases. Items intentionally outside local scope (Fleet Mode multi-host dashboard, CISA KEV lookup, external `nmap` probes, `Diun` registry checks, and native Matrix/Telegram/SMTP connectors) or deferred host enhancements are tracked in [ROADMAP.md](ROADMAP.md).

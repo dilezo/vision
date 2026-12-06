@@ -47,9 +47,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hardening": {
         "run_lynis": False,
         "run_trivy_config": False,
+        "run_hardeningkitty": False,
+        "run_openscap": False,
+        "run_pingcastle": False,
     },
     "persistence": {
         "enabled": True,
+        "run_autorunsc": False,
     },
     "backups": {
         "targets": [],
@@ -66,6 +70,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "run_external_scanners": True,
         "extra_mcp_configs": [],
         "extra_skill_paths": [],
+    },
+    "browsers": {
+        "enabled": True,
     },
     "runtime": {
         "unsigned_allowlist": [],
