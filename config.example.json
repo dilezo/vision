@@ -7,18 +7,26 @@
     "max_entries": 90
   },
   "network": {
-    "exposed_ports_whitelist": [22, 80, 443]
+    "exposed_ports_whitelist": [
+      80,
+      443
+    ]
   },
   "crypto": {
     "tls_targets": [],
-    "local_cert_paths": ["/etc/letsencrypt/live"],
+    "local_cert_paths": [
+      "/etc/letsencrypt/live"
+    ],
     "local_key_paths": [],
     "cert_expiry_warn_days": 15,
     "cert_expiry_crit_days": 7,
     "audit_ssh_local": true
   },
   "cve": {
-    "severities": ["HIGH", "CRITICAL"],
+    "severities": [
+      "HIGH",
+      "CRITICAL"
+    ],
     "ignore_unfixed": true,
     "scan_rootfs": false,
     "scan_docker_images": true

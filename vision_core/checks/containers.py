@@ -54,7 +54,7 @@ def run_check(config: dict) -> CheckResult:
             metadata={"error": err},
         )
 
-    whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [22, 80, 443]))
+    whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [80, 443]))
     containers: list[dict] = []
     findings: list[Finding] = []
 

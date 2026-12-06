@@ -799,8 +799,11 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
     unknown_fw = fw_active and not fw_known
     shielded = fw_active and fw_known and (not is_fw_open) and ("docker" not in exe)
 
+    if port in whitelist:
+        return {"role": "Whitelisted", "policy": "Whitelisted", "alert_severity": None, "title": "", "remediation": ""}
+
     # An OpenSSH server on a Windows workstation is almost never intended: optional installers
-    # (e.g. the Win32-OpenSSH MSI) start sshd automatically. Flag it even though 22 is whitelisted.
+    # (e.g. the Win32-OpenSSH MSI) start sshd automatically, unless explicitly whitelisted.
     if os.name == "nt" and proto_base == "tcp" and exe == "sshd.exe" and _is_windows_workstation():
         public_open = is_fw_open or not fw_active
         return {
@@ -814,9 +817,6 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "If you need it: set 'PasswordAuthentication no' in C:\\ProgramData\\ssh\\sshd_config and keep the rule on the Private profile only."
             ),
         }
-
-    if port in whitelist:
-        return {"role": "Whitelisted", "policy": "Whitelisted", "alert_severity": None, "title": "", "remediation": ""}
 
     if scope == "link-local":
         return {"role": "Link-Local", "policy": "Local Scope", "alert_severity": None, "title": "", "remediation": ""}
@@ -963,7 +963,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
 
 def run_check(config: dict) -> CheckResult:
     """Inspect exposed listening sockets and firewall activation state."""
-    whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [22, 80, 443]))
+    whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [80, 443]))
     virtual_ips = _detect_virtual_switch_ips()
     fw_meta: dict = {}
     if os.name == "nt":
