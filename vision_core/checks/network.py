@@ -553,6 +553,7 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
     ps_exe = which("powershell") or which("pwsh")
     if ps_exe:
         pf_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$rules = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop); "
             "$pm = @{}; Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | ForEach-Object { $pm[$_.InstanceID] = $_ }; "
             "$am = @{}; Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | ForEach-Object { $am[$_.InstanceID] = $_ }; "
@@ -716,6 +717,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         or f"any:{port}" in pub_ports
         or (bool(exe) and exe in pub_apps)
     )
+    unknown_fw = fw_active and not fw_known
     shielded = fw_active and fw_known and (not is_fw_open) and ("docker" not in exe)
 
     if port in whitelist:
@@ -739,39 +741,52 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
     if os.name == "nt":
         rpc_exes = {"lsass.exe", "wininit.exe", "services.exe", "svchost.exe", "spoolsv.exe", "winlogon.exe", "system", "wmiprvse.exe"}
         if (proto_base == "tcp" and port == 135) or (proto_base == "tcp" and port >= 49152 and exe in rpc_exes):
-            if fw_active and not is_fw_open:
+            if shielded:
                 return {"role": "Windows RPC", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
+            if unknown_fw:
+                return {"role": "Windows RPC", "policy": "Unknown (Need Admin)", "alert_severity": None, "title": "", "remediation": ""}
             return {
                 "role": "Windows RPC",
                 "policy": "Firewall OPEN",
                 "alert_severity": Severity.HIGH,
                 "title": f"Windows RPC port {proto_base.upper()}/{port} reachable (firewall off or open)",
-                "remediation": "Enable Windows Defender Firewall and block inbound TCP/135 and dynamic RPC on Public networks.",
+                "remediation": (
+                    "Block inbound RPC on Public networks in PowerShell (Admin): "
+                    f"New-NetFirewallRule -DisplayName 'Block RPC {port}' -Direction Inbound -Protocol TCP -LocalPort {port} -Profile Public -Action Block"
+                ),
             }
 
         if port in {137, 138, 139, 445}:
-            if fw_active and not is_fw_open:
+            if shielded:
                 return {"role": "SMB / NetBIOS", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
+            if unknown_fw:
+                return {"role": "SMB / NetBIOS", "policy": "Unknown (Need Admin)", "alert_severity": None, "title": "", "remediation": ""}
             return {
                 "role": "SMB / NetBIOS",
                 "policy": "Firewall OPEN",
                 "alert_severity": Severity.HIGH,
                 "title": f"Windows SMB/NetBIOS port {proto_base.upper()}/{port} exposed in Public firewall",
-                "remediation": "Disable 'File and Printer Sharing' inbound rules on Public networks (Disable-NetFirewallRule -DisplayGroup 'File and Printer Sharing').",
+                "remediation": (
+                    "Disable Public SMB sharing in PowerShell (Admin): "
+                    "Disable-NetFirewallRule -DisplayGroup 'File and Printer Sharing' (or scope rules to Private profile only)."
+                ),
             }
 
         if port == 53 and exe == "svchost.exe":
-            if fw_active and not is_fw_open:
+            if shielded:
                 return {"role": "WSL2 / ICS DNS Proxy", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
-            if is_fw_open or not fw_active:
-                return {
-                    "role": "WSL2 / ICS DNS Proxy",
-                    "policy": "Firewall OPEN",
-                    "alert_severity": Severity.MEDIUM,
-                    "title": f"Windows ICS DNS proxy ({proto_base.upper()}/53) is exposed in Public firewall",
-                    "remediation": "Block inbound port 53 on the Public profile in Windows Defender Firewall.",
-                }
-            return {"role": "WSL2 / ICS DNS Proxy", "policy": "Local Discovery", "alert_severity": None, "title": "", "remediation": ""}
+            if unknown_fw:
+                return {"role": "WSL2 / ICS DNS Proxy", "policy": "Unknown (Need Admin)", "alert_severity": None, "title": "", "remediation": ""}
+            return {
+                "role": "WSL2 / ICS DNS Proxy",
+                "policy": "Firewall OPEN",
+                "alert_severity": Severity.MEDIUM,
+                "title": f"Windows ICS DNS proxy ({proto_base.upper()}/53) is exposed in Public firewall",
+                "remediation": (
+                    "Block inbound DNS on Public profile in PowerShell (Admin): "
+                    f"New-NetFirewallRule -DisplayName 'Block ICS DNS {port}' -Direction Inbound -Protocol {proto_base.upper()} -LocalPort {port} -Profile Public -Action Block"
+                ),
+            }
 
         if proto_base == "udp" and port == 5355:
             return {
@@ -779,7 +794,10 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "policy": "Review (Hardening)",
                 "alert_severity": Severity.LOW,
                 "title": "LLMNR multicast name resolution is active on UDP/5355",
-                "remediation": "Disable LLMNR via Group Policy (Turn off multicast name resolution) or set HKLM\\Software\\Policies\\Microsoft\\Windows NT\\DNSClient\\EnableMulticast=0.",
+                "remediation": (
+                    'Disable LLMNR in PowerShell (Admin): New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient" '
+                    "-Force | New-ItemProperty -Name EnableMulticast -Value 0 -PropertyType DWord -Force"
+                ),
             }
 
         disc_role = _WIN_DISCOVERY_ROLES.get((proto_base, port))
@@ -787,14 +805,21 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
             return {"role": disc_role, "policy": "Local Discovery", "alert_severity": None, "title": "", "remediation": ""}
 
         if port in {902, 903, 912, 913} or "vmware-authd" in exe:
-            sev = Severity.HIGH if (not fw_active or is_fw_open) else Severity.LOW
-            pol = "Firewall OPEN" if (not fw_active or is_fw_open) else "Firewall Blocked"
+            if not fw_active or is_fw_open:
+                sev, pol = Severity.HIGH, "Firewall OPEN"
+            elif unknown_fw:
+                sev, pol = Severity.LOW, "Unknown (Need Admin)"
+            else:
+                sev, pol = Severity.LOW, "Firewall Blocked"
             return {
                 "role": "VMware Auth Daemon",
                 "policy": pol,
                 "alert_severity": sev,
                 "title": f"VMware Auth Daemon listening on {proto_base.upper()}/{port} ({item.get('addr', '')})",
-                "remediation": f"Stop 'VMware Authorization Service' if remote VM console access is unneeded, or verify vmware-authd.exe (TCP/{port}) is blocked inbound in Windows Defender Firewall.",
+                "remediation": (
+                    f"Block inbound in PowerShell (Admin): New-NetFirewallRule -DisplayName 'Block VMware Auth {port}' "
+                    f"-Direction Inbound -Protocol TCP -LocalPort {port} -Action Block (or stop VMAuthdService if remote VM access is unneeded)."
+                ),
             }
 
     if sys.platform == "darwin":
@@ -812,14 +837,22 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
     svc_label = exe or "this service"
     if port == 3389:
         remed = "Disable Remote Desktop if unneeded, or restrict TCP/3389 to VPN or trusted IPs in the firewall."
-    elif shielded:
-        remed = f"Currently blocked inbound by the host firewall; configure {svc_label} to bind to 127.0.0.1:{port} for defense-in-depth, or add {port} to exposed_ports_whitelist."
+    elif os.name == "nt":
+        remed = (
+            f"Block inbound in PowerShell (Admin): New-NetFirewallRule -DisplayName 'Block {proto_base.upper()}/{port}' "
+            f"-Direction Inbound -Protocol {proto_base.upper()} -LocalPort {port} -Action Block — or bind {svc_label} to 127.0.0.1 / add {port} to exposed_ports_whitelist."
+        )
+    elif sys.platform == "darwin":
+        remed = f"Bind {svc_label} to 127.0.0.1:{port}, enable macOS Application Firewall (System Settings -> Network -> Firewall), or add {port} to exposed_ports_whitelist."
     else:
-        remed = f"Configure {svc_label} to bind to 127.0.0.1:{port}, block inbound {proto_base.upper()}/{port} in the host firewall, or add {port} to exposed_ports_whitelist."
+        remed = f"Bind {svc_label} to 127.0.0.1:{port}, or block inbound via UFW: sudo ufw deny {port}/{proto_base} (or add {port} to exposed_ports_whitelist)."
 
     if shielded:
         sev = Severity.LOW if (os.name == "nt" or sys.platform == "darwin") else Severity.MEDIUM
         pol = "Firewall Blocked"
+    elif unknown_fw:
+        sev = Severity.MEDIUM
+        pol = "Unknown (Need Admin)"
     else:
         sev = Severity.HIGH
         pol = "Firewall OPEN" if (is_fw_open or not fw_active) else "Exposed"

@@ -49,8 +49,8 @@ def elevation_context() -> tuple[bool, str]:
     if os.name == "nt":
         return (
             False,
-            "Running without Administrator rights — Security Event Log (Event 4625), BitLocker status, "
-            "and protected system details could not be fully verified. Re-run in an elevated Administrator terminal for 100% coverage.",
+            "Running without Administrator rights — Windows Defender Firewall inbound rules, Security Event Log (Event 4625), "
+            "BitLocker status, and protected system details could not be fully verified. Re-run in an elevated Administrator terminal for 100% coverage.",
         )
     if sys.platform == "darwin":
         return (

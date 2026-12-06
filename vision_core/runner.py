@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -18,6 +19,31 @@ class CmdResult:
     not_found: bool = False
 
 
+def _decode_bytes(raw: bytes | str | None) -> str:
+    """Decode subprocess bytes trying strict UTF-8 first, then Windows OEM/ANSI codepages."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if os.name == "nt":
+        oem_cp = None
+        try:
+            import ctypes
+            oem_cp = f"cp{ctypes.windll.kernel32.GetOEMCP()}"
+        except Exception:
+            oem_cp = None
+        for enc in [c for c in (oem_cp, "cp850", "cp1252") if c]:
+            try:
+                return raw.decode(enc)
+            except (LookupError, UnicodeDecodeError):
+                continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def which(cmd: str) -> str | None:
     """Locate an executable on PATH without shell expansion."""
     return shutil.which(cmd)
@@ -30,22 +56,23 @@ def run_cmd(args: list[str], timeout: int = 30) -> CmdResult:
             args,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=False,
             timeout=timeout,
             shell=False,
         )
         return CmdResult(
             returncode=proc.returncode,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
+            stdout=_decode_bytes(proc.stdout),
+            stderr=_decode_bytes(proc.stderr),
         )
     except FileNotFoundError:
         return CmdResult(returncode=127, stdout="", stderr=f"Command not found: {args[0]}", not_found=True)
     except OSError as exc:
         return CmdResult(returncode=126, stdout="", stderr=str(exc), not_found=True)
     except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return CmdResult(returncode=124, stdout=out, stderr=err, timed_out=True)
+        return CmdResult(
+            returncode=124,
+            stdout=_decode_bytes(exc.stdout),
+            stderr=_decode_bytes(exc.stderr),
+            timed_out=True,
+        )

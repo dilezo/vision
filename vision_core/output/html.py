@@ -157,6 +157,7 @@ def _render_network_inventory(chk: CheckResult) -> str:
         policy_colors = {
             "Whitelisted": "#52c41a",
             "Firewall Blocked": "#36cfc9",
+            "Unknown (Need Admin)": "#8b949e",
             "Local Scope": "#69b1ff",
             "Local Discovery": "#69b1ff",
             "OS Ephemeral": "#8b949e",
@@ -888,9 +889,12 @@ def render_html(
   .prog-lbl {{ font-size:0.82rem; font-weight:700; white-space:nowrap; }}
 
   table {{ width:100%; border-collapse:collapse; margin-top:4px; }}
-  th, td {{ text-align:left; padding:8px; border-bottom:1px solid var(--border); font-size:0.85rem; }}
-  th {{ color:var(--muted); font-weight:600; font-size:0.78rem; text-transform:uppercase; position:sticky; top:0; background:var(--panel); }}
-  .tbl-scroll {{ max-height:420px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; }}
+  th, td {{ text-align:left; padding:9px 12px; border-bottom:1px solid var(--border); font-size:0.85rem; vertical-align:middle; }}
+  th {{ color:var(--muted); font-weight:600; font-size:0.78rem; text-transform:uppercase; position:sticky; top:0; background:var(--panel); z-index:2; }}
+  .tbl-scroll {{ max-height:420px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; margin-bottom:14px; }}
+  .tbl-scroll table {{ margin-top:0; }}
+  .svc-head {{ margin:16px 0 8px 0; font-size:0.9rem; color:var(--text); display:flex; align-items:center; justify-content:space-between; }}
+  .info-card {{ margin-top:10px; }}
   .badge {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.73rem; font-weight:700; white-space:nowrap; }}
   .muted {{ color:var(--muted); font-size:0.86rem; }}
 
