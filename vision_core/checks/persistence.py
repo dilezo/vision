@@ -6,11 +6,23 @@ import csv
 import hashlib
 import io
 import os
+import re
 import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
+from vision_core.win_trust import (
+    extract_executable_path,
+    has_unquoted_service_spaces,
+    is_suspicious_exec_path,
+    is_windows_system_path,
+    verify_file_signature,
+)
+
+
+def _safe_id(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", value).strip("_")[:48] or "item"
 
 
 def _short_hash(items: list[str]) -> str:
@@ -197,12 +209,16 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
 
     findings: list[Finding] = []
     meta: dict = {}
+    sig_cache: dict[str, str] = {}
 
-    # 1. Startup Run keys (HKLM + HKCU)
+    # 1. Startup Run & RunOnce keys (HKLM + HKCU) with binary signature checks
     run_entries: list[str] = []
+    autorun_entries: list[dict] = []
     locations = [
-        (winreg.HKEY_LOCAL_MACHINE, "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-        (winreg.HKEY_CURRENT_USER, "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_LOCAL_MACHINE, "HKLM\\Run", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_CURRENT_USER, "HKCU\\Run", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_LOCAL_MACHINE, "HKLM\\RunOnce", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"),
+        (winreg.HKEY_CURRENT_USER, "HKCU\\RunOnce", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"),
     ]
     for hive, prefix, subkey in locations:
         try:
@@ -211,13 +227,63 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
                 while True:
                     try:
                         name, val, _ = winreg.EnumValue(key, idx)
-                        run_entries.append(f"{prefix}:{name}={val}")
+                        val_str = str(val)
+                        short_pref = prefix.split("\\", 1)[0]
+                        run_entries.append(f"{short_pref}:{name}={val_str}")
+                        exe_path = extract_executable_path(val_str)
+                        sig = "OS / Std" if (exe_path and is_windows_system_path(exe_path)) else verify_file_signature(exe_path, sig_cache)
+                        autorun_entries.append({
+                            "name": str(name),
+                            "location": prefix,
+                            "command": val_str,
+                            "path": exe_path or "",
+                            "signature": sig,
+                        })
+                        susp, susp_reason = is_suspicious_exec_path(exe_path or val_str)
+                        sname = _safe_id(f"{prefix}_{name}")
+                        if sig == "Tampered":
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:autorun:tampered:{sname}",
+                                    category="persistence",
+                                    severity=Severity.CRITICAL,
+                                    title=f"Registry autorun '{name}' has an INVALID/TAMPERED signature",
+                                    detail=f"{prefix}: {val_str}",
+                                    remediation=f"Remove '{name}' from {prefix} immediately and scan '{exe_path or val_str}' for malware.",
+                                    source="winreg + WinVerifyTrust",
+                                )
+                            )
+                        elif susp:
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:autorun:suspicious-path:{sname}",
+                                    category="persistence",
+                                    severity=Severity.HIGH,
+                                    title=f"Registry autorun '{name}' executes from suspicious directory ({susp_reason})",
+                                    detail=f"{prefix}: {val_str} (Signature: {sig})",
+                                    remediation=f"Inspect '{exe_path or val_str}' and remove the autorun entry '{name}' from {prefix} if unrecognized.",
+                                    source="winreg Run",
+                                )
+                            )
+                        elif sig in {"Unsigned", "Untrusted"}:
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:autorun:unsigned:{sname}",
+                                    category="persistence",
+                                    severity=Severity.LOW,
+                                    title=f"Registry autorun '{name}' points to an {sig.lower()} binary",
+                                    detail=f"{prefix}: {exe_path or val_str}",
+                                    remediation=f"Verify that '{name}' ({exe_path or val_str}) is legitimate, or remove it from {prefix}.",
+                                    source="winreg + WinVerifyTrust",
+                                )
+                            )
                         idx += 1
                     except OSError:
                         break
         except OSError:
             pass
 
+    meta["autorun_entries"] = autorun_entries
     r_digest = _short_hash(run_entries)
     meta["run_keys_count"] = len(run_entries)
     findings.append(
@@ -231,6 +297,111 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
             source="winreg Run",
         )
     )
+
+    # 1b. High-risk DLL Injection & Logon Hijack Registry Keys (AppInit_DLLs, Winlogon, IFEO)
+    for label, subkey in [
+        ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows"),
+        ("WOW6432Node", r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows"),
+    ]:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as wk:
+                try:
+                    load_appinit, _ = winreg.QueryValueEx(wk, "LoadAppInit_DLLs")
+                except OSError:
+                    load_appinit = 0
+                try:
+                    appinit_dlls, _ = winreg.QueryValueEx(wk, "AppInit_DLLs")
+                except OSError:
+                    appinit_dlls = ""
+                if int(load_appinit or 0) == 1 and str(appinit_dlls or "").strip():
+                    findings.append(
+                        Finding(
+                            id=f"persistence:windows:appinit-dlls:{label.lower()}",
+                            category="persistence",
+                            severity=Severity.CRITICAL,
+                            title=f"AppInit_DLLs injection is enabled ({label})",
+                            detail=f"LoadAppInit_DLLs=1, AppInit_DLLs={appinit_dlls}",
+                            remediation="Set LoadAppInit_DLLs=0 and clear AppInit_DLLs unless explicitly required by verified security software.",
+                            source="winreg AppInit_DLLs",
+                        )
+                    )
+        except OSError:
+            pass
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon") as wl:
+            try:
+                shell_val, _ = winreg.QueryValueEx(wl, "Shell")
+                shell_low = str(shell_val).strip().lower()
+                if shell_low and shell_low not in {"explorer.exe", "c:\\windows\\explorer.exe"}:
+                    findings.append(
+                        Finding(
+                            id="persistence:windows:winlogon-shell",
+                            category="persistence",
+                            severity=Severity.HIGH,
+                            title="Non-standard Winlogon Shell registry value",
+                            detail=f"Winlogon\\Shell = {shell_val}",
+                            remediation="Restore Winlogon\\Shell to 'explorer.exe' unless a custom shell is intentionally deployed.",
+                            source="winreg Winlogon",
+                        )
+                    )
+            except OSError:
+                pass
+            try:
+                ui_val, _ = winreg.QueryValueEx(wl, "Userinit")
+                ui_parts = [p.strip() for p in str(ui_val).split(",") if p.strip()]
+                unexpected_ui = [p for p in ui_parts if not (p.lower() == "userinit.exe" or p.lower().endswith("\\system32\\userinit.exe"))]
+                if unexpected_ui:
+                    findings.append(
+                        Finding(
+                            id="persistence:windows:winlogon-userinit",
+                            category="persistence",
+                            severity=Severity.HIGH,
+                            title="Additional binary registered in Winlogon Userinit",
+                            detail=f"Unexpected Userinit entry: {', '.join(unexpected_ui)}",
+                            remediation="Restore Winlogon\\Userinit to 'C:\\Windows\\system32\\userinit.exe,' after investigating extra entries.",
+                            source="winreg Winlogon",
+                        )
+                    )
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    ifeo_hits: list[str] = []
+    ifeo_root = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ifeo_root) as ik:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(ik, idx)
+                    idx += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(ik, sub) as sk:
+                        dbg, _ = winreg.QueryValueEx(sk, "Debugger")
+                        dbg_str = str(dbg).strip()
+                        if dbg_str:
+                            ifeo_hits.append(f"{sub} -> {dbg_str}")
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:windows:ifeo-debugger:{_safe_id(sub)}",
+                                    category="persistence",
+                                    severity=Severity.HIGH,
+                                    title=f"IFEO Debugger hijack registered for '{sub}'",
+                                    detail=f"Image File Execution Options\\{sub}\\Debugger = {dbg_str}",
+                                    remediation=f"Remove the IFEO Debugger value under '{sub}' unless intentionally configured for software debugging.",
+                                    source="winreg IFEO",
+                                )
+                            )
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    if ifeo_hits:
+        meta["ifeo_debuggers"] = ifeo_hits
 
     # 2. Local Administrators group (EN + FR names)
     admins: list[str] = []
@@ -264,18 +435,43 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
             )
         )
 
-    # 3. Non-Microsoft Scheduled Tasks (schtasks)
-    sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/NH"], timeout=15)
+    # 3. Non-Microsoft Scheduled Tasks (schtasks /V with /NH fallback)
+    sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/V", "/NH"], timeout=15)
+    verbose_tasks = sch_res.returncode == 0 and bool(sch_res.stdout.strip())
+    if not verbose_tasks:
+        sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/NH"], timeout=15)
     if sch_res.returncode == 0 and sch_res.stdout.strip():
-        custom_tasks: set[str] = set()
+        custom_tasks: dict[str, str] = {}
         for row in csv.reader(io.StringIO(sch_res.stdout)):
             if not row:
                 continue
-            tname = row[0].strip()
+            if verbose_tasks and len(row) >= 2 and row[1].strip().startswith("\\"):
+                tname = row[1].strip()
+                tcmd = row[8].strip() if len(row) > 8 else ""
+            else:
+                tname = row[0].strip()
+                tcmd = ""
             if tname.startswith("\\") and not tname.startswith("\\Microsoft\\"):
-                custom_tasks.add(tname)
-        sorted_tasks = sorted(custom_tasks)
+                if tname not in custom_tasks:
+                    custom_tasks[tname] = tcmd
+        sorted_tasks = sorted(custom_tasks.keys())
         meta["custom_schtasks_count"] = len(sorted_tasks)
+        for tname in sorted_tasks:
+            tcmd = custom_tasks[tname]
+            if tcmd:
+                susp, susp_reason = is_suspicious_exec_path(tcmd)
+                if susp:
+                    findings.append(
+                        Finding(
+                            id=f"persistence:schtask:suspicious-path:{_safe_id(tname)}",
+                            category="persistence",
+                            severity=Severity.HIGH,
+                            title=f"Scheduled task '{tname}' runs from suspicious path ({susp_reason})",
+                            detail=f"Command: {tcmd[:200]}",
+                            remediation=f"Inspect and delete unrecognized scheduled task '{tname}' via Task Scheduler or schtasks.",
+                            source="schtasks",
+                        )
+                    )
         if sorted_tasks:
             s_digest = _short_hash(sorted_tasks)
             findings.append(
@@ -290,8 +486,10 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
                 )
             )
 
-    # 4. Windows auto-start Win32 services (HKLM\SYSTEM\CurrentControlSet\Services, Start=2)
+    # 4. Windows auto-start Win32 services (Start=2) + signatures & unquoted path audit
     auto_services: list[dict] = []
+    unsigned_svcs = 0
+    unquoted_svcs = 0
     services_root = r"SYSTEM\CurrentControlSet\Services"
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, services_root) as svcs_key:
@@ -313,20 +511,81 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
                             img_path = str(img_raw).strip()
                         except OSError:
                             img_path = ""
-                        img_low = img_path.lower()
-                        is_system = (
-                            "\\windows\\system32\\" in img_low
-                            or "%systemroot%\\system32\\" in img_low
-                            or img_low.startswith("system32\\")
-                        )
+
+                        is_tp = bool(img_path) and not is_windows_system_path(img_path)
+                        exe_path = extract_executable_path(img_path) if img_path else None
+                        sig = "OS / Std" if not is_tp else verify_file_signature(exe_path, sig_cache)
+
+                        if img_path and has_unquoted_service_spaces(img_path):
+                            unquoted_svcs += 1
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:windows:unquoted-service:{_safe_id(svc_name)}",
+                                    category="persistence",
+                                    severity=Severity.MEDIUM,
+                                    title=f"Unquoted Windows service path on '{svc_name}'",
+                                    detail=f"ImagePath: {img_path}",
+                                    remediation=f"Enclose the executable path in double quotes under HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc_name}\\ImagePath.",
+                                    source="winreg Services",
+                                )
+                            )
+
+                        if is_tp:
+                            susp, susp_reason = is_suspicious_exec_path(exe_path or img_path)
+                            if sig == "Tampered":
+                                unsigned_svcs += 1
+                                findings.append(
+                                    Finding(
+                                        id=f"persistence:service:tampered:{_safe_id(svc_name)}",
+                                        category="persistence",
+                                        severity=Severity.CRITICAL,
+                                        title=f"Auto-start service '{svc_name}' has an INVALID/TAMPERED signature",
+                                        detail=f"Binary: {exe_path or img_path}",
+                                        remediation=f"Stop and disable service '{svc_name}' immediately and scan '{exe_path or img_path}'.",
+                                        source="WinVerifyTrust",
+                                    )
+                                )
+                            elif susp:
+                                findings.append(
+                                    Finding(
+                                        id=f"persistence:service:suspicious-path:{_safe_id(svc_name)}",
+                                        category="persistence",
+                                        severity=Severity.HIGH,
+                                        title=f"Auto-start service '{svc_name}' runs from suspicious directory ({susp_reason})",
+                                        detail=f"ImagePath: {img_path} (Signature: {sig})",
+                                        remediation=f"Investigate service '{svc_name}' and remove it if unauthorized.",
+                                        source="winreg Services",
+                                    )
+                                )
+                            elif sig in {"Unsigned", "Untrusted"}:
+                                unsigned_svcs += 1
+                                findings.append(
+                                    Finding(
+                                        id=f"persistence:service:unsigned:{_safe_id(svc_name)}",
+                                        category="persistence",
+                                        severity=Severity.MEDIUM,
+                                        title=f"Auto-start service '{svc_name}' uses an {sig.lower()} binary",
+                                        detail=f"Binary: {exe_path or img_path}",
+                                        remediation=f"Verify unsigned service '{svc_name}' ({exe_path or img_path}); disable or remove it if unrecognized.",
+                                        source="WinVerifyTrust",
+                                    )
+                                )
+
                         auto_services.append(
-                            {"name": svc_name, "detail": img_path or "(no ImagePath)", "third_party": bool(img_path) and not is_system}
+                            {
+                                "name": svc_name,
+                                "detail": img_path or "(no ImagePath)",
+                                "third_party": is_tp,
+                                "signature": sig,
+                            }
                         )
                 except (OSError, ValueError, TypeError):
                     continue
     except OSError:
         pass
 
+    meta["unsigned_services_count"] = unsigned_svcs
+    meta["unquoted_services_count"] = unquoted_svcs
     if auto_services:
         auto_services.sort(key=lambda s: (not s["third_party"], s["name"].lower()))
         third_party_list = [s for s in auto_services if s["third_party"]]
@@ -347,7 +606,7 @@ def _check_windows_persistence() -> tuple[list[Finding], str, dict]:
             )
         )
 
-    return findings, "winreg + net localgroup + schtasks", meta
+    return findings, "winreg + WinVerifyTrust + net localgroup + schtasks", meta
 
 
 def _check_macos_persistence() -> tuple[list[Finding], str, dict]:

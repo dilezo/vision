@@ -217,9 +217,24 @@ def rows_html(rows: list[str]) -> str:
     return "".join(rows)
 
 
+def _sig_badge(sig: str) -> str:
+    colors = {
+        "Signed": "#52c41a",
+        "OS / Std": "#69b1ff",
+        "Tampered": "#ff4d4f",
+        "Unsigned": "#faad14",
+        "Untrusted": "#ff7a45",
+        "Missing": "#8b949e",
+        "Unchecked": "#8b949e",
+    }
+    c = colors.get(sig, "#8b949e")
+    return f"<span class='badge' style='background:{c}22;color:{c};border:1px solid {c}55'>{html.escape(sig)}</span>"
+
+
 def _render_persistence_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     services = meta.get("startup_services", []) or []
+    autoruns = meta.get("autorun_entries", []) or []
     tp_count = int(meta.get("third_party_startup_services_count", 0) or 0)
 
     tiles = [
@@ -227,8 +242,14 @@ def _render_persistence_inventory(chk: CheckResult) -> str:
     ]
     if tp_count or "third_party_startup_services_count" in meta:
         tiles.append(_metric_tile("3rd-Party Services", str(tp_count), "#faad14" if tp_count else "#52c41a"))
+    if "unsigned_services_count" in meta:
+        us = int(meta["unsigned_services_count"])
+        tiles.append(_metric_tile("Unsigned Services", str(us), "#ff7a45" if us else "#52c41a"))
+    if "unquoted_services_count" in meta:
+        uq = int(meta["unquoted_services_count"])
+        tiles.append(_metric_tile("Unquoted Paths", str(uq), "#faad14" if uq else "#52c41a"))
     if "run_keys_count" in meta:
-        tiles.append(_metric_tile("Run Keys", str(meta["run_keys_count"])))
+        tiles.append(_metric_tile("Run / RunOnce Keys", str(meta["run_keys_count"])))
     if "custom_schtasks_count" in meta:
         tiles.append(_metric_tile("Custom Tasks", str(meta["custom_schtasks_count"])))
     if "local_admins_count" in meta:
@@ -238,44 +259,65 @@ def _render_persistence_inventory(chk: CheckResult) -> str:
     if "ssh_authorized_keys_count" in meta:
         tiles.append(_metric_tile("SSH Keys", str(meta["ssh_authorized_keys_count"])))
 
-    tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>"
+    parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
     if not services:
-        return tiles_html + "<p class='muted'>No startup services inventory collected on this run.</p>"
+        parts.append("<p class='muted'>No startup services inventory collected on this run.</p>")
+    else:
+        rows = []
+        for svc in services:
+            name = str(svc.get("name", ""))
+            detail = str(svc.get("detail", ""))
+            is_tp = bool(svc.get("third_party", False))
+            sig = str(svc.get("signature") or ("Unchecked" if is_tp else "OS / Std"))
+            badge = (
+                "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455'>3rd-party</span>"
+                if is_tp
+                else "<span class='badge' style='background:#69b1ff22;color:#69b1ff;border:1px solid #69b1ff55'>OS / Std</span>"
+            )
+            rows.append(
+                f"<tr class='svc-row' data-tp='{'1' if is_tp else '0'}' data-search='{html.escape((name + ' ' + detail + ' ' + sig).lower())}'>"
+                f"<td><strong>{html.escape(name)}</strong></td>"
+                f"<td>{badge}</td>"
+                f"<td>{_sig_badge(sig)}</td>"
+                f"<td class='muted' style='word-break:break-all;'>{html.escape(detail)}</td>"
+                f"</tr>"
+            )
 
-    rows = []
-    for svc in services:
-        name = str(svc.get("name", ""))
-        detail = str(svc.get("detail", ""))
-        is_tp = bool(svc.get("third_party", False))
-        badge = (
-            "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455'>3rd-party</span>"
-            if is_tp
-            else "<span class='badge' style='background:#69b1ff22;color:#69b1ff;border:1px solid #69b1ff55'>OS / Std</span>"
+        tp_toggle = (
+            "<label class='chk-lbl'><input type='checkbox' id='svc-tp-only' onchange='filterServices()'> Third-party only</label>"
+            if tp_count
+            else ""
         )
-        rows.append(
-            f"<tr class='svc-row' data-tp='{'1' if is_tp else '0'}' data-search='{html.escape((name + ' ' + detail).lower())}'>"
-            f"<td><strong>{html.escape(name)}</strong></td>"
-            f"<td>{badge}</td>"
-            f"<td class='muted' style='word-break:break-all;'>{html.escape(detail)}</td>"
-            f"</tr>"
+        parts.append(
+            "<div class='svc-toolbar'>"
+            "<input type='text' id='svc-search' placeholder='Search startup services by name, signature or binary path...' oninput='filterServices()'>"
+            + tp_toggle
+            + "</div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Service</th><th>Origin</th><th>Signature</th><th>Binary / State</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+            "</div>"
         )
 
-    tp_toggle = (
-        "<label class='chk-lbl'><input type='checkbox' id='svc-tp-only' onchange='filterServices()'> Third-party only</label>"
-        if tp_count
-        else ""
-    )
-    return (
-        tiles_html
-        + "<div class='svc-toolbar'>"
-        + "<input type='text' id='svc-search' placeholder='Search startup services by name or binary path...' oninput='filterServices()'>"
-        + tp_toggle
-        + "</div>"
-        + "<div class='tbl-scroll'>"
-        + "<table><thead><tr><th>Service</th><th>Origin</th><th>Binary / State</th></tr></thead>"
-        + f"<tbody>{''.join(rows)}</tbody></table>"
-        + "</div>"
-    )
+    if autoruns:
+        ar_rows = []
+        for ar in autoruns:
+            ar_rows.append(
+                f"<tr>"
+                f"<td><strong>{html.escape(str(ar.get('name', '')))}</strong></td>"
+                f"<td><code>{html.escape(str(ar.get('location', '')))}</code></td>"
+                f"<td>{_sig_badge(str(ar.get('signature', 'Unchecked')))}</td>"
+                f"<td class='muted' style='word-break:break-all;'>{html.escape(str(ar.get('command', '')))}</td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Registry Autoruns (Run / RunOnce)</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Entry</th><th>Location</th><th>Signature</th><th>Command</th></tr></thead>"
+            f"<tbody>{''.join(ar_rows)}</tbody></table></div>"
+        )
+
+    return "".join(parts)
 
 
 def _render_updates_inventory(chk: CheckResult) -> str:
@@ -444,7 +486,32 @@ def _render_runtime_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile("auditd", "Active" if ad else "Inactive", "#52c41a" if ad else "#faad14"))
     if meta.get("clamav_installed"):
         tiles.append(_metric_tile("ClamAV", "Installed", "#52c41a"))
-    return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+    if "total_processes" in meta:
+        tiles.append(_metric_tile("Running Processes", str(meta["total_processes"])))
+    if "unsigned_procs_count" in meta:
+        up = int(meta["unsigned_procs_count"])
+        tiles.append(_metric_tile("Unsigned Non-OS Procs", str(up), "#faad14" if up else "#52c41a"))
+
+    parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"] if tiles else []
+    procs = meta.get("running_third_party_procs", []) or []
+    if procs:
+        p_rows = []
+        for pr in procs:
+            p_rows.append(
+                f"<tr>"
+                f"<td><strong>{html.escape(str(pr.get('name', '')))}</strong></td>"
+                f"<td><code>{html.escape(str(pr.get('pid', '')))}</code></td>"
+                f"<td>{_sig_badge(str(pr.get('signature', 'Unchecked')))}</td>"
+                f"<td class='muted' style='word-break:break-all;'>{html.escape(str(pr.get('path', '')))}</td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Active Non-OS Processes &amp; Signatures</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Process</th><th>PID</th><th>Signature</th><th>Executable Path</th></tr></thead>"
+            f"<tbody>{''.join(p_rows)}</tbody></table></div>"
+        )
+    return "".join(parts)
 
 
 def _render_databases_inventory(chk: CheckResult) -> str:
