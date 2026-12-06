@@ -207,8 +207,106 @@ def _winverifytrust_offline(file_path: str) -> str:
     return "Unsigned"
 
 
+def _catalog_signer_file(file_path: str) -> str | None:
+    """Return the path of the system catalog (.cat) whose hash list contains file_path, or None.
+
+    Windows OS components (e.g. SystemApps binaries) carry no embedded Authenticode
+    signature: they are signed through a catalog file registered with CatRoot.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    wt = ctypes.WinDLL("wintrust", use_last_error=True)
+
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    wt.CryptCATAdminAcquireContext2.restype = wintypes.BOOL
+    wt.CryptCATAdminAcquireContext2.argtypes = [ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p,
+                                                wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD]
+    wt.CryptCATAdminCalcHashFromFileHandle2.restype = wintypes.BOOL
+    wt.CryptCATAdminCalcHashFromFileHandle2.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
+                                                        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD]
+    wt.CryptCATAdminEnumCatalogFromHash.restype = wintypes.HANDLE
+    wt.CryptCATAdminEnumCatalogFromHash.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                                    wintypes.DWORD, ctypes.c_void_p]
+    wt.CryptCATCatalogInfoFromContext.restype = wintypes.BOOL
+    wt.CryptCATCatalogInfoFromContext.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    wt.CryptCATAdminReleaseCatalogContext.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD]
+    wt.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+
+    class _CATALOG_INFO(ctypes.Structure):
+        _fields_ = [("cbStruct", wintypes.DWORD), ("wszCatalogFile", wintypes.WCHAR * 260)]
+
+    invalid_handle = wintypes.HANDLE(-1).value
+    h_file = k32.CreateFileW(file_path, 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0, None)  # GENERIC_READ, share all, OPEN_EXISTING
+    if not h_file or h_file == invalid_handle:
+        return None
+    try:
+        for alg in ("SHA256", "SHA1"):
+            h_admin = wintypes.HANDLE()
+            if not wt.CryptCATAdminAcquireContext2(ctypes.byref(h_admin), None, alg, None, 0):
+                continue
+            try:
+                cb = wintypes.DWORD(0)
+                wt.CryptCATAdminCalcHashFromFileHandle2(h_admin, h_file, ctypes.byref(cb), None, 0)
+                if not cb.value:
+                    continue
+                buf = (ctypes.c_ubyte * cb.value)()
+                if not wt.CryptCATAdminCalcHashFromFileHandle2(h_admin, h_file, ctypes.byref(cb), buf, 0):
+                    continue
+                h_cat = wt.CryptCATAdminEnumCatalogFromHash(h_admin, buf, cb.value, 0, None)
+                if not h_cat:
+                    continue
+                try:
+                    info = _CATALOG_INFO()
+                    info.cbStruct = ctypes.sizeof(_CATALOG_INFO)
+                    if wt.CryptCATCatalogInfoFromContext(h_cat, ctypes.byref(info), 0):
+                        return info.wszCatalogFile or None
+                finally:
+                    wt.CryptCATAdminReleaseCatalogContext(h_admin, h_cat, 0)
+            finally:
+                wt.CryptCATAdminReleaseContext(h_admin, 0)
+    finally:
+        k32.CloseHandle(h_file)
+    return None
+
+
+_MSIX_ROOT_MARKERS = ("\\program files\\windowsapps\\", "\\windows\\systemapps\\")
+
+
+def msix_package_root(file_path: str) -> Path | None:
+    """Return the MSIX/AppX package root holding file_path if it is a sealed, signed package.
+
+    Store/MSIX binaries are not Authenticode-signed individually: integrity is enforced by
+    the package signature (AppxSignature.p7x) over the block map (AppxBlockMap.xml), and the
+    install folders are writable only by TrustedInstaller.
+    """
+    low = os.path.expandvars(file_path or "").replace("/", "\\").lower()
+    for marker in _MSIX_ROOT_MARKERS:
+        idx = low.find(marker)
+        if idx < 0:
+            continue
+        rest = low[idx + len(marker):]
+        pkg_dir = rest.split("\\", 1)[0]
+        if not pkg_dir or "\\" not in rest:
+            return None
+        root = Path(os.path.expandvars(file_path)[: idx + len(marker) + len(pkg_dir)])
+        try:
+            if (root / "AppxSignature.p7x").is_file() and (root / "AppxBlockMap.xml").is_file():
+                return root
+        except OSError:
+            return None
+    return None
+
+
+TRUSTED_SIGNATURES = frozenset({"Signed", "Package-Signed"})
+
+
 def verify_file_signature(file_path: str | None, cache: dict[str, str] | None = None) -> str:
-    """Verify binary code signature offline: Signed, Unsigned, Tampered, Untrusted, Missing, or Unchecked."""
+    """Verify binary code signature offline: Signed, Package-Signed, Unsigned, Tampered, Untrusted, Missing, or Unchecked."""
     if not file_path:
         return "Unchecked"
     norm = os.path.expandvars(file_path).strip()
@@ -233,6 +331,16 @@ def verify_file_signature(file_path: str | None, cache: dict[str, str] | None = 
                     status = "Package-Signed"
             except Exception:
                 status = "Unchecked"
+            if status == "Unsigned":
+                # No embedded signature: try catalog signing (OS components), then MSIX package signing.
+                try:
+                    cat_file = _catalog_signer_file(norm)
+                except Exception:
+                    cat_file = None
+                if cat_file and _winverifytrust_offline(cat_file) == "Signed":
+                    status = "Signed"
+                elif msix_package_root(norm) is not None:
+                    status = "Package-Signed"
     elif sys.platform == "darwin":
         if which("codesign"):
             res = run_cmd(["codesign", "-v", norm], timeout=5)

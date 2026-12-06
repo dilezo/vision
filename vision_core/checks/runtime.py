@@ -12,6 +12,7 @@ from pathlib import Path
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
 from vision_core.win_trust import (
+    TRUSTED_SIGNATURES,
     enumerate_windows_processes,
     is_suspicious_exec_path,
     is_windows_system_path,
@@ -272,13 +273,13 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
                     )
                 )
             elif susp:
-                if sig not in {"Signed", "Package-Signed"}:
+                if sig not in TRUSTED_SIGNATURES:
                     unsigned_count += 1
                 findings.append(
                     Finding(
                         id=f"runtime:proc:suspicious-path:{sp}",
                         category="runtime",
-                        severity=Severity.CRITICAL if sig not in {"Signed", "Package-Signed"} else Severity.HIGH,
+                        severity=Severity.CRITICAL if sig not in TRUSTED_SIGNATURES else Severity.HIGH,
                         title=f"Running process '{pname}' executing from {susp_reason}",
                         detail=f"PID {proc['pid']} | Path: {ppath} | Signature: {sig}",
                         remediation=f"Investigate and terminate '{pname}' if unauthorized, as it is executing from a transient folder ({ppath}).",
@@ -299,7 +300,7 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
                     )
                 )
 
-        third_party_procs.sort(key=lambda item: (item["signature"] in {"Signed", "Package-Signed", "Allowlisted"}, item["name"].lower()))
+        third_party_procs.sort(key=lambda item: (item["signature"] in TRUSTED_SIGNATURES | {"Allowlisted"}, item["name"].lower()))
         meta["running_third_party_procs"] = third_party_procs[:100]
         meta["unsigned_procs_count"] = unsigned_count
 

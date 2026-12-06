@@ -522,6 +522,31 @@ def _collect_firewall_rule_findings(
     )
 
 
+_MSIX_INLINE_NAME = re.compile(r"^@\{([^_?}]+)_[^?}]*\?ms-resource:")
+_MSIX_PATH_PKG = re.compile(r"\\(?:windowsapps|systemapps)\\([^\\_]+)_", re.IGNORECASE)
+
+
+def _resolve_rule_display_name(dname: str, program: str = "") -> str:
+    """Turn unresolved MSIX resource names (ms-resource:...) into a readable label.
+
+    Store/MSIX firewall rules are registered with indirect strings such as
+    "ms-resource:ProductPkgDisplayName" or "@{Pkg_1.0_x64__id?ms-resource://...}" that
+    Get-NetFirewallRule cannot resolve outside the owning app context.
+    """
+    name = (dname or "").strip()
+    m = _MSIX_INLINE_NAME.match(name)
+    if m:
+        return m.group(1)
+    if not name.lower().startswith("ms-resource:"):
+        return name or "rule"
+    prog = (program or "").strip()
+    if prog and prog.lower() != "any":
+        exe = os.path.basename(prog.replace("\\", "/"))
+        pm = _MSIX_PATH_PKG.search(prog)
+        return f"{exe} [{pm.group(1)}]" if pm else exe
+    return name
+
+
 def _expand_port_spec(spec: str) -> set[int]:
     """Expand a firewall LocalPort spec such as "53", "135,445" or "3128-3159"."""
     ports: set[int] = set()
@@ -663,8 +688,8 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                         is_public = ("public" in prof.lower()) or ("any" in prof.lower())
                         lp = str(it.get("LocalPort") or "").strip()
                         proto = str(it.get("Protocol") or "any").lower()
-                        dname = str(it.get("DisplayName") or "rule").strip()
                         prog = str(it.get("Program") or "").strip()
+                        dname = _resolve_rule_display_name(str(it.get("DisplayName") or "rule"), prog)
 
                         if not lp.isdigit():
                             if is_public and prog and prog.lower() != "any":
@@ -931,7 +956,10 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
 
     svc_label = exe or "this service"
     if port == 3389:
-        remed = "Disable Remote Desktop if unneeded, or restrict TCP/3389 to VPN or trusted IPs in the firewall."
+        remed = (
+            f"Disable Remote Desktop if unneeded, or restrict {proto_base.upper()}/3389 to VPN or trusted IPs in the firewall"
+            + (" (UDP/3389 is the RDP UDP transport of TermService)." if proto_base == "udp" else ".")
+        )
     elif os.name == "nt":
         remed = (
             f"Block inbound in PowerShell (Admin): New-NetFirewallRule -DisplayName 'Block {proto_base.upper()}/{port}' "
@@ -959,6 +987,96 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         "title": f"Exposed port outside whitelist: {proto.upper()}/{port} ({item.get('addr', '')})",
         "remediation": remed,
     }
+
+
+def _windows_exe_paths() -> dict[str, str]:
+    """Map lowercased process basename -> full image path for running Windows processes."""
+    try:
+        from vision_core.win_trust import enumerate_windows_processes
+        procs = enumerate_windows_processes()
+    except Exception:
+        return {}
+    paths: dict[str, str] = {}
+    for proc in procs:
+        name = str(proc.get("name") or "").lower()
+        path = str(proc.get("path") or "")
+        if name and path and name not in paths:
+            paths[name] = path
+    return paths
+
+
+_SHARED_HOST_EXES = frozenset({"svchost.exe", "system", "services.exe", "lsass.exe", "dashost.exe", "wininit.exe"})
+
+
+def _build_port_findings(actionable: list[tuple[str, int, dict, dict]], whitelist: set[int], source: str) -> list[Finding]:
+    """Emit one finding per exposed port, merging generic multi-port exposures of the same process.
+
+    A single service listening on many (often dynamic) ports would otherwise flood the report
+    with one identical finding per port, and churn the baseline diff whenever ports change.
+    """
+    groups: dict[tuple[str, str, str, str], list[tuple[str, int, dict, dict]]] = {}
+    singles: list[tuple[str, int, dict, dict]] = []
+    for entry in actionable:
+        _, _, item, ev = entry
+        proc = str(item.get("proc") or "")
+        exe = _extract_exe_name(proc)
+        pid_m = re.search(r"pid:(\d+)", proc)
+        # Shared service hosts run unrelated services: never merge (or program-block) them.
+        if exe and pid_m and exe not in _SHARED_HOST_EXES and ev["role"] == "App / Service":
+            groups.setdefault((exe, pid_m.group(1), str(ev["alert_severity"]), str(ev["policy"])), []).append(entry)
+        else:
+            singles.append(entry)
+
+    findings: list[Finding] = []
+    exe_paths: dict[str, str] | None = None
+    for (exe, _pid, sev, policy), entries in groups.items():
+        if len(entries) == 1:
+            singles.extend(entries)
+            continue
+        ports = [f"{proto.upper()}/{port}" for proto, port, _, _ in entries]
+        proc_label = str(entries[0][2].get("proc") or exe)
+        exe_label = proc_label.split(" (pid:")[0] or exe
+        if os.name == "nt":
+            if exe_paths is None:
+                exe_paths = _windows_exe_paths()
+            prog = exe_paths.get(exe)
+            prog_hint = f"'{prog}'" if prog else f"'<full path of {exe_label}>' (Get-Process -Id {_pid} | Select Path, as Admin)"
+            remed = (
+                f"Stop or uninstall the software behind {exe_label} if unneeded. Otherwise block it per program rather than per port "
+                f"(its ports may be dynamic) in PowerShell (Admin): New-NetFirewallRule -DisplayName 'Block {exe_label}' "
+                f"-Direction Inbound -Program {prog_hint} -Profile Public -Action Block — or add the ports to exposed_ports_whitelist."
+            )
+        elif sys.platform == "darwin":
+            remed = f"Bind {exe} to 127.0.0.1, block it in the macOS Application Firewall, or add the ports to exposed_ports_whitelist."
+        else:
+            deny = "; ".join(f"sudo ufw deny {port}/{proto}" for proto, port, _, _ in entries[:5])
+            remed = f"Bind {exe} to 127.0.0.1, or block inbound via UFW ({deny}{' ...' if len(entries) > 5 else ''}), or add the ports to exposed_ports_whitelist."
+        findings.append(
+            Finding(
+                id=f"network:proc:{exe}:{sev.lower()}",
+                category="network",
+                severity=sev,
+                title=f"{exe_label} exposes {len(entries)} ports outside whitelist ({policy})",
+                detail=f"Process: {proc_label} | Ports: {', '.join(ports)} | Status: {policy} | Whitelist: {sorted(whitelist)}",
+                remediation=remed,
+                source=source,
+            )
+        )
+
+    for proto, port, item, ev in singles:
+        findings.append(
+            Finding(
+                id=f"network:port:{proto}:{port}",
+                category="network",
+                severity=ev["alert_severity"],
+                title=ev["title"],
+                detail=f"Process: {item['proc'] or 'unknown'} | Role: {ev['role']} | Status: {ev['policy']} | Whitelist: {sorted(whitelist)}",
+                remediation=ev["remediation"],
+                source=source,
+            )
+        )
+    findings.sort(key=lambda f: -Severity.rank(f.severity))
+    return findings
 
 
 def run_check(config: dict) -> CheckResult:
@@ -989,6 +1107,7 @@ def run_check(config: dict) -> CheckResult:
             seen_exposed[key] = (item, scope)
 
     actionable_items: list[dict] = []
+    actionable: list[tuple[str, int, dict, dict]] = []
     exposed_details: list[dict] = []
     for (proto, port), (item, scope) in sorted(seen_exposed.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         ev = _evaluate_socket_exposure(item, scope, whitelist, fw_meta)
@@ -1006,17 +1125,9 @@ def run_check(config: dict) -> CheckResult:
         )
         if ev["alert_severity"] is not None:
             actionable_items.append(item)
-            findings.append(
-                Finding(
-                    id=f"network:port:{proto}:{port}",
-                    category="network",
-                    severity=ev["alert_severity"],
-                    title=ev["title"],
-                    detail=f"Process: {item['proc'] or 'unknown'} | Role: {ev['role']} | Status: {ev['policy']} | Whitelist: {sorted(whitelist)}",
-                    remediation=ev["remediation"],
-                    source=sock_tool,
-                )
-            )
+            actionable.append((proto, port, item, ev))
+
+    findings.extend(_build_port_findings(actionable, whitelist, sock_tool))
 
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     summary = (
