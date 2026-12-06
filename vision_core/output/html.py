@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import json
 from pathlib import Path
 from typing import Any
 
+from vision_core.checks import MODULE_DESCRIPTIONS
 from vision_core.models import CheckResult, Finding, Report, Severity
 
 _SEV_COLORS = {
@@ -686,6 +688,9 @@ def _render_category_visibility_card(chk: CheckResult) -> str:
     if not extra_html and not info_cards:
         extra_html = "<p class='muted'>Status nominal. No extra inventory or notes for this category.</p>"
 
+    mod_desc = MODULE_DESCRIPTIONS.get(chk.category, "")
+    desc_html = f"<div class='vis-desc'>{html.escape(mod_desc)}</div>" if mod_desc else ""
+
     return (
         f"<div class='card vis-card' data-vis-cat='{html.escape(chk.category)}' style='border-top:3px solid {sc};'>"
         f"<div class='vis-head'>"
@@ -695,6 +700,7 @@ def _render_category_visibility_card(chk: CheckResult) -> str:
         f"</div>"
         f"<span class='tool-pill'>{html.escape(chk.tool_used)}</span>"
         f"</div>"
+        f"{desc_html}"
         f"<div class='vis-summary'>{html.escape(chk.summary)}</div>"
         f"{extra_html}"
         f"{info_cards}"
@@ -711,6 +717,23 @@ def render_html(
     counts = report.summary.get("counts", {})
     overall = report.summary.get("overall_status", Severity.OK)
     overall_color = _SEV_COLORS.get(overall, "#8c8c8c")
+    elevated = bool(report.summary.get("elevated", True))
+    elev_hint = str(report.summary.get("elevation_hint", ""))
+    priv_badge = (
+        "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55;'>ADMIN / ROOT</span>"
+        if elevated
+        else "<span class='badge' style='background:#faad1422;color:#faad14;border:1px solid #faad1455;'>NON-ADMIN (PARTIAL)</span>"
+    )
+    priv_banner = (
+        ""
+        if elevated or not elev_hint
+        else (
+            "<div class='priv-banner'>"
+            "<strong style='color:#faad14;'>Partial Visibility (Not Running as Admin / root):</strong> "
+            f"{html.escape(elev_hint)}"
+            "</div>"
+        )
+    )
 
     all_findings = [f for chk in report.checks for f in chk.findings]
     all_findings.sort(key=lambda f: -Severity.rank(f.severity))
@@ -766,6 +789,11 @@ def render_html(
         )
 
     hist_count = len(history) if history else 0
+    cat_descriptions = {
+        "ALL": "Aggregated local security posture, network exposure, cryptographic readiness, and configuration drift across all 14 supervision modules.",
+        **MODULE_DESCRIPTIONS,
+    }
+    cat_desc_json = json.dumps(cat_descriptions).replace("</", "<\\/")
     history_table = "<p class='muted'>No scan history recorded yet.</p>"
     if history:
         hist_rows = []
@@ -822,8 +850,10 @@ def render_html(
   .nav-count {{ font-size:0.72rem; color:var(--muted); padding:1px 6px; border-radius:999px; border:1px solid var(--border); white-space:nowrap; }}
 
   .main-panel {{ flex:1; overflow-y:auto; padding:20px 24px; min-width:0; }}
-  .panel-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; padding-bottom:12px; border-bottom:1px solid var(--border); }}
+  .panel-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:16px; padding-bottom:12px; border-bottom:1px solid var(--border); }}
+  .panel-title-wrap {{ flex:1; min-width:240px; }}
   .panel-title {{ font-size:1.18rem; font-weight:700; margin:0; }}
+  .panel-desc {{ margin:5px 0 0 0; color:var(--muted); font-size:0.86rem; line-height:1.45; max-width:900px; }}
   .quick-toggle {{ background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font-size:0.83rem; cursor:pointer; }}
   .quick-toggle:hover {{ border-color:var(--accent); }}
 
@@ -840,6 +870,7 @@ def render_html(
 
   .vis-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
   .vis-title {{ display:flex; align-items:center; gap:8px; font-size:1rem; }}
+  .vis-desc {{ color:#c9d1d9; font-size:0.83rem; line-height:1.4; margin-bottom:6px; padding:6px 10px; background:var(--bg); border-left:2px solid var(--border); border-radius:4px; }}
   .vis-summary {{ color:var(--muted); font-size:0.88rem; margin-bottom:12px; }}
   .tool-pill {{ font-size:0.76rem; color:var(--muted); background:var(--bg); border:1px solid var(--border); padding:2px 8px; border-radius:999px; }}
 
@@ -866,6 +897,7 @@ def render_html(
   .svc-toolbar {{ display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:8px; }}
   .svc-toolbar input[type=text] {{ flex:1; min-width:220px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); }}
   .chk-lbl {{ font-size:0.85rem; color:var(--muted); display:flex; align-items:center; gap:6px; cursor:pointer; }}
+  .priv-banner {{ background:#faad1414; border:1px solid #faad1455; border-left:4px solid #faad14; border-radius:8px; padding:10px 14px; margin-bottom:14px; font-size:0.86rem; line-height:1.4; color:var(--text); }}
 
   @media (max-width: 820px) {{
     .app-shell {{ height:auto; overflow:visible; }}
@@ -881,6 +913,7 @@ def render_html(
   <header class="topbar">
     <div class="brand">
       <span class="badge" style="background:{overall_color}22;color:{overall_color};border:1px solid {overall_color}55;">{html.escape(overall)}</span>
+      {priv_badge}
       <div>
         <div class="brand-title">Vision &mdash; {html.escape(report.hostname)}</div>
         <div class="host-meta">{html.escape(report.os_name)} {html.escape(report.os_version)} &bull; {html.escape(report.timestamp)}</div>
@@ -908,8 +941,12 @@ def render_html(
     </aside>
 
     <main class="main-panel">
+      {priv_banner}
       <div class="panel-head">
-        <h1 class="panel-title" id="panel-title">All Categories &mdash; Action Required</h1>
+        <div class="panel-title-wrap">
+          <h1 class="panel-title" id="panel-title">All Categories &mdash; Action Required</h1>
+          <p class="panel-desc" id="panel-desc">{html.escape(cat_descriptions["ALL"])}</p>
+        </div>
         <button type="button" class="quick-toggle" id="quick-toggle-btn" onclick="toggleOppositeMode()">Switch to Visibility &rarr;</button>
       </div>
 
@@ -945,6 +982,7 @@ def render_html(
 </div>
 
 <script>
+const CAT_DESCRIPTIONS = {cat_desc_json};
 let currentMode = 'actions';
 let currentSev = 'ALL';
 let currentCat = 'ALL';
@@ -961,6 +999,12 @@ function applyState() {{
   const catLabel = (currentCat === 'ALL') ? 'All Categories' : currentCat.toUpperCase();
   const modeLabel = (currentMode === 'actions') ? 'Action Required' : (currentMode === 'visibility') ? 'Visibility' : 'History & Diff';
   document.getElementById('panel-title').textContent = `${{catLabel}} — ${{modeLabel}}`;
+  const descEl = document.getElementById('panel-desc');
+  if (descEl) {{
+    descEl.textContent = (currentMode === 'history')
+      ? 'Compares current findings against the previous baseline and tracks local posture trends over time.'
+      : (CAT_DESCRIPTIONS[currentCat] || '');
+  }}
 
   const qt = document.getElementById('quick-toggle-btn');
   if (currentMode === 'history') {{

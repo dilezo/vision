@@ -6,6 +6,7 @@ import os
 import sys
 from typing import Any
 
+from vision_core.checks import MODULE_DESCRIPTIONS
 from vision_core.models import Report, Severity
 
 ANSI = {
@@ -41,6 +42,7 @@ def render_console(
     diff: dict[str, Any] | None = None,
     no_color: bool = False,
     history: list[dict[str, Any]] | None = None,
+    show_info: bool = False,
 ) -> str:
     """Render a concise ASCII-safe terminal dashboard."""
     color = _supports_color(no_color)
@@ -64,6 +66,15 @@ def render_console(
     overall = report.summary.get("overall_status", Severity.OK)
     lines.append(f" Global status: {_c(overall, overall, color)}  |  " + "  ".join(badges))
 
+    elevated = report.summary.get("elevated", True)
+    elev_hint = report.summary.get("elevation_hint", "")
+    if elevated:
+        lines.append(f" Privileges   : {_c('ADMIN / ROOT (full visibility)', Severity.OK, color)}")
+    else:
+        lines.append(f" Privileges   : {_c('STANDARD USER — PARTIAL VISIBILITY', Severity.MEDIUM, color)}")
+        if elev_hint:
+            lines.append(_c(f"                [!] {elev_hint}", Severity.MEDIUM, color))
+
     if diff and diff.get("has_previous"):
         added = len(diff.get("added", []))
         resolved = len(diff.get("resolved", []))
@@ -78,9 +89,14 @@ def render_console(
 
     lines.append("")
     lines.append(" [MODULES]")
+    single_module = len(report.checks) == 1
     for chk in report.checks:
         tag = f"[{chk.status:<13}]"
         lines.append(f"  {_c(tag, chk.status, color)} {chk.name:<11} | {chk.summary} ({chk.tool_used})")
+        if show_info or single_module:
+            desc = MODULE_DESCRIPTIONS.get(chk.name, "")
+            if desc:
+                lines.append(_c(f"                  Scope: {desc}", "dim", color))
 
     all_findings = [f for chk in report.checks for f in chk.findings]
     all_findings.sort(key=lambda f: -Severity.rank(f.severity))
@@ -100,5 +116,19 @@ def render_console(
         lines.append("")
         lines.append(_c("  No anomalies detected.", Severity.OK, color))
 
+    lines.append(_c(bar, "bold", color))
+    return "\n".join(lines)
+
+
+def render_modules_catalog(no_color: bool = False) -> str:
+    """Render all 14 supervision modules and their scope descriptions."""
+    color = _supports_color(no_color)
+    lines: list[str] = []
+    bar = "=" * 76
+    lines.append(_c(bar, "bold", color))
+    lines.append(_c(" VISION — Supervision Modules & Scope Reference", "bold", color))
+    lines.append(_c(bar, "bold", color))
+    for name, desc in MODULE_DESCRIPTIONS.items():
+        lines.append(f"  {_c(f'{name:<12}', Severity.INFO, color)} | {desc}")
     lines.append(_c(bar, "bold", color))
     return "\n".join(lines)

@@ -69,6 +69,8 @@ chmod +x deploy/macos/install.sh
 | `--no-color` | Disable ANSI colors in terminal output. |
 | `--notify` | Send a webhook alert if `alerts.webhook_url` is set and new/HIGH/CRITICAL findings exist. |
 | `--check MODULE` | Run a single module (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `hardening`, `persistence`, `backups`, `runtime`). |
+| `--info` | Show module scope descriptions under `[MODULES]` in console output (auto-enabled with `--check`). |
+| `--list-modules` | Print all 14 supervision modules with their scope descriptions and exit. |
 | `--sast` | Enable Semgrep SAST scan inside `appsec` (on-demand only, disabled during daily runs). |
 
 ## Configuration (`config.json`)

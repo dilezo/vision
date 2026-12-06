@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import platform
 import sys
 from collections import Counter
@@ -17,7 +19,7 @@ from vision_core.config import load_config
 from vision_core.diff import compute_diff, save_state
 from vision_core.history import append_history, load_history
 from vision_core.models import Report, Severity
-from vision_core.output.console import render_console
+from vision_core.output.console import render_console, render_modules_catalog
 from vision_core.output.html import write_html
 from vision_core.output.notify import send_webhook
 
@@ -28,6 +30,39 @@ def _ensure_utf8_stdout() -> None:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+
+def is_elevated() -> bool:
+    """Return True if Vision is running with Administrator (Windows) or root (POSIX) privileges."""
+    if os.name == "nt":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def elevation_context() -> tuple[bool, str]:
+    """Return (is_elevated, partial_visibility_hint) tailored to the current OS."""
+    if is_elevated():
+        return True, ""
+    if os.name == "nt":
+        return (
+            False,
+            "Running without Administrator rights — Security Event Log (Event 4625), BitLocker status, "
+            "and protected system details could not be fully verified. Re-run in an elevated Administrator terminal for 100% coverage.",
+        )
+    if sys.platform == "darwin":
+        return (
+            False,
+            "Running without root privileges — system-wide socket PIDs and root-owned configs "
+            "could not be fully verified. Re-run with sudo for 100% coverage.",
+        )
+    return (
+        False,
+        "Running without root privileges — /etc/shadow empty passwords, S.M.A.R.T. health, other users' "
+        "crons/SSH keys, socket PIDs, and firewall/auth logs could not be fully verified. Re-run with sudo for 100% coverage.",
+    )
 
 
 def build_report(config: dict, only_check: str | None = None) -> Report:
@@ -47,8 +82,11 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
         [chk.status for chk in checks if chk.status not in {Severity.INFO, Severity.NOT_INSTALLED}],
         default=Severity.OK,
     )
+    elevated, elev_hint = elevation_context()
     summary = {
         "overall_status": overall,
+        "elevated": elevated,
+        "elevation_hint": elev_hint,
         "counts": {
             Severity.CRITICAL: counts.get(Severity.CRITICAL, 0),
             Severity.HIGH: counts.get(Severity.HIGH, 0),
@@ -98,7 +136,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Enable Semgrep SAST scan inside the appsec module (on-demand only, disabled in daily runs)",
     )
+    parser.add_argument(
+        "--info",
+        action="store_true",
+        help="Show module scope descriptions in console output",
+    )
+    parser.add_argument(
+        "--list-modules",
+        action="store_true",
+        help="Print all 14 supervision modules with their scope descriptions and exit",
+    )
     args = parser.parse_args(argv)
+
+    if args.list_modules:
+        print(render_modules_catalog(no_color=args.no_color))
+        return 0
 
     base_dir = Path(__file__).resolve().parent
     config = load_config(args.config, base_dir=base_dir)
@@ -121,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         recent_history = load_history(history_file, limit=15) if hist_enabled else []
 
     if args.format in {"console", "all"}:
-        print(render_console(report, diff=diff, no_color=args.no_color, history=recent_history))
+        print(render_console(report, diff=diff, no_color=args.no_color, history=recent_history, show_info=args.info))
 
     if args.format == "json":
         payload = report.to_dict()
