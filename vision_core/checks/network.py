@@ -522,15 +522,16 @@ def _evaluate_firewall_rules(
                     Finding(
                         id=f"network:firewall:dhcp-client:{pr}:{p}",
                         category="network",
-                        severity=Severity.INFO,
-                        title=f"OS-required DHCP client inbound rule: {p}/{pr.upper()} ({scope_lbl})",
+                        severity=Severity.LOW,
+                        title=f"OS-required DHCP client inbound rule not whitelisted: {p}/{pr.upper()} ({scope_lbl})",
                         detail=(
-                            f"Rule: {src_name} | Stateful firewalls drop broadcast/multicast DHCP replies "
-                            f"without inbound {p}/{pr.upper()}. (Note: DHCP server UDP/67 is NOT required on workstations.)"
+                            f"Rule: {src_name} | Nearly mandatory for DHCP networking: stateful firewalls drop "
+                            f"broadcast/multicast DHCP replies without inbound {p}/{pr.upper()}. "
+                            f"(Note: DHCP server UDP/67 is NOT required on workstations.)"
                         ),
                         remediation=(
-                            f"Keep enabled for DHCP IP lease acquisition; optionally add {p} "
-                            f"to network.exposed_ports_whitelist to mark it Whitelisted."
+                            f"Recommended: add {p} to network.exposed_ports_whitelist in config.json to explicitly "
+                            f"acknowledge this required DHCP client rule (only block if using static IPs)."
                         ),
                         source="firewall",
                     )
@@ -974,7 +975,18 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         return {"role": "Whitelisted", "policy": "Whitelisted", "alert_severity": None, "title": "", "remediation": ""}
 
     if (proto_base, port) in _OS_REQUIRED_INBOUND_PORTS:
-        return {"role": "DHCP Client", "policy": "OS Required (DHCP)", "alert_severity": None, "title": "", "remediation": ""}
+        if shielded:
+            return {"role": "DHCP Client", "policy": "Firewall Blocked", "alert_severity": None, "title": "", "remediation": ""}
+        return {
+            "role": "DHCP Client",
+            "policy": "OS Required (DHCP)",
+            "alert_severity": Severity.LOW,
+            "title": f"DHCP client socket listening on {proto_base.upper()}/{port} (not in whitelist)",
+            "remediation": (
+                f"Nearly mandatory for DHCP IP lease acquisition (stateful firewalls cannot match broadcast DHCP replies). "
+                f"Add {port} to network.exposed_ports_whitelist in config.json to acknowledge it."
+            ),
+        }
 
     # An OpenSSH server on a Windows workstation is almost never intended: optional installers
     # (e.g. the Win32-OpenSSH MSI) start sshd automatically, unless explicitly whitelisted.
