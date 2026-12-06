@@ -7,6 +7,7 @@ import hashlib
 import io
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -14,10 +15,13 @@ from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
 from vision_core.win_trust import (
     extract_executable_path,
+    extract_plist_program,
     has_unquoted_service_spaces,
     is_suspicious_exec_path,
     is_windows_system_path,
+    parse_systemd_exec_start,
     verify_file_signature,
+    verify_linux_binary_origin,
 )
 
 
@@ -112,8 +116,11 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
             )
         )
 
-    # 4. /etc/cron.d files
+    # 4. /etc/cron.d & /etc/crontab (baseline + permissions + suspicious paths)
     crond = Path("/etc/cron.d")
+    cron_check_files: list[Path] = []
+    if Path("/etc/crontab").is_file():
+        cron_check_files.append(Path("/etc/crontab"))
     if crond.is_dir():
         cron_files = sorted(p.name for p in crond.iterdir() if p.is_file())
         c_digest = _short_hash(cron_files)
@@ -129,6 +136,97 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
                 source="/etc/cron.d",
             )
         )
+        cron_check_files.extend(sorted(p for p in crond.iterdir() if p.is_file()))
+
+    for cf in cron_check_files:
+        try:
+            mode = stat.S_IMODE(cf.stat().st_mode)
+            if mode & 0o002:
+                findings.append(
+                    Finding(
+                        id=f"persistence:linux:cron-world-writable:{_safe_id(cf.name)}",
+                        category="persistence",
+                        severity=Severity.CRITICAL,
+                        title=f"Cron file {cf} is world-writable ({oct(mode)})",
+                        detail="Any local user can inject commands executed by cron (root privilege escalation).",
+                        remediation=f"Restrict permissions immediately: sudo chmod 644 {cf} && sudo chown root:root {cf}",
+                        source=str(cf),
+                    )
+                )
+            for ln in cf.read_text(encoding="utf-8", errors="replace").splitlines():
+                st_ln = ln.strip()
+                if not st_ln or st_ln.startswith("#"):
+                    continue
+                if any(marker in st_ln for marker in ("/tmp/", "/var/tmp/", "/dev/shm/")):
+                    findings.append(
+                        Finding(
+                            id=f"persistence:linux:cron-suspicious:{_safe_id(cf.name)}",
+                            category="persistence",
+                            severity=Severity.HIGH,
+                            title=f"Cron job in {cf.name} references transient temp/shm path",
+                            detail=st_ln[:180],
+                            remediation=f"Inspect {cf} and move legitimate scripts out of /tmp or /dev/shm.",
+                            source=str(cf),
+                        )
+                    )
+                    break
+        except OSError:
+            pass
+
+    # 4b. /etc/ld.so.preload & global LD_PRELOAD (Linux equivalent of AppInit_DLLs)
+    ld_preload = Path("/etc/ld.so.preload")
+    if ld_preload.is_file():
+        try:
+            ld_entries = [
+                ln.strip()
+                for ln in ld_preload.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            if ld_entries:
+                findings.append(
+                    Finding(
+                        id="persistence:linux:ld-so-preload",
+                        category="persistence",
+                        severity=Severity.CRITICAL,
+                        title=f"/etc/ld.so.preload injects shared library ({len(ld_entries)} entry)",
+                        detail=", ".join(ld_entries[:5]),
+                        remediation="Inspect and clear /etc/ld.so.preload immediately unless deployed by verified security tooling.",
+                        source="/etc/ld.so.preload",
+                    )
+                )
+        except OSError:
+            pass
+
+    global_env_files = [Path("/etc/environment"), Path("/etc/profile")]
+    prof_d = Path("/etc/profile.d")
+    if prof_d.is_dir():
+        try:
+            global_env_files.extend(sorted(prof_d.glob("*.sh")))
+        except OSError:
+            pass
+    for gf in global_env_files:
+        if not gf.is_file():
+            continue
+        try:
+            for ln in gf.read_text(encoding="utf-8", errors="replace").splitlines():
+                st_ln = ln.strip()
+                if not st_ln or st_ln.startswith("#"):
+                    continue
+                if re.search(r"(?:^|\s|export\s+)LD_PRELOAD\s*=", st_ln):
+                    findings.append(
+                        Finding(
+                            id=f"persistence:linux:global-ld-preload:{_safe_id(gf.name)}",
+                            category="persistence",
+                            severity=Severity.CRITICAL,
+                            title=f"Global LD_PRELOAD hijacking configured in {gf}",
+                            detail=st_ln[:180],
+                            remediation=f"Remove unauthorized LD_PRELOAD entries from {gf}.",
+                            source=str(gf),
+                        )
+                    )
+                    break
+        except OSError:
+            pass
 
     # 5. User crontabs & custom systemd timers
     for spool_str in ("/var/spool/cron/crontabs", "/var/spool/cron"):
@@ -175,7 +273,7 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
         except OSError:
             pass
 
-    # 6. Enabled systemd startup services
+    # 6. Enabled systemd startup services + custom unit ExecStart/origin audit
     if which("systemctl"):
         s_res = run_cmd(
             ["systemctl", "list-unit-files", "--type=service", "--state=enabled", "--no-legend", "--plain"],
@@ -185,10 +283,87 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
             enabled_svcs = sorted({line.split()[0] for line in s_res.stdout.splitlines() if line.strip()})
             if enabled_svcs:
                 svc_digest = _short_hash(enabled_svcs)
-                meta["startup_services"] = [
-                    {"name": s, "detail": "systemd enabled", "third_party": False} for s in enabled_svcs
-                ]
+                origin_cache: dict[str, str] = {}
+                svcs_meta: list[dict] = []
+                unmanaged_count = 0
+                tp_count = 0
+
+                for svc in enabled_svcs:
+                    unit_file = Path("/etc/systemd/system") / svc
+                    is_custom = False
+                    if unit_file.exists():
+                        try:
+                            resolved_u = str(unit_file.resolve())
+                            is_custom = not (
+                                resolved_u == "/dev/null"
+                                or resolved_u.startswith("/lib/systemd/")
+                                or resolved_u.startswith("/usr/lib/systemd/")
+                            )
+                        except OSError:
+                            is_custom = not unit_file.is_symlink()
+
+                    if is_custom:
+                        tp_count += 1
+                        exe_path: str | None = None
+                        try:
+                            exe_path = parse_systemd_exec_start(unit_file.read_text(encoding="utf-8", errors="replace"))
+                        except OSError:
+                            pass
+                        origin = verify_linux_binary_origin(exe_path, origin_cache)
+                        susp, susp_reason = is_suspicious_exec_path(exe_path or "")
+                        svcs_meta.append({
+                            "name": svc,
+                            "detail": exe_path or str(unit_file),
+                            "third_party": True,
+                            "signature": origin,
+                        })
+                        ssvc = _safe_id(svc)
+                        if origin == "World-Writable":
+                            unmanaged_count += 1
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:linux:service-world-writable:{ssvc}",
+                                    category="persistence",
+                                    severity=Severity.CRITICAL,
+                                    title=f"Custom systemd service '{svc}' binary is world-writable",
+                                    detail=f"ExecStart: {exe_path}",
+                                    remediation=f"Remove world-writable permission (sudo chmod o-w {exe_path}) immediately.",
+                                    source=str(unit_file),
+                                )
+                            )
+                        elif susp:
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:linux:service-suspicious-path:{ssvc}",
+                                    category="persistence",
+                                    severity=Severity.HIGH,
+                                    title=f"Custom systemd service '{svc}' runs from {susp_reason}",
+                                    detail=f"ExecStart: {exe_path}",
+                                    remediation=f"Investigate custom unit {unit_file} and move legitimate binaries out of temp/shm folders.",
+                                    source=str(unit_file),
+                                )
+                            )
+                        elif origin == "Unmanaged":
+                            unmanaged_count += 1
+                            findings.append(
+                                Finding(
+                                    id=f"persistence:linux:service-unmanaged:{ssvc}",
+                                    category="persistence",
+                                    severity=Severity.LOW,
+                                    title=f"Custom systemd service '{svc}' runs an unmanaged binary",
+                                    detail=f"ExecStart: {exe_path} (not owned by any distro package)",
+                                    remediation=f"Confirm '{svc}' ({exe_path}) is an intentional local binary owned by root:root (chmod 755).",
+                                    source=str(unit_file),
+                                )
+                            )
+                    else:
+                        svcs_meta.append({"name": svc, "detail": "systemd enabled", "third_party": False, "signature": "OS / Std"})
+
+                svcs_meta.sort(key=lambda s: (not s["third_party"], s["name"].lower()))
+                meta["startup_services"] = svcs_meta
                 meta["startup_services_count"] = len(enabled_svcs)
+                meta["third_party_startup_services_count"] = tp_count
+                meta["unsigned_services_count"] = unmanaged_count
                 findings.append(
                     Finding(
                         id=f"persistence:linux:startup-services:{svc_digest}",
@@ -614,7 +789,7 @@ def _check_macos_persistence() -> tuple[list[Finding], str, dict]:
     meta: dict = {}
     tools: list[str] = ["launchd-plists"]
 
-    # 1. LaunchDaemons & LaunchAgents (.plist)
+    # 1. LaunchDaemons & LaunchAgents (.plist) + DYLD_INSERT_LIBRARIES + codesign
     plist_dirs = [Path("/Library/LaunchDaemons"), Path("/Library/LaunchAgents")]
     try:
         plist_dirs.append(Path.home() / "Library" / "LaunchAgents")
@@ -623,23 +798,90 @@ def _check_macos_persistence() -> tuple[list[Finding], str, dict]:
 
     launch_items: list[dict] = []
     launch_hash_inputs: list[str] = []
+    sig_cache: dict[str, str] = {}
+    unsigned_mac = 0
     for d in plist_dirs:
         if not d.is_dir():
             continue
         try:
             for p in sorted(d.glob("*.plist")):
                 is_third_party = not p.name.startswith("com.apple.")
+                prog: str | None = None
+                dyld_ins: str | None = None
+                sig = "OS / Std"
+                if is_third_party:
+                    try:
+                        prog, dyld_ins = extract_plist_program(p.read_bytes())
+                    except OSError:
+                        pass
+                    if dyld_ins:
+                        findings.append(
+                            Finding(
+                                id=f"persistence:macos:dyld-insert:{_safe_id(p.name)}",
+                                category="persistence",
+                                severity=Severity.CRITICAL,
+                                title=f"LaunchItem '{p.name}' injects DYLD_INSERT_LIBRARIES",
+                                detail=f"DYLD_INSERT_LIBRARIES={dyld_ins} ({p})",
+                                remediation=f"Inspect and remove unauthorized DYLD_INSERT_LIBRARIES injection from {p}.",
+                                source="launchd-plists",
+                            )
+                        )
+                    sig = verify_file_signature(prog, sig_cache)
+                    susp, susp_reason = is_suspicious_exec_path(prog or "")
+                    sp = _safe_id(p.name)
+                    if sig == "Tampered":
+                        unsigned_mac += 1
+                        findings.append(
+                            Finding(
+                                id=f"persistence:macos:tampered:{sp}",
+                                category="persistence",
+                                severity=Severity.CRITICAL,
+                                title=f"LaunchItem '{p.name}' binary has an INVALID/TAMPERED code signature",
+                                detail=f"Program: {prog} ({p})",
+                                remediation=f"Unload '{p.name}' via launchctl and verify/reinstall '{prog}'.",
+                                source="codesign",
+                            )
+                        )
+                    elif susp:
+                        findings.append(
+                            Finding(
+                                id=f"persistence:macos:suspicious-path:{sp}",
+                                category="persistence",
+                                severity=Severity.HIGH,
+                                title=f"LaunchItem '{p.name}' runs from {susp_reason}",
+                                detail=f"Program: {prog} ({p})",
+                                remediation=f"Inspect '{prog}' and remove {p} if unrecognized.",
+                                source="launchd-plists",
+                            )
+                        )
+                    elif sig in {"Unsigned", "Untrusted"}:
+                        unsigned_mac += 1
+                        is_daemon = str(d) == "/Library/LaunchDaemons"
+                        findings.append(
+                            Finding(
+                                id=f"persistence:macos:unsigned:{sp}",
+                                category="persistence",
+                                severity=Severity.MEDIUM if is_daemon else Severity.LOW,
+                                title=f"LaunchItem '{p.name}' uses an {sig.lower()} binary",
+                                detail=f"Program: {prog} ({p})",
+                                remediation=f"Confirm '{prog}' is legitimate or unload {p}.",
+                                source="codesign",
+                            )
+                        )
+
                 launch_items.append({
                     "name": p.name,
-                    "detail": str(d),
+                    "detail": f"{d} -> {prog}" if prog else str(d),
                     "third_party": is_third_party,
+                    "signature": sig,
                 })
                 launch_hash_inputs.append(f"{d}:{p.name}")
         except OSError:
             pass
 
+    meta["unsigned_services_count"] = unsigned_mac
     if launch_items:
-        launch_items.sort(key=lambda item: item["name"].lower())
+        launch_items.sort(key=lambda item: (not item["third_party"], item["name"].lower()))
         svc_digest = _short_hash(launch_hash_inputs)
         tp_count = sum(1 for item in launch_items if item["third_party"])
         meta["startup_services"] = launch_items

@@ -16,6 +16,7 @@ from vision_core.win_trust import (
     is_suspicious_exec_path,
     is_windows_system_path,
     verify_file_signature,
+    verify_linux_binary_origin,
 )
 
 
@@ -112,11 +113,16 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
     if which("clamd") or which("clamscan"):
         meta["clamav_installed"] = True
 
-    # Inspect live /proc/*/exe paths for processes executing from /tmp, /dev/shm, or deleted temp binaries
+    # Inspect live /proc/*/exe paths for processes executing from /tmp, /dev/shm, deleted binaries, or unmanaged origins
     proc_root = Path("/proc")
     if proc_root.is_dir():
         proc_count = 0
         seen_paths: set[str] = set()
+        origin_cache: dict[str, str] = {}
+        third_party_procs: list[dict] = []
+        unmanaged_procs = 0
+        std_linux_prefixes = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/snap/")
+
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
@@ -129,14 +135,15 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
                 continue
             seen_paths.add(target)
             clean_target = target[:-10] if target.endswith(" (deleted)") else target
+            bin_name = Path(clean_target).name
             susp, susp_reason = is_suspicious_exec_path(clean_target)
             if susp:
                 findings.append(
                     Finding(
-                        id=f"runtime:linux:proc-tmp:{_safe_id(Path(clean_target).name)}",
+                        id=f"runtime:linux:proc-tmp:{_safe_id(bin_name)}",
                         category="runtime",
                         severity=Severity.HIGH,
-                        title=f"Process running from transient directory ({susp_reason}): {Path(clean_target).name}",
+                        title=f"Process running from transient directory ({susp_reason}): {bin_name}",
                         detail=f"PID {entry.name} -> {target}",
                         remediation="Investigate and terminate processes executing from world-writable temp or shared-memory directories.",
                         source="/proc/exe",
@@ -145,18 +152,55 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
             elif target.endswith(" (deleted)") and clean_target.startswith("/home/"):
                 findings.append(
                     Finding(
-                        id=f"runtime:linux:proc-deleted:{_safe_id(Path(clean_target).name)}",
+                        id=f"runtime:linux:proc-deleted:{_safe_id(bin_name)}",
                         category="runtime",
                         severity=Severity.MEDIUM,
-                        title=f"Process executing deleted binary under /home: {Path(clean_target).name}",
+                        title=f"Process executing deleted binary under /home: {bin_name}",
                         detail=f"PID {entry.name} -> {target}",
                         remediation="Restart legitimate updated services or investigate why a running user binary was unlinked from disk.",
                         source="/proc/exe",
                     )
                 )
+
+            if not clean_target.startswith(std_linux_prefixes) and len(third_party_procs) < 40:
+                origin = verify_linux_binary_origin(clean_target, origin_cache)
+                third_party_procs.append(
+                    {"pid": int(entry.name), "name": bin_name, "path": target, "signature": origin}
+                )
+                if origin == "World-Writable":
+                    unmanaged_procs += 1
+                    findings.append(
+                        Finding(
+                            id=f"runtime:linux:proc-world-writable:{_safe_id(bin_name)}",
+                            category="runtime",
+                            severity=Severity.CRITICAL,
+                            title=f"Running process '{bin_name}' executes a world-writable binary",
+                            detail=f"PID {entry.name} -> {clean_target}",
+                            remediation=f"Remove world-writable permission immediately (sudo chmod o-w {clean_target}) and inspect for tampering.",
+                            source="/proc/exe",
+                        )
+                    )
+                elif origin == "Unmanaged":
+                    unmanaged_procs += 1
+                    if clean_target.startswith(("/home/", "/root/", "/var/")):
+                        findings.append(
+                            Finding(
+                                id=f"runtime:linux:proc-unmanaged:{_safe_id(bin_name)}",
+                                category="runtime",
+                                severity=Severity.LOW,
+                                title=f"Unmanaged binary running outside system paths: {bin_name}",
+                                detail=f"PID {entry.name} -> {clean_target}",
+                                remediation=f"Confirm '{bin_name}' ({clean_target}) is an intentional user/app binary.",
+                                source="/proc/exe",
+                            )
+                        )
         if proc_count:
             meta["total_processes"] = proc_count
             tools.append("/proc")
+        if third_party_procs:
+            third_party_procs.sort(key=lambda p: (p["signature"] == "Package-Managed", p["name"].lower()))
+            meta["running_third_party_procs"] = third_party_procs
+            meta["unsigned_procs_count"] = unmanaged_procs
 
     return findings, " + ".join(tools) or "linux-proc", meta
 
@@ -401,6 +445,84 @@ def _check_macos_runtime() -> tuple[list[Finding], str, dict]:
         if res.returncode == 0 and res.stdout:
             lines = [ln for ln in res.stdout.splitlines()[1:] if ln.strip()]
             meta["launchctl_count"] = len(lines)
+
+    # Enumerate non-Apple processes via ps & check codesign signatures
+    ps_res = run_cmd(["ps", "-axo", "pid=,comm="], timeout=8)
+    if ps_res.returncode == 0 and ps_res.stdout:
+        tools.append("ps + codesign")
+        total_procs = 0
+        seen_paths: set[str] = set()
+        third_party_procs: list[dict] = []
+        sig_cache: dict[str, str] = {}
+        unsigned_mac = 0
+        std_mac_prefixes = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/")
+
+        for line in ps_res.stdout.splitlines():
+            st = line.strip()
+            if not st:
+                continue
+            parts = st.split(None, 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            total_procs += 1
+            pid = int(parts[0])
+            comm = parts[1].strip()
+            if not comm.startswith("/") or comm.startswith(std_mac_prefixes):
+                continue
+            if comm in seen_paths or len(third_party_procs) >= 30:
+                continue
+            seen_paths.add(comm)
+            pname = Path(comm).name
+            sig = verify_file_signature(comm, sig_cache)
+            susp, susp_reason = is_suspicious_exec_path(comm)
+            third_party_procs.append({"pid": pid, "name": pname, "path": comm, "signature": sig})
+            sp = _safe_id(pname)
+            if sig == "Tampered":
+                unsigned_mac += 1
+                findings.append(
+                    Finding(
+                        id=f"runtime:macos:proc-tampered:{sp}",
+                        category="runtime",
+                        severity=Severity.CRITICAL,
+                        title=f"Running process '{pname}' has an INVALID/TAMPERED code signature",
+                        detail=f"PID {pid} -> {comm}",
+                        remediation=f"Terminate '{pname}' immediately and inspect '{comm}'.",
+                        source="codesign",
+                    )
+                )
+            elif susp:
+                if sig != "Signed":
+                    unsigned_mac += 1
+                findings.append(
+                    Finding(
+                        id=f"runtime:macos:proc-suspicious-path:{sp}",
+                        category="runtime",
+                        severity=Severity.HIGH,
+                        title=f"Running process '{pname}' executes from {susp_reason}",
+                        detail=f"PID {pid} -> {comm} (Signature: {sig})",
+                        remediation=f"Investigate and terminate '{pname}' if unauthorized ({comm}).",
+                        source="ps",
+                    )
+                )
+            elif sig in {"Unsigned", "Untrusted"}:
+                unsigned_mac += 1
+                findings.append(
+                    Finding(
+                        id=f"runtime:macos:proc-unsigned:{sp}",
+                        category="runtime",
+                        severity=Severity.LOW,
+                        title=f"Unsigned non-OS process running: {pname}",
+                        detail=f"PID {pid} -> {comm} (Signature: {sig})",
+                        remediation=f"Confirm '{pname}' ({comm}) is an expected local app or CLI tool.",
+                        source="codesign",
+                    )
+                )
+
+        meta["total_processes"] = total_procs
+        if third_party_procs:
+            third_party_procs.sort(key=lambda item: (item["signature"] == "Signed", item["name"].lower()))
+            meta["running_third_party_procs"] = third_party_procs
+            meta["unsigned_procs_count"] = unsigned_mac
 
     return findings, " + ".join(tools) or "macos-proc", meta
 

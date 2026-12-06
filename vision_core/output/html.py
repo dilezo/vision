@@ -220,9 +220,12 @@ def rows_html(rows: list[str]) -> str:
 def _sig_badge(sig: str) -> str:
     colors = {
         "Signed": "#52c41a",
+        "Package-Managed": "#52c41a",
         "OS / Std": "#69b1ff",
         "Tampered": "#ff4d4f",
+        "World-Writable": "#ff4d4f",
         "Unsigned": "#faad14",
+        "Unmanaged": "#faad14",
         "Untrusted": "#ff7a45",
         "Missing": "#8b949e",
         "Unchecked": "#8b949e",
