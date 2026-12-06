@@ -361,10 +361,12 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
             )
         )
 
-    # 3. Stopped Automatic (non-delayed) Windows services
+    # 3. Stopped Automatic (non-delayed) Windows services that did not exit cleanly.
+    # ExitCode 0 means the service ran and stopped on its own (updaters, installers such as
+    # GoogleUpdater or WslInstaller do this by design): that is not a failure.
     ps_svc = (
         "Get-CimInstance Win32_Service -Filter \"StartMode='Auto' AND State!='Running'\" -ErrorAction Stop | "
-        "Where-Object { -not $_.DelayedAutoStart } | Select-Object -ExpandProperty Name | ConvertTo-Json -Compress"
+        "Where-Object { -not $_.DelayedAutoStart -and $_.ExitCode -ne 0 } | Select-Object -ExpandProperty Name | ConvertTo-Json -Compress"
     )
     svc_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_svc], timeout=12)
     if svc_res.returncode == 0 and svc_res.stdout.strip():
@@ -392,9 +394,9 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
                         id="runtime:windows:stopped-auto-services",
                         category="runtime",
                         severity=Severity.MEDIUM,
-                        title=f"{len(stopped)} stopped Automatic Windows service(s)",
+                        title=f"{len(stopped)} Automatic Windows service(s) stopped with an error",
                         detail=", ".join(stopped[:10]),
-                        remediation="Inspect stopped services via Get-Service or services.msc.",
+                        remediation="Inspect the failing services via Get-Service, services.msc or the System event log (non-zero exit code).",
                         source="Win32_Service",
                     )
                 )

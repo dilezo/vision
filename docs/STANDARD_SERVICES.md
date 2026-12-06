@@ -20,8 +20,8 @@ On most Linux and Windows machines, security and health signals **already exist 
 | :--- | :--- | :--- | :--- |
 | **Event Logs** | `Security.evtx` (Event 4625 failed logons), `System.evtx` | `Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625}` | `runtime.py` (gracefully degrades to `INFO` without Admin rights) |
 | **Windows Update & Reboots** | `C:\Windows\Logs\CBS\CBS.log`, Registry (`RebootRequired` / `CBS`) | `Get-HotFix`, `winget upgrade` | `updates.py` (`Get-HotFix`, `winget`, pending reboot registry keys) |
-| **Windows Firewall** | `%SystemRoot%\System32\LogFiles\Firewall\pfirewall.log` | `netsh advfirewall show allprofiles`, `Get-NetFirewallRule` | `network.py` (profile state + inbound Allow rule count) |
-| **Sockets & Services** | Registry (`CurrentControlSet\Services`), SCM | `netstat -ano`, `tasklist`, `Get-CimInstance Win32_Service` | `network.py` (sockets + binary names), `persistence.py` (auto-start services), `runtime.py` (stopped Auto services) |
+| **Windows Firewall** | `%SystemRoot%\System32\LogFiles\Firewall\pfirewall.log` | `netsh advfirewall show allprofiles`, `Get-NetFirewallRule` | `network.py` (profile state + inbound Allow rule count, minus Public Block rules) |
+| **Sockets & Services** | Registry (`CurrentControlSet\Services`), SCM | `netstat -ano`, `tasklist`, `Get-CimInstance Win32_Service` | `network.py` (sockets + binary names), `persistence.py` (auto-start services), `runtime.py` (Auto services stopped with an error) |
 | **Windows Defender & Hardware** | `Windows Defender/Operational` log, Registry (`SecureBoot`, `DeviceGuard`) | `Get-MpComputerStatus`, `manage-bde -status C:`, `Get-PhysicalDisk` | `runtime.py` (Defender), `hardening.py` (UAC, RDP/NLA, SMBv1, LSA, Secure Boot, HVCI, BitLocker), `storage.py` (RAM, physical disks) |
 
 ## 3. Why a Local Console + Static HTML Aggregator?
