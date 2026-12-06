@@ -93,23 +93,43 @@ def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
     return findings, "none", False, meta
 
 
+_WINGET_EXPLICIT_TAG = " [explicit]"
+
+
 def _parse_winget_upgrades(stdout: str) -> list[str]:
-    lines = [ln.rstrip() for ln in stdout.splitlines() if ln.strip()]
+    """Return one line per upgradable package listed by `winget upgrade`, in any display language.
+
+    winget prints one or more fixed-width tables (header, dashed separator, rows), mixed with
+    localized messages such as "3 upgrades available." or the explicit-targeting notice. A row
+    counts only if it is aligned on the header columns (ID and Source columns start where the
+    header says), so message lines are never counted as packages. Rows of a table announced by
+    the explicit-targeting notice are tagged " [explicit]": `winget upgrade --all` skips them.
+    """
+    lines = [ln.rstrip() for ln in stdout.replace("\r", "").splitlines()]
     upgrades: list[str] = []
-    sep_idx = -1
-    for i, line in enumerate(lines):
-        if set(line.strip()) <= {"-", " "} and line.count("-") >= 5:
-            sep_idx = i
-            break
-    if sep_idx == -1:
-        return upgrades
-    for line in lines[sep_idx + 1 :]:
-        if re.match(r"^\d+\s+upgrades?\s+available", line, re.IGNORECASE):
+    explicit = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        is_sep = line.count("-") >= 5 and set(line.strip()) <= {"-"}
+        if not (is_sep and i > 0 and lines[i - 1].strip()):
+            if "explicit" in line.lower():  # EN "explicit targeting" / FR "ciblage explicite"
+                explicit = True
+            i += 1
             continue
-        if "explicit targeting" in line.lower() or "require explicit" in line.lower():
-            continue
-        if len(line.strip()) > 3:
-            upgrades.append(line.strip())
+        cols = [m.start() for m in re.finditer(r"\S+", lines[i - 1])]
+        j = i + 1
+        while j < len(lines) and lines[j].strip():
+            row = lines[j]
+            if len(cols) >= 4:
+                id_col, src_col = cols[1], cols[-1]
+                aligned = all(
+                    len(row) > c and row[c - 1] == " " and row[c] != " " for c in (id_col, src_col)
+                )
+                if aligned:
+                    upgrades.append(row.strip() + (_WINGET_EXPLICIT_TAG if explicit else ""))
+            j += 1
+        i = j
     return upgrades
 
 
@@ -164,6 +184,14 @@ def _check_windows_updates(cfg: dict) -> tuple[list[Finding], str, bool, dict]:
             upgrades = _parse_winget_upgrades(res.stdout)
             meta["winget_upgradable_count"] = len(upgrades)
             if upgrades:
+                explicit_ids = [
+                    u[: -len(_WINGET_EXPLICIT_TAG)].split()[-4] for u in upgrades if u.endswith(_WINGET_EXPLICIT_TAG)
+                ]
+                remed = "Run: winget upgrade --all (after review)."
+                if explicit_ids:
+                    remed += " Packages tagged [explicit] are skipped by --all: " + "; ".join(
+                        f"winget upgrade --id {pid}" for pid in explicit_ids[:5]
+                    )
                 findings.append(
                     Finding(
                         id="updates:windows:winget",
@@ -171,7 +199,7 @@ def _check_windows_updates(cfg: dict) -> tuple[list[Finding], str, bool, dict]:
                         severity=Severity.LOW,
                         title=f"{len(upgrades)} winget application(s) pending upgrade",
                         detail="\n".join(upgrades[:8]),
-                        remediation="Run: winget upgrade --all (after review).",
+                        remediation=remed,
                         source="winget upgrade",
                     )
                 )
