@@ -765,6 +765,20 @@ _WIN_DISCOVERY_ROLES: dict[tuple[str, int], str] = {
 }
 
 
+def _is_windows_workstation() -> bool:
+    """True on Windows client editions (ProductType "WinNT"), False on Windows Server or elsewhere."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\ProductOptions") as key:
+            val, _ = winreg.QueryValueEx(key, "ProductType")
+        return str(val).strip().lower() == "winnt"
+    except OSError:
+        return False
+
+
 def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_meta: dict) -> dict:
     """Classify a non-loopback socket for Visibility and determine whether Action Required is warranted."""
     proto = str(item.get("proto") or "tcp").lower()
@@ -784,6 +798,22 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
     )
     unknown_fw = fw_active and not fw_known
     shielded = fw_active and fw_known and (not is_fw_open) and ("docker" not in exe)
+
+    # An OpenSSH server on a Windows workstation is almost never intended: optional installers
+    # (e.g. the Win32-OpenSSH MSI) start sshd automatically. Flag it even though 22 is whitelisted.
+    if os.name == "nt" and proto_base == "tcp" and exe == "sshd.exe" and _is_windows_workstation():
+        public_open = is_fw_open or not fw_active
+        return {
+            "role": "OpenSSH Server (workstation)",
+            "policy": "Firewall OPEN" if public_open else ("Unknown (Need Admin)" if unknown_fw else "Private / Domain only"),
+            "alert_severity": Severity.MEDIUM if public_open else Severity.LOW,
+            "title": f"OpenSSH server (sshd) listening on TCP/{port} on a Windows workstation",
+            "remediation": (
+                "If you do not need to log in to this PC over SSH, in PowerShell (Admin): Stop-Service sshd; "
+                "Set-Service sshd -StartupType Disabled; then disable the matching 'OpenSSH SSH Server' inbound firewall rule. "
+                "If you need it: set 'PasswordAuthentication no' in C:\\ProgramData\\ssh\\sshd_config and keep the rule on the Private profile only."
+            ),
+        }
 
     if port in whitelist:
         return {"role": "Whitelisted", "policy": "Whitelisted", "alert_severity": None, "title": "", "remediation": ""}
