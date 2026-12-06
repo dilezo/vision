@@ -136,10 +136,11 @@ def _render_network_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     exposed = meta.get("exposed_details", []) or []
     fw_rules = meta.get("firewall_open_rules", []) or []
+    req_review = int(meta.get("unexpected_count", 0) or 0)
     tiles = [
         _metric_tile("Listening Sockets", str(meta.get("total_listeners", 0))),
-        _metric_tile("Exposed (0.0.0.0 / ::)", str(len(exposed)), "#ff7a45" if meta.get("unexpected_count") else "#52c41a"),
-        _metric_tile("Outside Whitelist", str(meta.get("unexpected_count", 0)), "#ff4d4f" if meta.get("unexpected_count") else "#52c41a"),
+        _metric_tile("Non-Loopback Ports", str(len(exposed)), "#69b1ff" if exposed else "#52c41a"),
+        _metric_tile("Requiring Review", str(req_review), "#ff7a45" if req_review else "#52c41a"),
     ]
     if "firewall_open_count" in meta or fw_rules:
         fw_cnt = int(meta.get("firewall_open_count", len(fw_rules)))
@@ -149,27 +150,40 @@ def _render_network_inventory(chk: CheckResult) -> str:
 
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
     if not exposed:
-        parts.append("<p class='muted'>No listening sockets bound to 0.0.0.0 or :: detected.</p>")
+        parts.append("<p class='muted'>No non-loopback listening sockets detected.</p>")
     else:
+        policy_colors = {
+            "Whitelisted": "#52c41a",
+            "Firewall Blocked": "#36cfc9",
+            "Local Scope": "#69b1ff",
+            "Local Discovery": "#69b1ff",
+            "OS Ephemeral": "#8b949e",
+            "OS Core": "#69b1ff",
+            "Review (Hardening)": "#faad14",
+            "Review (Desktop)": "#faad14",
+            "Firewall OPEN": "#ff4d4f",
+            "Exposed": "#ff7a45",
+        }
         rows = []
         for item in exposed:
-            wl = bool(item.get("whitelisted", False))
-            badge = (
-                "<span class='badge' style='background:#52c41a22;color:#52c41a;border:1px solid #52c41a55'>Whitelisted</span>"
-                if wl
-                else "<span class='badge' style='background:#ff7a4522;color:#ff7a45;border:1px solid #ff7a4555'>Unexpected</span>"
-            )
+            pol = str(item.get("policy") or ("Whitelisted" if item.get("whitelisted") else "Exposed"))
+            role = str(item.get("role") or item.get("scope") or "Listener")
+            pc = policy_colors.get(pol, "#ff7a45")
+            badge = f"<span class='badge' style='background:{pc}22;color:{pc};border:1px solid {pc}55'>{html.escape(pol)}</span>"
             rows.append(
                 f"<tr>"
                 f"<td><code>{html.escape(str(item.get('proto', '')).upper())}/{html.escape(str(item.get('port', '')))}</code></td>"
                 f"<td><code>{html.escape(str(item.get('addr', '')))}</code></td>"
                 f"<td>{html.escape(str(item.get('proc', '') or 'unknown'))}</td>"
+                f"<td class='muted'>{html.escape(role)}</td>"
                 f"<td>{badge}</td>"
                 f"</tr>"
             )
         parts.append(
-            "<table><thead><tr><th>Port</th><th>Bind Address</th><th>Process</th><th>Policy</th></tr></thead>"
-            f"<tbody>{rows_html(rows)}</tbody></table>"
+            "<div class='svc-head'><strong>Non-Loopback Listening Sockets</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Port</th><th>Bind Address</th><th>Process</th><th>Role / Scope</th><th>Status</th></tr></thead>"
+            f"<tbody>{rows_html(rows)}</tbody></table></div>"
         )
 
     if fw_rules:
