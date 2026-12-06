@@ -197,6 +197,27 @@ def _check_linux_reboot() -> tuple[bool, str]:
     return True, detail
 
 
+def _split_pending_file_ops(val) -> tuple[int, int]:
+    """Count (renames, deletes) in a PendingFileRenameOperations REG_MULTI_SZ value.
+
+    The value is a flat list of (source, destination) pairs; an empty destination means
+    "delete source at next boot". Only renames replace files, as updaters do for in-use files.
+    """
+    items = list(val) if isinstance(val, (list, tuple)) else [str(val or "")]
+    renames = deletes = 0
+    for i in range(0, len(items) - 1, 2):
+        src, dst = str(items[i] or ""), str(items[i + 1] or "")
+        if not src:
+            continue
+        if dst:
+            renames += 1
+        else:
+            deletes += 1
+    if len(items) % 2 == 1 and items[-1]:
+        deletes += 1
+    return renames, deletes
+
+
 def _check_windows_reboot() -> tuple[bool, str, list[str]]:
     import winreg  # type: ignore[import-not-found]
 
@@ -219,8 +240,13 @@ def _check_windows_reboot() -> tuple[bool, str, list[str]]:
         sm_key = r"SYSTEM\CurrentControlSet\Control\Session Manager"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sm_key) as key:
             val, _ = winreg.QueryValueEx(key, "PendingFileRenameOperations")
-            if val:
-                reasons.append("PendingFileRenameOperations")
+            renames, deletes = _split_pending_file_ops(val)
+            if renames:
+                reasons.append(f"PendingFileRenameOperations ({renames} file replacement(s))")
+            elif deletes:
+                # Delete-only entries (e.g. Gaming Services re-queues "*.dll.0" at every boot) do not
+                # mean an update is waiting to be applied: report them without a reboot alert.
+                notes.append(f"PendingFileRenameOperations holds {deletes} delete-only entry(s), ignored")
     except FileNotFoundError:
         pass
     except PermissionError:
@@ -314,7 +340,12 @@ def run_check(config: dict) -> CheckResult:
                 source="os-reboot-flag",
             )
         )
+    info_notes = [n for n in reg_notes if not n.startswith("Access denied")]
+    if info_notes:
+        meta["reboot_notes"] = info_notes
     for note in reg_notes:
+        if note in info_notes:
+            continue
         findings.append(
             Finding(
                 id=f"updates:perm:{note}",

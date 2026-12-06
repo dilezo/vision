@@ -522,6 +522,60 @@ def _collect_firewall_rule_findings(
     )
 
 
+def _expand_port_spec(spec: str) -> set[int]:
+    """Expand a firewall LocalPort spec such as "53", "135,445" or "3128-3159"."""
+    ports: set[int] = set()
+    for part in str(spec or "").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ports.add(int(part))
+        elif "-" in part:
+            lo, _, hi = part.partition("-")
+            if lo.strip().isdigit() and hi.strip().isdigit():
+                a, b = int(lo), int(hi)
+                if 0 < a <= b <= 65535 and b - a <= 4096:
+                    ports.update(range(a, b + 1))
+    return ports
+
+
+def _windows_public_blocked_ports(blocks: list) -> set[str]:
+    """Return "proto:port" keys blocked inbound on the Public profile by enabled Block rules.
+
+    A Block rule scoped to some interfaces only still counts: it covers the physical NICs
+    where Public exposure matters, and Block takes precedence over any Allow rule.
+    """
+    blocked: set[str] = set()
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        prof = str(b.get("Profile") or "Any").lower()
+        if "public" not in prof and "any" not in prof:
+            continue
+        proto = str(b.get("Protocol") or "any").lower()
+        protos = ["tcp", "udp", "any"] if proto in {"any", ""} else [proto]
+        for port in _expand_port_spec(str(b.get("LocalPort") or "")):
+            for p in protos:
+                blocked.add(f"{p}:{port}")
+    return blocked
+
+
+def _subtract_blocked_ports(public_ports: set[str], blocked: set[str]) -> set[str]:
+    """Remove Public-allowed ports that an inbound Block rule overrides."""
+    result: set[str] = set()
+    for key in public_ports:
+        if key in blocked:
+            continue
+        proto, _, port = key.partition(":")
+        if proto == "any":
+            # An "any" Allow stays open for the protocols no Block rule covers.
+            for p in ("tcp", "udp"):
+                if f"{p}:{port}" not in blocked:
+                    result.add(f"{p}:{port}")
+            continue
+        result.add(key)
+    return result
+
+
 def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     meta: dict = {"fw_active": False, "fw_known_rules": False, "fw_public_ports": [], "fw_public_apps": []}
@@ -565,7 +619,13 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
             "if ($lp -match '^\\d+$' -or ($app -and $app -ne 'Any')) { "
             "[PSCustomObject]@{ DisplayName=$r.DisplayName; Profile=[string]$r.Profile; Protocol=$pr; LocalPort=$lp; Program=$app } "
             "} }; "
-            "[PSCustomObject]@{ Count=$rules.Count; Rules=@($out) } | ConvertTo-Json -Compress -Depth 3"
+            # Enabled inbound Block rules: in Windows Firewall, Block always wins over Allow.
+            "$blk = foreach ($b in @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue)) { "
+            "$p = $pm[$b.InstanceID]; "
+            "if ($p -and [string]$p.LocalPort -match '^[\\d,\\- ]+$') { "
+            "[PSCustomObject]@{ Profile=[string]$b.Profile; Protocol=[string]$p.Protocol; LocalPort=[string]$p.LocalPort } "
+            "} }; "
+            "[PSCustomObject]@{ Count=$rules.Count; Rules=@($out); Blocks=@($blk) } | ConvertTo-Json -Compress -Depth 3"
         )
         pf_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", pf_cmd], timeout=15)
         if pf_res.returncode == 0 and pf_res.stdout.strip():
@@ -630,7 +690,10 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                             "whitelisted": port in whitelist,
                         })
 
-                    meta["fw_public_ports"] = sorted(public_ports)
+                    raw_blocks = payload.get("Blocks") or []
+                    blocked_public = _windows_public_blocked_ports(raw_blocks if isinstance(raw_blocks, list) else [raw_blocks])
+                    meta["fw_public_blocked_ports"] = sorted(blocked_public)
+                    meta["fw_public_ports"] = sorted(_subtract_blocked_ports(public_ports, blocked_public))
                     meta["fw_public_apps"] = sorted(public_apps)
 
                     if rules:
@@ -654,6 +717,8 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                         for r in rules:
                             p = int(r["port"])
                             pr = str(r["proto"])
+                            if f"{pr}:{p}" in blocked_public or f"any:{p}" in blocked_public:
+                                continue
                             if r.get("from_any", True) and p in sensitive_ports and p not in whitelist and (pr, p) not in alerted_win:
                                 alerted_win.add((pr, p))
                                 findings.append(
@@ -700,6 +765,20 @@ _WIN_DISCOVERY_ROLES: dict[tuple[str, int], str] = {
 }
 
 
+def _is_windows_workstation() -> bool:
+    """True on Windows client editions (ProductType "WinNT"), False on Windows Server or elsewhere."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\ProductOptions") as key:
+            val, _ = winreg.QueryValueEx(key, "ProductType")
+        return str(val).strip().lower() == "winnt"
+    except OSError:
+        return False
+
+
 def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_meta: dict) -> dict:
     """Classify a non-loopback socket for Visibility and determine whether Action Required is warranted."""
     proto = str(item.get("proto") or "tcp").lower()
@@ -719,6 +798,22 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
     )
     unknown_fw = fw_active and not fw_known
     shielded = fw_active and fw_known and (not is_fw_open) and ("docker" not in exe)
+
+    # An OpenSSH server on a Windows workstation is almost never intended: optional installers
+    # (e.g. the Win32-OpenSSH MSI) start sshd automatically. Flag it even though 22 is whitelisted.
+    if os.name == "nt" and proto_base == "tcp" and exe == "sshd.exe" and _is_windows_workstation():
+        public_open = is_fw_open or not fw_active
+        return {
+            "role": "OpenSSH Server (workstation)",
+            "policy": "Firewall OPEN" if public_open else ("Unknown (Need Admin)" if unknown_fw else "Private / Domain only"),
+            "alert_severity": Severity.MEDIUM if public_open else Severity.LOW,
+            "title": f"OpenSSH server (sshd) listening on TCP/{port} on a Windows workstation",
+            "remediation": (
+                "If you do not need to log in to this PC over SSH, in PowerShell (Admin): Stop-Service sshd; "
+                "Set-Service sshd -StartupType Disabled; then disable the matching 'OpenSSH SSH Server' inbound firewall rule. "
+                "If you need it: set 'PasswordAuthentication no' in C:\\ProgramData\\ssh\\sshd_config and keep the rule on the Private profile only."
+            ),
+        }
 
     if port in whitelist:
         return {"role": "Whitelisted", "policy": "Whitelisted", "alert_severity": None, "title": "", "remediation": ""}

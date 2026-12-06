@@ -9,7 +9,7 @@ This document defines the technical boundaries and architecture of **Vision** (*
 | **System & Time** | `platform`, `shutil`, `/etc/os-release`, `timedatectl`/`chronyc`/`w32tm` | Disk usage thresholds, OS End-Of-Life (EOL) lookup, NTP sync verification across Linux & Windows. |
 | **Storage & Memory** | `GlobalMemoryStatusEx`, `/proc/meminfo`, `statvfs`, `os.getloadavg`, `journalctl`/`dmesg`, `mdadm`, `zpool`, `smartctl`, `Get-PhysicalDisk` | RAM/Swap pressure, Linux inode exhaustion, CPU load spikes, OOM Killer detection, RAID/ZFS/S.M.A.R.T. health. |
 | **Updates & Reboots** | `apt-get`, `dnf`, `apk`, `Get-HotFix`, `winget`, `/var/run/reboot-required`, Windows `winreg` | Unified Linux + Windows update visibility, security vs general updates, pending reboot flags. |
-| **Network Exposure** | `ss -tulpn`, `netstat -ano` + `tasklist`, `ufw`, `firewall-cmd`, `nft`, `netsh advfirewall`, `Get-NetFirewallRule` | Detects `0.0.0.0`/`::` sockets outside whitelist with binary names + firewall status + diff tracking. |
+| **Network Exposure** | `ss -tulpn`, `netstat -ano` + `tasklist`, `ufw`, `firewall-cmd`, `nft`, `netsh advfirewall`, `Get-NetFirewallRule` | Detects `0.0.0.0`/`::` sockets outside whitelist with binary names + firewall status (Allow rules minus overriding Block rules) + diff tracking; flags an OpenSSH server (`sshd`) on Windows workstations despite the whitelist. |
 | **Cryptography & PQC** | `openssl`, Python `ssl`, `ssh -V`, `ssh -G` / `sshd -T`, `ssh-audit`, `sshd_config`, `Cert:\LocalMachine\My` | OpenSSH version check, generic PQC classification (`CLASSICAL` / `HYBRID` / `HYBRID ENFORCED`), local & TLS cert expiry. |
 | **Databases** | `postgres`, `psql`, `mariadbd`, `mysqld`, `redis-server`, `mongod`, `docker ps`, read-only DB configs | Credential-free engine inventory, EOL detection, `CRITICAL` alert on exposed DB ports (`0.0.0.0`), config checks. |
 | **CVE (OS & Images)** | `trivy` | Strict `--severity HIGH,CRITICAL --ignore-unfixed` filter, aggregated per target, `NOT INSTALLED` status if absent. |
@@ -46,7 +46,7 @@ vision_core/
     hardening.py           # Linux & Windows baseline OS & workstation hardening
     persistence.py         # Startup services, Run keys, tasks/crons, admins/sudo/SSH baselines
     backups.py             # Local backup freshness check
-    runtime.py             # Systemd failed, CrowdSec/Fail2ban, Defender, Event 4625, stopped Win32 services
+    runtime.py             # Systemd failed, CrowdSec/Fail2ban, Defender, Event 4625, Win32 services stopped with an error
   output/
     console.py             # Local terminal dashboard (ANSI auto, ASCII-safe)
     html.py                # Standalone Master-Detail HTML dashboard (Action Required vs Visibility)
