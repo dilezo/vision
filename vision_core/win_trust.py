@@ -31,7 +31,7 @@ _SUSPICIOUS_POSIX_MARKERS = (
 
 
 def is_windows_system_path(path_str: str) -> bool:
-    """Return True if path resides inside core Windows OS directories (excluding Temp)."""
+    """Return True if path resides inside core Windows OS / SystemApps directories (excluding Temp)."""
     low = os.path.expandvars(path_str or "").replace("/", "\\").lower()
     if "\\windows\\temp\\" in low:
         return False
@@ -40,8 +40,32 @@ def is_windows_system_path(path_str: str) -> bool:
         or "\\windows\\syswow64\\" in low
         or "\\windows\\winsxs\\" in low
         or "\\windows\\servicing\\" in low
+        or "\\windows\\systemapps\\" in low
+        or "\\windows\\immersivecontrolpanel\\" in low
+        or "\\windows\\systemresources\\" in low
         or low.endswith("\\windows\\explorer.exe")
     )
+
+
+def _has_appx_package_signature(file_path: str) -> bool:
+    """Return True if a WindowsApps MSIX/UWP package carries AppxSignature.p7x (or TrustedInstaller ACL)."""
+    norm = os.path.expandvars(file_path or "").replace("/", "\\")
+    low = norm.lower()
+    marker = "\\program files\\windowsapps\\"
+    idx = low.find(marker)
+    if idx == -1:
+        return False
+    rest = norm[idx + len(marker) :]
+    pkg_name = rest.split("\\", 1)[0]
+    if not pkg_name:
+        return False
+    pkg_root = Path(norm[: idx + len(marker)] + pkg_name)
+    try:
+        return (pkg_root / "AppxSignature.p7x").is_file()
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def extract_executable_path(raw_cmd: str) -> str | None:
@@ -205,6 +229,8 @@ def verify_file_signature(file_path: str | None, cache: dict[str, str] | None = 
         else:
             try:
                 status = _winverifytrust_offline(norm)
+                if status == "Unsigned" and _has_appx_package_signature(norm):
+                    status = "Package-Signed"
             except Exception:
                 status = "Unchecked"
     elif sys.platform == "darwin":

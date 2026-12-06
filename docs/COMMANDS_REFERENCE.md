@@ -70,6 +70,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 | **Linux** | `ssh-audit -j localhost` or `/etc/ssh/sshd_config` | Audits local SSH server configuration. | OpenSSH CVEs, `PermitRootLogin yes`, `PasswordAuthentication yes`. | `ssh-audit` optional |
 | **Linux** | `openssl x509 -enddate -noout -in <file>` | Inspects local certificate files under `/etc/letsencrypt/live` (zero network). | Imminent local cert expiration / `certbot` timer failures. | Read access to `.pem` |
 | **Windows** | `Get-ChildItem Cert:\LocalMachine\My` (PowerShell) | Inspects the local machine certificate store (zero network). | Local certificates expiring within `15d` / `7d`. | Standard user |
+| **Linux / Windows / macOS** | Header & binary inspection on `~/.ssh/*`, `Downloads`/`Desktop` (`*.pem`/`*.key`), and `crypto.local_key_paths` | Parses PEM/PKCS#8 and OpenSSH key cipher headers (`openssh-key-v1`) + checks POSIX permissions (without logging key data). | Unencrypted SSH/PEM private keys (`MEDIUM`/`HIGH`) and loose key permissions (`> 0600` -> `HIGH`). | User read access |
 
 ---
 

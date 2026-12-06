@@ -24,7 +24,23 @@ def _safe_id(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", value).strip("_")[:48] or "item"
 
 
-def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
+def _is_allowlisted_proc(name: str, path: str, allowlist: list[str]) -> bool:
+    """Return True if process name or path matches a configured entry in runtime.unsigned_allowlist."""
+    if not allowlist:
+        return False
+    name_low = (name or "").lower()
+    path_low = (path or "").replace("/", "\\").lower()
+    for raw in allowlist:
+        token = str(raw or "").strip().replace("/", "\\").lower()
+        if not token:
+            continue
+        if token == name_low or token in path_low:
+            return True
+    return False
+
+
+def _check_linux_runtime(config: dict) -> tuple[list[Finding], str, dict]:
+    allowlist = list(config.get("runtime", {}).get("unsigned_allowlist", []) or [])
     findings: list[Finding] = []
     tools: list[str] = []
     meta: dict = {}
@@ -164,6 +180,8 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
 
             if not clean_target.startswith(std_linux_prefixes) and len(third_party_procs) < 40:
                 origin = verify_linux_binary_origin(clean_target, origin_cache)
+                if origin == "Unmanaged" and not susp and _is_allowlisted_proc(bin_name, clean_target, allowlist):
+                    origin = "Allowlisted"
                 third_party_procs.append(
                     {"pid": int(entry.name), "name": bin_name, "path": target, "signature": origin}
                 )
@@ -190,7 +208,7 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
                                 severity=Severity.LOW,
                                 title=f"Unmanaged binary running outside system paths: {bin_name}",
                                 detail=f"PID {entry.name} -> {clean_target}",
-                                remediation=f"Confirm '{bin_name}' ({clean_target}) is an intentional user/app binary.",
+                                remediation=f"Confirm '{bin_name}' ({clean_target}) is intentional; add '{bin_name}' to runtime.unsigned_allowlist in config.json to silence.",
                                 source="/proc/exe",
                             )
                         )
@@ -198,17 +216,18 @@ def _check_linux_runtime() -> tuple[list[Finding], str, dict]:
             meta["total_processes"] = proc_count
             tools.append("/proc")
         if third_party_procs:
-            third_party_procs.sort(key=lambda p: (p["signature"] == "Package-Managed", p["name"].lower()))
+            third_party_procs.sort(key=lambda p: (p["signature"] in {"Package-Managed", "Allowlisted"}, p["name"].lower()))
             meta["running_third_party_procs"] = third_party_procs
             meta["unsigned_procs_count"] = unmanaged_procs
 
     return findings, " + ".join(tools) or "linux-proc", meta
 
 
-def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
+def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     tools: list[str] = []
     meta: dict = {}
+    allowlist = list(config.get("runtime", {}).get("unsigned_allowlist", []) or [])
 
     # 0. Live running processes & WinVerifyTrust offline Authenticode signatures (via Win32 API)
     all_procs = enumerate_windows_processes()
@@ -232,6 +251,9 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
 
             sig = verify_file_signature(ppath, sig_cache)
             susp, susp_reason = is_suspicious_exec_path(ppath)
+            if sig in {"Unsigned", "Untrusted"} and not susp and _is_allowlisted_proc(pname, ppath, allowlist):
+                sig = "Allowlisted"
+
             third_party_procs.append(
                 {"pid": proc["pid"], "name": pname, "path": ppath, "signature": sig}
             )
@@ -250,13 +272,13 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
                     )
                 )
             elif susp:
-                if sig != "Signed":
+                if sig not in {"Signed", "Package-Signed"}:
                     unsigned_count += 1
                 findings.append(
                     Finding(
                         id=f"runtime:proc:suspicious-path:{sp}",
                         category="runtime",
-                        severity=Severity.CRITICAL if sig != "Signed" else Severity.HIGH,
+                        severity=Severity.CRITICAL if sig not in {"Signed", "Package-Signed"} else Severity.HIGH,
                         title=f"Running process '{pname}' executing from {susp_reason}",
                         detail=f"PID {proc['pid']} | Path: {ppath} | Signature: {sig}",
                         remediation=f"Investigate and terminate '{pname}' if unauthorized, as it is executing from a transient folder ({ppath}).",
@@ -272,12 +294,12 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
                         severity=Severity.LOW,
                         title=f"Unsigned non-OS process running: {pname}",
                         detail=f"PID {proc['pid']} | Path: {ppath} | Signature: {sig}",
-                        remediation=f"Confirm '{pname}' ({ppath}) is a trusted application or developer tool; terminate and scan if unrecognized.",
+                        remediation=f"Confirm '{pname}' ({ppath}) is a trusted tool; add '{pname}' to runtime.unsigned_allowlist in config.json to silence, or scan if unrecognized.",
                         source="WinVerifyTrust",
                     )
                 )
 
-        third_party_procs.sort(key=lambda item: (item["signature"] == "Signed", item["name"].lower()))
+        third_party_procs.sort(key=lambda item: (item["signature"] in {"Signed", "Package-Signed", "Allowlisted"}, item["name"].lower()))
         meta["running_third_party_procs"] = third_party_procs[:100]
         meta["unsigned_procs_count"] = unsigned_count
 
@@ -404,10 +426,11 @@ def _check_windows_runtime() -> tuple[list[Finding], str, dict]:
     return findings, " + ".join(tools), meta
 
 
-def _check_macos_runtime() -> tuple[list[Finding], str, dict]:
+def _check_macos_runtime(config: dict) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     tools: list[str] = []
     meta: dict = {}
+    allowlist = list(config.get("runtime", {}).get("unsigned_allowlist", []) or [])
 
     xp_paths = [
         Path("/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"),
@@ -475,6 +498,8 @@ def _check_macos_runtime() -> tuple[list[Finding], str, dict]:
             pname = Path(comm).name
             sig = verify_file_signature(comm, sig_cache)
             susp, susp_reason = is_suspicious_exec_path(comm)
+            if sig in {"Unsigned", "Untrusted"} and not susp and _is_allowlisted_proc(pname, comm, allowlist):
+                sig = "Allowlisted"
             third_party_procs.append({"pid": pid, "name": pname, "path": comm, "signature": sig})
             sp = _safe_id(pname)
             if sig == "Tampered":
@@ -513,14 +538,14 @@ def _check_macos_runtime() -> tuple[list[Finding], str, dict]:
                         severity=Severity.LOW,
                         title=f"Unsigned non-OS process running: {pname}",
                         detail=f"PID {pid} -> {comm} (Signature: {sig})",
-                        remediation=f"Confirm '{pname}' ({comm}) is an expected local app or CLI tool.",
+                        remediation=f"Confirm '{pname}' ({comm}) is expected; add '{pname}' to runtime.unsigned_allowlist in config.json to silence.",
                         source="codesign",
                     )
                 )
 
         meta["total_processes"] = total_procs
         if third_party_procs:
-            third_party_procs.sort(key=lambda item: (item["signature"] == "Signed", item["name"].lower()))
+            third_party_procs.sort(key=lambda item: (item["signature"] in {"Signed", "Allowlisted"}, item["name"].lower()))
             meta["running_third_party_procs"] = third_party_procs
             meta["unsigned_procs_count"] = unsigned_mac
 
@@ -529,13 +554,12 @@ def _check_macos_runtime() -> tuple[list[Finding], str, dict]:
 
 def run_check(config: dict) -> CheckResult:
     """Check service health, endpoint protection / IDS, and authentication failure spikes."""
-    _ = config
     if os.name == "nt":
-        findings, tool_used, meta = _check_windows_runtime()
+        findings, tool_used, meta = _check_windows_runtime(config)
     elif sys.platform == "darwin":
-        findings, tool_used, meta = _check_macos_runtime()
+        findings, tool_used, meta = _check_macos_runtime(config)
     else:
-        findings, tool_used, meta = _check_linux_runtime()
+        findings, tool_used, meta = _check_linux_runtime(config)
 
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     if findings:

@@ -67,7 +67,6 @@ chmod +x deploy/macos/install.sh
 | `--diff` | Compare against `state/last_report.json` and show `+new / -resolved`. |
 | `--no-state` | Do not update `state/last_report.json` or `state/history.jsonl`. |
 | `--no-color` | Disable ANSI colors in terminal output. |
-| `--notify` | Send a webhook alert if `alerts.webhook_url` is set and new/HIGH/CRITICAL findings exist. |
 | `--check MODULE` | Run a single module (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `hardening`, `persistence`, `backups`, `runtime`). |
 | `--info` | Show module scope descriptions under `[MODULES]` in console output (auto-enabled with `--check`). |
 | `--list-modules` | Print all 14 supervision modules with their scope descriptions and exit. |
@@ -84,6 +83,7 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks`), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
 - `ai.enabled` / `run_external_scanners` / `extra_mcp_configs` / `extra_skill_paths`: audit installed AI runtimes (`ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`), exposed inference ports (`11434`, `1234`, `8188`), MCP configs, and agent skills (`SKILL.md`). Optionally wraps NVIDIA [`skillspector`](https://github.com/NVIDIA/skillspector) (`skillspector scan <dir> --no-llm --format json`, 100% offline) and `snyk-agent-scan` / `mcp-scan` (`pip install snyk-agent-scan`) when installed on `PATH`.
 - `hardening.run_lynis`: enable `lynis audit system --quick` if installed (`false` by default).
+- `runtime.unsigned_allowlist`: optional list of trusted executable names or path substrings (e.g., `["pet.exe", "pyrefly.exe"]`) to mark `Allowlisted` in Visibility instead of raising `LOW` unsigned process findings.
 - `history.enabled` / `history.max_entries`: local rotating scan history `state/history.jsonl` (default `true`, `90` entries).
 
 ## Documentation

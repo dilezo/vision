@@ -22,6 +22,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "crypto": {
         "tls_targets": [],
         "local_cert_paths": ["/etc/letsencrypt/live"],
+        "local_key_paths": [],
         "cert_expiry_warn_days": 15,
         "cert_expiry_crit_days": 7,
         "audit_ssh_local": True,
@@ -66,8 +67,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "extra_mcp_configs": [],
         "extra_skill_paths": [],
     },
-    "alerts": {
-        "webhook_url": "",
+    "runtime": {
+        "unsigned_allowlist": [],
     },
 }
 

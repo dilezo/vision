@@ -223,7 +223,9 @@ def rows_html(rows: list[str]) -> str:
 def _sig_badge(sig: str) -> str:
     colors = {
         "Signed": "#52c41a",
+        "Package-Signed": "#52c41a",
         "Package-Managed": "#52c41a",
+        "Allowlisted": "#36cfc9",
         "OS / Std": "#69b1ff",
         "Tampered": "#ff4d4f",
         "World-Writable": "#ff4d4f",
@@ -383,6 +385,11 @@ def _render_crypto_inventory(chk: CheckResult) -> str:
         _metric_tile("Local Certs Checked", str(meta.get("local_certs_checked", 0))),
         _metric_tile("TLS Targets", str(meta.get("tls_targets_count", 0))),
     ]
+    priv_keys = meta.get("local_private_keys", []) or []
+    if priv_keys or "local_private_keys" in meta:
+        unenc = int(meta.get("unencrypted_keys_count", 0) or 0)
+        tiles.append(_metric_tile("Local Private Keys", str(len(priv_keys))))
+        tiles.append(_metric_tile("Unencrypted Keys", str(unenc), "#faad14" if unenc else "#52c41a"))
     full_ssh = f"<div class='meta-row'><span><strong>SSH Banner:</strong> <code>{html.escape(str(meta['ssh_version']))}</code></span></div>" if meta.get("ssh_version") else ""
 
     pqc_entries = meta.get("pqc_posture", []) or []
@@ -403,11 +410,32 @@ def _render_crypto_inventory(chk: CheckResult) -> str:
                 f"<td><span class='badge' style='background:{mc}22;color:{mc};border:1px solid {mc}55'>{html.escape(mode)}</span></td></tr>"
             )
         pqc_html = (
+            "<div class='svc-head'><strong>Post-Quantum Cryptography (PQC) Posture</strong></div>"
             "<table><thead><tr><th>Target</th><th>Protocol</th><th>PQC Mode</th></tr></thead>"
             f"<tbody>{''.join(pqc_rows)}</tbody></table>"
         )
 
-    return f"<div class='m-grid'>{''.join(tiles)}</div>{full_ssh}{pqc_html}"
+    keys_html = ""
+    if priv_keys:
+        k_colors = {"Encrypted": "#52c41a", "Server TLS": "#69b1ff", "Unencrypted": "#faad14"}
+        k_rows = []
+        for k in priv_keys:
+            kst = str(k.get("status", "Unencrypted"))
+            kc = k_colors.get(kst, "#8b949e")
+            k_rows.append(
+                f"<tr><td><strong>{html.escape(str(k.get('name', '')))}</strong></td>"
+                f"<td>{html.escape(str(k.get('key_type', '')))}</td>"
+                f"<td><span class='badge' style='background:{kc}22;color:{kc};border:1px solid {kc}55'>{html.escape(kst)}</span></td>"
+                f"<td class='muted' style='word-break:break-all;'>{html.escape(str(k.get('path', '')))}</td></tr>"
+            )
+        keys_html = (
+            "<div class='svc-head'><strong>Local SSH &amp; Private Keys</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Key File</th><th>Type</th><th>Protection</th><th>Path</th></tr></thead>"
+            f"<tbody>{''.join(k_rows)}</tbody></table></div>"
+        )
+
+    return f"<div class='m-grid'>{''.join(tiles)}</div>{full_ssh}{pqc_html}{keys_html}"
 
 
 def _render_hardening_inventory(chk: CheckResult) -> str:

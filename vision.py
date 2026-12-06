@@ -21,7 +21,6 @@ from vision_core.history import append_history, load_history
 from vision_core.models import Report, Severity
 from vision_core.output.console import render_console, render_modules_catalog
 from vision_core.output.html import write_html
-from vision_core.output.notify import send_webhook
 
 
 def _ensure_utf8_stdout() -> None:
@@ -124,7 +123,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diff", action="store_true", help="Compare against state/last_report.json")
     parser.add_argument("--no-state", action="store_true", help="Do not update state/last_report.json or history")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
-    parser.add_argument("--notify", action="store_true", help="Send webhook alert on diff or HIGH/CRITICAL findings")
     parser.add_argument(
         "--check",
         choices=[name for name, _ in CHECK_REGISTRY],
@@ -193,10 +191,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.no_state and not args.check:
         save_state(report, state_file)
-
-    if args.notify:
-        ok, msg = send_webhook(config.get("alerts", {}).get("webhook_url", ""), report, diff)
-        print(f"[NOTIFY] {'OK' if ok else 'SKIP/ERR'}: {msg}", file=sys.stderr)
 
     return 0
 

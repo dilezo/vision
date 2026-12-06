@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import socket
 import ssl
+import stat
+import struct
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -477,6 +480,169 @@ def _check_openssh_version() -> tuple[list[Finding], str | None, dict]:
     return findings, "ssh -V", meta
 
 
+def _inspect_private_key_text(text: str) -> tuple[str, bool] | None:
+    """Detect PEM/PKCS#8/OpenSSH private key headers and whether the key is encrypted."""
+    if not text or "PRIVATE KEY-----" not in text:
+        return None
+
+    if "-----BEGIN ENCRYPTED PRIVATE KEY-----" in text:
+        return "PKCS#8 PEM", True
+    if "-----BEGIN PRIVATE KEY-----" in text:
+        return "PKCS#8 PEM", False
+
+    m_legacy = re.search(r"-----BEGIN (RSA|EC|DSA) PRIVATE KEY-----", text)
+    if m_legacy:
+        alg = m_legacy.group(1)
+        head = text[:500]
+        is_enc = ("ENCRYPTED" in head) or ("DEK-Info:" in head)
+        return f"{alg} PEM", is_enc
+
+    if "-----BEGIN OPENSSH PRIVATE KEY-----" in text:
+        try:
+            m_osh = re.search(
+                r"-----BEGIN OPENSSH PRIVATE KEY-----(.+?)-----END OPENSSH PRIVATE KEY-----",
+                text,
+                re.DOTALL,
+            )
+            if m_osh:
+                b64 = re.sub(r"\s+", "", m_osh.group(1))
+                raw = base64.b64decode(b64)
+                if raw.startswith(b"openssh-key-v1\x00") and len(raw) >= 19:
+                    cipher_len = struct.unpack(">I", raw[15:19])[0]
+                    cipher = raw[19 : 19 + cipher_len]
+                    return "OpenSSH Key", (cipher != b"none")
+        except Exception:
+            pass
+        return "OpenSSH Key", ("ENCRYPTED" in text[:400])
+
+    return None
+
+
+def _check_local_private_keys(crypto_cfg: dict) -> tuple[list[Finding], list[dict]]:
+    """Audit local SSH & PEM private keys for unencrypted storage and loose permissions (never reads secret data into output)."""
+    findings: list[Finding] = []
+    keys_meta: list[dict] = []
+    candidates: list[tuple[Path, str]] = []
+
+    skip_names = {"config", "known_hosts", "known_hosts.old", "authorized_keys", "authorized_keys2"}
+    skip_suffixes = {".pub", ".crt", ".cer", ".der", ".p7b", ".p7c", ".crl"}
+
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = None
+
+    if home is not None:
+        ssh_dir = home / ".ssh"
+        if ssh_dir.is_dir():
+            try:
+                for p in sorted(ssh_dir.iterdir()):
+                    if p.is_file() and p.name.lower() not in skip_names and p.suffix.lower() not in skip_suffixes:
+                        candidates.append((p, "ssh"))
+            except OSError:
+                pass
+        for folder in (home, home / "Downloads", home / "Desktop"):
+            if folder.is_dir():
+                try:
+                    for p in sorted(folder.iterdir()):
+                        if p.is_file() and p.suffix.lower() in {".pem", ".key"}:
+                            candidates.append((p, "loose"))
+                except OSError:
+                    pass
+
+    for extra_dir in crypto_cfg.get("local_key_paths", []) or []:
+        if not extra_dir:
+            continue
+        dp = Path(extra_dir)
+        if dp.is_file():
+            candidates.append((dp, "configured"))
+        elif dp.is_dir():
+            try:
+                for p in sorted(dp.iterdir()):
+                    if p.is_file() and (p.suffix.lower() in {".pem", ".key", ""} and p.name.lower() not in skip_names):
+                        candidates.append((p, "configured"))
+            except OSError:
+                pass
+
+    if os.name != "nt":
+        for srv_dir in (Path("/etc/letsencrypt/live"), Path("/etc/ssl/private")):
+            if srv_dir.is_dir():
+                try:
+                    for p in sorted(srv_dir.rglob("*")):
+                        if p.is_file() and (p.suffix.lower() in {".pem", ".key"} or srv_dir.name == "private"):
+                            candidates.append((p, "server-tls"))
+                except OSError:
+                    pass
+
+    seen: set[Path] = set()
+    for p, kind in candidates:
+        if len(keys_meta) >= 100:
+            break
+        try:
+            resolved = p.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            st = p.stat()
+            if not p.is_file() or st.st_size == 0 or st.st_size > 65536:
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        inspected = _inspect_private_key_text(text)
+        if not inspected:
+            continue
+        key_type, is_encrypted = inspected
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(resolved)).strip("_")[:48] or "key"
+
+        if os.name != "nt":
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                findings.append(
+                    Finding(
+                        id=f"crypto:key:perms:{safe_id}",
+                        category="crypto",
+                        severity=Severity.HIGH,
+                        title=f"Private key '{p.name}' has overly permissive mode ({oct(mode)})",
+                        detail=f"Path: {p} | Readable/writable by group or others.",
+                        remediation=f'Restrict private key permissions immediately: chmod 600 "{p}"',
+                        source="os.stat",
+                    )
+                )
+
+        if kind == "server-tls":
+            status = "Server TLS"
+        elif is_encrypted:
+            status = "Encrypted"
+        else:
+            status = "Unencrypted"
+            if kind == "loose":
+                sev = Severity.HIGH
+                remed = f"Move '{p.name}' out of {p.parent.name}, encrypt it with a passphrase, or delete it if no longer needed."
+            elif kind == "ssh":
+                sev = Severity.MEDIUM
+                remed = f'Protect SSH private key with a passphrase: ssh-keygen -p -f "{p}"'
+            else:
+                sev = Severity.MEDIUM
+                remed = f'Encrypt private key with a passphrase (ssh-keygen -p -f "{p}" or openssl pkcs8 -topk8) or restrict access.'
+            findings.append(
+                Finding(
+                    id=f"crypto:key:unencrypted:{safe_id}",
+                    category="crypto",
+                    severity=sev,
+                    title=f"Unencrypted {key_type} private key found: {p.name}",
+                    detail=f"Path: {p} ({key_type}, no passphrase detected).",
+                    remediation=remed,
+                    source="local-keys",
+                )
+            )
+
+        keys_meta.append({"name": p.name, "path": str(p), "key_type": key_type, "status": status})
+
+    return findings, keys_meta
+
+
 def run_check(config: dict) -> CheckResult:
     """Audit configured TLS targets (TLS 1.3, PQC, cert expiry) and local SSH posture."""
     crypto_cfg = config.get("crypto", {})
@@ -538,6 +704,12 @@ def run_check(config: dict) -> CheckResult:
     if local_tool != "none":
         tools.append(local_tool)
 
+    key_findings, keys_meta = _check_local_private_keys(crypto_cfg)
+    findings.extend(key_findings)
+    if keys_meta:
+        tools.append("local-keys")
+    unencrypted_keys = sum(1 for k in keys_meta if k["status"] == "Unencrypted")
+
     if not targets and not tools:
         return CheckResult(
             name="crypto",
@@ -550,6 +722,8 @@ def run_check(config: dict) -> CheckResult:
             metadata={
                 "tls_targets_count": 0,
                 "local_certs_checked": local_count,
+                "local_private_keys": keys_meta,
+                "unencrypted_keys_count": unencrypted_keys,
                 "python_ssl_version": ssl.OPENSSL_VERSION,
                 "pqc_posture": pqc_posture,
                 **ssh_ver_meta,
@@ -564,6 +738,8 @@ def run_check(config: dict) -> CheckResult:
         parts.append(f"{len(targets)} TLS target(s)")
     if local_count:
         parts.append(f"{local_count} local cert(s)")
+    if keys_meta:
+        parts.append(f"{len(keys_meta)} key(s)")
     if not parts:
         parts.append("Local SSH audit")
     summary = f"{' | '.join(parts)} | {len(findings)} finding(s)"
@@ -579,6 +755,8 @@ def run_check(config: dict) -> CheckResult:
         metadata={
             "tls_targets_count": len(targets),
             "local_certs_checked": local_count,
+            "local_private_keys": keys_meta,
+            "unencrypted_keys_count": unencrypted_keys,
             "openssl_version": ".".join(map(str, ossl_ver)) if ossl_ver else None,
             "python_ssl_version": ssl.OPENSSL_VERSION,
             "pqc_posture": pqc_posture,
