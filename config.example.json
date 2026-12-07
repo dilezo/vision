@@ -51,7 +51,8 @@
     "run_autorunsc": false
   },
   "backups": {
-    "targets": []
+    "targets": [],
+    "restic_repos": []
   },
   "appsec": {
     "paths": [],

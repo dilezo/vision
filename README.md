@@ -1,6 +1,6 @@
 # Vision — Lightweight Security & Exposure Supervision (Linux, Windows & macOS)
 
-**Vision** (`v0.2.0`) is a **100% local-first** security posture and exposure aggregator for **Linux**, **Windows**, and **macOS** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
+**Vision** (`v0.3.0`) is a **100% local-first** security posture and exposure aggregator for **Linux**, **Windows**, and **macOS** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
 
 ## Quick Start (Cross-OS, Zero Python Packaging Deps)
 
@@ -37,7 +37,7 @@ Reads `NOT INSTALLED` findings from the scan, prints the native package-manager 
 
 - **What Vision does NOT reinvent**: vulnerability databases and scanning engines (`trivy`, `openssl`, `ssh-audit`, `ss`, `netstat`, `apt`/`dnf`, `CrowdSec`, `Windows Defender`), real-time per-second metrics (Beszel/Prometheus), or heavy SIEM/XDR stacks (Wazuh).
 - **What Vision DOES**:
-  1. Orchestrates 15 local supervision checks (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `browsers`, `hardening`, `persistence`, `backups`, `runtime`) covering OS/boot/firmware & partition baselines, governance/GPO/MDM/parental controls, 24h critical event summaries, passive read-only Sysmon telemetry, browser extensions/policies/proxies, and opt-in compliance scanners (`HardeningKitty`, `OpenSCAP`, `Lynis`, `PingCastle`, Sysinternals `autorunsc`).
+  1. Orchestrates 15 local supervision checks (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `browsers`, `hardening`, `persistence`, `backups`, `runtime`) covering OS/boot/firmware & partition baselines, passive VPN tunnel posture (`WireGuard`, `OpenVPN`, `Tailscale`, `ZeroTier`, `IPsec`), Restic repository snapshot freshness, instantaneous reverse-shell / LOLBin cmdline triage, Posture DLP (network shares, metadata-only exposed sensitive/staging files, USB restriction posture), governance/GPO/MDM/parental controls, 24h critical event summaries, passive read-only Sysmon telemetry, browser extensions/policies/proxies, and opt-in compliance scanners (`HardeningKitty`, `OpenSCAP`, `Lynis`, `PingCastle`, Sysinternals `autorunsc`).
   2. Applies **strict anti-noise filtering** and tracks **configuration/exposure drift** across runs (`--diff` + rotating local history `state/history.jsonl`).
   3. Outputs a clean **local terminal dashboard**, structured **JSON** (ready for automation or future central aggregation), or a **self-contained static HTML dashboard** (`reports/vision-report.html`) separating **Action Required** from **Server Visibility**.
 
@@ -112,7 +112,7 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - `network.exposed_ports_whitelist`: ports allowed on `0.0.0.0` / `::` (e.g., `[22, 80, 443]`).
 - `crypto.local_cert_paths`: local certificate directories on Linux (default `["/etc/letsencrypt/live"]`); on Windows `Cert:\LocalMachine\My` is inspected locally.
 - `crypto.tls_targets`: explicit TLS endpoints `{"host": "example.com", "port": 443, "expect_pqc": true, "starttls": ""}` (empty by default so runs stay 100% offline).
-- `backups.targets`: local paths to monitor `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}`.
+- `backups.targets` / `backups.restic_repos`: local directory paths `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}` and local Restic repositories `{"name": "restic-local", "repo": "/var/backups/restic", "password_file": "/etc/vision/restic.pass", "max_age_hours": 48}`.
 - `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks`), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
 - `ai.enabled` / `run_external_scanners` / `extra_mcp_configs` / `extra_skill_paths`: audit installed AI runtimes (`ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`), exposed inference ports (`11434`, `1234`, `8188`), MCP configs, and agent skills (`SKILL.md`). Optionally wraps NVIDIA [`skillspector`](https://github.com/NVIDIA/skillspector) (`skillspector scan <dir> --no-llm --format json`, 100% offline) and `snyk-agent-scan` / `mcp-scan` (`pip install snyk-agent-scan`) when installed on `PATH`.
 - `browsers.enabled`: audit Chrome/Chromium/Edge/Brave/Firefox extensions (SHA-256 baseline + high-risk permissions), forced enterprise/adware policies, and active system/PAC proxies (`true` by default).
@@ -127,4 +127,5 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - [Market Positioning & Existing Tool Analysis](docs/POSITIONING.md)
 - [Architecture & Module Contract](docs/ARCHITECTURE.md)
 - [Standard OS Services & Inspection Methods](docs/STANDARD_SERVICES.md)
-- [Roadmap: Implemented in v0.2 & v0.3+ Fleet Mode](docs/ROADMAP.md)
+- [Roadmap: Implemented in v0.3.0 & Future Releases](docs/ROADMAP.md)
+- [Security Landscape, Frameworks (MITRE / Kill Chain) & Coverage Gap Analysis](docs/SECURITY_LANDSCAPE.md)

@@ -10,7 +10,9 @@ import re
 import stat
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -329,6 +331,675 @@ def _parse_pingcastle_summary(stdout: str, report_dir: str | None = None) -> dic
                     continue
 
     return summary
+
+
+_GTFOBINS_PRIVESC: frozenset[str] = frozenset(
+    {
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "php",
+        "vim",
+        "vi",
+        "nano",
+        "less",
+        "more",
+        "find",
+        "awk",
+        "gawk",
+        "nawk",
+        "tar",
+        "zip",
+        "unzip",
+        "env",
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "cp",
+        "mv",
+        "chmod",
+        "chown",
+        "nmap",
+        "nc",
+        "ncat",
+        "socat",
+        "curl",
+        "wget",
+        "gdb",
+        "strace",
+        "ltrace",
+        "tcpdump",
+        "docker",
+        "node",
+        "lua",
+        "ed",
+        "tee",
+        "dd",
+        "base64",
+        "xxd",
+        "rsync",
+        "git",
+        "ssh",
+    }
+)
+
+
+def _is_gtfobins_name(name: str) -> bool:
+    low = name.lower()
+    return low in _GTFOBINS_PRIVESC or bool(re.match(r"^python3(?:\.\d+)+$", low))
+
+
+def _evaluate_win_debloat(reg_state: dict) -> dict:
+    """Evaluate Windows telemetry, DiagTrack, Advertising ID, and Consumer Features posture."""
+    allow_telemetry = reg_state.get("allow_telemetry")
+    diagtrack_start = reg_state.get("diagtrack_start")
+    advertising_id = reg_state.get("advertising_id")
+    disable_consumer_features = reg_state.get("disable_consumer_features")
+
+    active_items: list[str] = []
+    if allow_telemetry is None or allow_telemetry > 0:
+        active_items.append(f"Windows Telemetry allowed (AllowTelemetry={allow_telemetry})")
+    if diagtrack_start is not None and diagtrack_start != 4:
+        active_items.append(f"DiagTrack telemetry service active (Start={diagtrack_start})")
+    if advertising_id == 1:
+        active_items.append("Advertising ID enabled (Enabled=1)")
+    if disable_consumer_features != 1:
+        active_items.append(
+            f"Windows Consumer Features enabled (DisableWindowsConsumerFeatures={disable_consumer_features})"
+        )
+
+    active_count = len(active_items)
+    return {
+        "active_items": active_items,
+        "active_count": active_count,
+        "needs_debloat": active_count >= 2,
+    }
+
+
+def _parse_linux_mac_status(
+    selinux_enforce: str,
+    getenforce_out: str,
+    apparmor_enabled: str,
+    aa_status_out: str,
+) -> dict:
+    """Determine Linux Mandatory Access Control (SELinux/AppArmor) status."""
+    se_val = (selinux_enforce or "").strip()
+    ge_low = (getenforce_out or "").lower()
+    aa_en = (apparmor_enabled or "").strip().upper()
+    aa_low = (aa_status_out or "").lower()
+
+    if se_val == "1" or "enforcing" in ge_low:
+        return {"engine": "SELinux", "mode": "Enforcing", "enforcing": True}
+    if se_val == "0" or "permissive" in ge_low:
+        return {"engine": "SELinux", "mode": "Permissive", "enforcing": False}
+
+    if aa_en == "Y" or "profiles are loaded" in aa_low:
+        m_enf = re.search(r"(\d+)\s+profiles?\s+are\s+in\s+enforce\s+mode", aa_low)
+        if m_enf:
+            enforcing = int(m_enf.group(1)) > 0
+            return {
+                "engine": "AppArmor",
+                "mode": "Enforcing" if enforcing else "Permissive",
+                "enforcing": enforcing,
+            }
+        m_loaded = re.search(r"(\d+)\s+profiles?\s+are\s+loaded", aa_low)
+        if m_loaded and int(m_loaded.group(1)) == 0:
+            return {"engine": "AppArmor", "mode": "Permissive", "enforcing": False}
+        if "complain" in aa_low and "enforce" not in aa_low:
+            return {"engine": "AppArmor", "mode": "Permissive", "enforcing": False}
+        return {"engine": "AppArmor", "mode": "Enabled", "enforcing": True}
+
+    return {"engine": "None", "mode": "Disabled", "enforcing": False}
+
+
+def _find_gtfobins_suid(suid_paths: list[str]) -> list[str]:
+    """Filter SUID/SGID binary paths matching known GTFOBins privilege-escalation binaries."""
+    matches: set[str] = set()
+    for raw_path in suid_paths:
+        p_str = (raw_path or "").strip()
+        if not p_str:
+            continue
+        name = Path(p_str).name.lower()
+        if _is_gtfobins_name(name):
+            matches.add(p_str)
+    return sorted(matches)[:15]
+
+
+def _parse_sudoers_nopasswd(sudoers_text: str) -> list[str]:
+    """Extract dangerous NOPASSWD sudoers rules granting ALL or GTFOBins binaries."""
+    flagged: list[str] = []
+    for raw_line in sudoers_text.splitlines():
+        clean = raw_line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        m = re.search(r"\bNOPASSWD\s*:(.*)$", clean)
+        if not m:
+            continue
+        rhs = m.group(1).strip()
+        if not rhs:
+            continue
+        is_dangerous = False
+        for cmd_part in rhs.split(","):
+            tokens = cmd_part.strip().split()
+            if not tokens:
+                continue
+            idx = 0
+            while idx < len(tokens) and (
+                tokens[idx].endswith(":") or (tokens[idx].startswith("sha") and ":" in tokens[idx])
+            ):
+                idx += 1
+            if idx >= len(tokens):
+                continue
+            cmd_token = tokens[idx].strip()
+            if cmd_token == "ALL" or _is_gtfobins_name(Path(cmd_token).name):
+                is_dangerous = True
+                break
+        if is_dangerous:
+            flagged.append(" ".join(clean.split())[:120])
+            if len(flagged) >= 10:
+                break
+    return flagged
+
+
+def _parse_defender_evasion_prefs(payload: str | dict) -> dict:
+    """Parse Defender Get-MpPreference + Get-MpComputerStatus JSON payload."""
+    default = {"exclusions": [], "tamper_protected": None, "asr_rules_count": 0}
+    data: dict | None = None
+    if isinstance(payload, dict):
+        data = payload
+    elif isinstance(payload, str):
+        txt = payload.strip()
+        if not txt:
+            return default
+        try:
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return default
+    if data is None:
+        return default
+
+    def _as_str_list(val: object) -> list[str]:
+        if val is None:
+            return []
+        if isinstance(val, str):
+            s = val.strip()
+            return [s] if s else []
+        if isinstance(val, list):
+            out: list[str] = []
+            for item in val:
+                if item is None:
+                    continue
+                s = str(item).strip()
+                if s:
+                    out.append(s)
+            return out
+        return []
+
+    exclusions: list[str] = []
+    seen_excl: set[str] = set()
+    for key in ("ExclusionPath", "ExclusionProcess", "ExclusionExtension"):
+        for item in _as_str_list(data.get(key)):
+            if item not in seen_excl:
+                seen_excl.add(item)
+                exclusions.append(item)
+                if len(exclusions) >= 15:
+                    break
+        if len(exclusions) >= 15:
+            break
+
+    raw_tp = data.get("IsTamperProtected")
+    tamper_protected: bool | None
+    if isinstance(raw_tp, bool):
+        tamper_protected = raw_tp
+    elif isinstance(raw_tp, (int, float)):
+        tamper_protected = bool(raw_tp)
+    elif isinstance(raw_tp, str):
+        low_tp = raw_tp.strip().lower()
+        if low_tp == "true":
+            tamper_protected = True
+        elif low_tp == "false":
+            tamper_protected = False
+        else:
+            tamper_protected = None
+    else:
+        tamper_protected = None
+
+    asr_ids = _as_str_list(data.get("AttackSurfaceReductionRules_Ids"))
+    return {
+        "exclusions": exclusions,
+        "tamper_protected": tamper_protected,
+        "asr_rules_count": len(asr_ids),
+    }
+
+
+def _evaluate_win_lan_hardening(reg_state: dict) -> list[dict]:
+    """Evaluate Windows LAN/AD lateral-movement hardening registry controls."""
+    gaps: list[dict] = []
+    smb_require_sig = reg_state.get("smb_require_sig")
+    llmnr_enable_multicast = reg_state.get("llmnr_enable_multicast")
+    ntlm_compat_level = reg_state.get("ntlm_compat_level")
+
+    if smb_require_sig != 1:
+        gaps.append(
+            {
+                "id": "hardening:win:smb-signing-disabled",
+                "title": "SMB server signing is not required",
+                "detail": f"LanmanServer\\Parameters\\RequireSecuritySignature = {smb_require_sig} (expected 1).",
+                "remediation": (
+                    "Require SMB signing via Group Policy "
+                    "('Microsoft network server: Digitally sign communications (always)') "
+                    "or set RequireSecuritySignature = 1."
+                ),
+            }
+        )
+    if llmnr_enable_multicast != 0:
+        gaps.append(
+            {
+                "id": "hardening:win:llmnr-enabled",
+                "title": "LLMNR (Link-Local Multicast Name Resolution) is enabled",
+                "detail": f"DNSClient\\EnableMulticast = {llmnr_enable_multicast} (expected 0 to disable LLMNR).",
+                "remediation": (
+                    "Disable LLMNR via Group Policy ('Turn off multicast name resolution' = Enabled) "
+                    "or set HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient\\EnableMulticast = 0."
+                ),
+            }
+        )
+    if ntlm_compat_level is None or ntlm_compat_level < 5:
+        gaps.append(
+            {
+                "id": "hardening:win:ntlm-weak-compat",
+                "title": "NTLM authentication level allows legacy NTLMv1/LM responses",
+                "detail": (
+                    f"Control\\Lsa\\LmCompatibilityLevel = {ntlm_compat_level} "
+                    "(expected 5: Send NTLMv2 response only, refuse LM & NTLM)."
+                ),
+                "remediation": (
+                    "Set LmCompatibilityLevel = 5 via Local Security Policy "
+                    "('Network security: LAN Manager authentication level')."
+                ),
+            }
+        )
+    return gaps
+
+
+_SENSITIVE_DLP_EXTS = frozenset({".kdbx", ".pfx", ".p12", ".ovpn", ".sql", ".sqlite", ".sqlite3"})
+_DOTENV_SAFE_SUFFIXES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.test"})
+_STAGING_ARCHIVE_EXTS = (".zip", ".7z", ".tar.gz", ".tgz", ".rar")
+_STAGING_ARCHIVE_MIN_BYTES = 100 * 1024 * 1024
+
+
+def _parse_windows_net_share(stdout: str) -> list[dict]:
+    """Parse non-administrative SMB shares from English or French `net share` output."""
+    shares: list[dict] = []
+    in_body = False
+    res_col: int | None = None
+    rem_col: int | None = None
+    last_entry: dict | None = None
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.rstrip("\r\n")
+        low = line.lower()
+
+        if not in_body:
+            if re.search(r"(share\s+name|nom\s+de\s+partage)", low):
+                m_res = re.search(r"\b(resource|ressource)\b", low)
+                m_rem = re.search(r"\b(remark|remarque)\b", low)
+                if m_res:
+                    res_col = m_res.start()
+                if m_rem:
+                    rem_col = m_rem.start()
+                continue
+            if re.match(r"^\s*-{3,}\s*$", line):
+                in_body = True
+                continue
+            continue
+
+        if re.match(r"^\s*(the command completed|la commande s['’]?est termin)", low):
+            break
+
+        if not line.strip():
+            continue
+
+        if line[0].isspace():
+            cont = line.strip()
+            if last_entry is not None and not last_entry["path"]:
+                cont_parts = re.split(r"\s{2,}", cont)
+                cand = cont_parts[0]
+                if re.match(r"^(?:[A-Za-z]:\\|\\\\)", cand):
+                    last_entry["path"] = cand
+            continue
+
+        parts = re.split(r"\s{2,}", line.strip())
+        name = parts[0].strip()
+        path = ""
+        if len(parts) >= 3:
+            path = parts[1].strip()
+        elif len(parts) == 2:
+            if res_col is not None and rem_col is not None and len(line) >= rem_col and not line[res_col:rem_col].strip():
+                path = ""
+            else:
+                path = parts[1].strip()
+        else:
+            tokens = line.strip().split(None, 1)
+            if len(tokens) == 2 and re.match(r"^(?:[A-Za-z]:\\|\\\\)", tokens[1]):
+                name, path = tokens[0], tokens[1].strip()
+
+        name_upper = name.upper()
+        if not name or name_upper in {"ADMIN$", "IPC$", "PRINT$"} or re.match(r"^[A-Z]\$$", name_upper):
+            last_entry = None
+            continue
+
+        entry = {"name": name, "path": path}
+        shares.append(entry)
+        last_entry = entry
+
+    return shares
+
+
+def _parse_linux_network_shares(exports_text: str, smb_conf_text: str) -> dict:
+    """Parse `/etc/exports` and `/etc/samba/smb.conf` for active and insecure network shares."""
+    nfs_exports: list[str] = []
+    nfs_insecure: list[str] = []
+    for raw_line in exports_text.splitlines():
+        clean = re.sub(r"(?:^|\s)#.*$", "", raw_line).strip()
+        if not clean:
+            continue
+        nfs_exports.append(clean)
+        if "*(" in clean or re.search(r"(?:^|\s)\*\s*\(", clean) or re.search(r"\bno_root_squash\b", clean, re.IGNORECASE):
+            nfs_insecure.append(clean)
+
+    smb_shares: list[str] = []
+    for raw_line in smb_conf_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        m = re.match(r"^\[([^\]]+)\]", stripped)
+        if not m:
+            continue
+        section = m.group(1).strip()
+        if not section or section.lower() in {"global", "printers", "print$"}:
+            continue
+        smb_shares.append(section)
+
+    return {
+        "nfs_exports": nfs_exports,
+        "nfs_insecure": nfs_insecure,
+        "smb_shares": smb_shares,
+        "shares_count": len(nfs_exports) + len(smb_shares),
+    }
+
+
+def _scan_dlp_exposed_files(
+    dirs: list[Path],
+    now_ts: float | None = None,
+    max_files: int = 200,
+    require_uid: int | None = None,
+) -> dict:
+    """Scan user exposure directories using filename and stat metadata only (never reads file contents)."""
+    now = time.time() if now_ts is None else now_ts
+    sensitive_files: list[str] = []
+    staging_archives: list[str] = []
+    seen_roots: set[str] = set()
+
+    for root in dirs:
+        try:
+            if not root.exists() or not root.is_dir():
+                continue
+            resolved_key = os.path.normcase(str(root.resolve()))
+        except OSError:
+            continue
+        if resolved_key in seen_roots:
+            continue
+        seen_roots.add(resolved_key)
+
+        examined = 0
+        queue: deque[tuple[Path, int]] = deque([(root, 0)])
+        while queue and examined < max_files:
+            current_dir, depth = queue.popleft()
+            try:
+                with os.scandir(current_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+
+            for entry in entries:
+                if examined >= max_files:
+                    break
+                examined += 1
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth < 2:
+                            queue.append((Path(entry.path), depth + 1))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                if require_uid is not None:
+                    if st.st_uid != require_uid and (st.st_mode & 0o004) == 0:
+                        continue
+
+                name_low = entry.name.lower()
+                is_dotenv = (name_low == ".env" or name_low.startswith(".env.")) and (
+                    name_low not in _DOTENV_SAFE_SUFFIXES
+                )
+                suffix = Path(name_low).suffix
+                if is_dotenv or suffix in _SENSITIVE_DLP_EXTS:
+                    if len(sensitive_files) < 15:
+                        sensitive_files.append(entry.path)
+
+                if any(name_low.endswith(ext) for ext in _STAGING_ARCHIVE_EXTS):
+                    if st.st_size >= _STAGING_ARCHIVE_MIN_BYTES and (now - st.st_mtime) <= 86400:
+                        if len(staging_archives) < 15:
+                            size_mb = st.st_size / (1024 * 1024)
+                            staging_archives.append(f"{entry.path} ({size_mb:.1f} MB)")
+
+    return {
+        "sensitive_files": sensitive_files,
+        "staging_archives": staging_archives,
+    }
+
+
+def _collect_dlp_posture(
+    platform_kind: str,
+    findings: list[Finding],
+    meta: dict,
+    tools: list[str] | None = None,
+) -> None:
+    """Collect Posture DLP signals (shares, metadata-only exposed files, removable USB policy)."""
+    shares_count = 0
+    sensitive_files: list[str] = []
+    staging_archives: list[str] = []
+    usb_restricted: bool | None = None
+
+    if platform_kind == "windows":
+        import winreg  # type: ignore[import-not-found]
+
+        if which("net"):
+            share_res = run_cmd(["net", "share"], timeout=6)
+            if share_res.returncode == 0 and share_res.stdout.strip():
+                if tools is not None and "net share" not in tools:
+                    tools.append("net share")
+                shares = _parse_windows_net_share(share_res.stdout)
+                shares_count = len(shares)
+                if shares:
+                    detail_str = ", ".join(f"{s['name']} -> {s['path'] or '(no path)'}" for s in shares[:10])
+                    if len(shares) > 10:
+                        detail_str += f" (+{len(shares) - 10} more)"
+                    findings.append(
+                        Finding(
+                            id="hardening:dlp:win-smb-shares",
+                            category="hardening",
+                            severity=Severity.MEDIUM,
+                            title=f"{len(shares)} non-administrative Windows SMB share(s) active",
+                            detail=detail_str,
+                            remediation="Verify whether these SMB shares are intentionally exposed and restrict share/NTFS permissions or remove via: net share <name> /delete.",
+                            source="net share",
+                        )
+                    )
+
+        scan_res = _scan_dlp_exposed_files(
+            [Path.home() / "Desktop", Path.home() / "Downloads", Path(r"C:\Users\Public")]
+        )
+        sensitive_files = scan_res["sensitive_files"]
+        staging_archives = scan_res["staging_archives"]
+
+        usbstor_start = _read_reg_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\USBSTOR",
+            "Start",
+        )
+        deny_all = _read_reg_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices",
+            "Deny_All",
+        )
+        usb_restricted = (usbstor_start == 4) or (deny_all == 1)
+
+    else:
+        exports_text = ""
+        smb_conf_text = ""
+        exports_path = Path("/etc/exports")
+        if exports_path.is_file():
+            try:
+                exports_text = exports_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                exports_text = ""
+        if platform_kind == "linux":
+            smb_path = Path("/etc/samba/smb.conf")
+            if smb_path.is_file():
+                try:
+                    smb_conf_text = smb_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    smb_conf_text = ""
+
+        parsed_shares = _parse_linux_network_shares(exports_text, smb_conf_text)
+        shares_count = int(parsed_shares["shares_count"])
+        nfs_insecure = parsed_shares["nfs_insecure"]
+        nfs_exports = parsed_shares["nfs_exports"]
+        smb_shares = parsed_shares["smb_shares"]
+        other_nfs = [exp for exp in nfs_exports if exp not in nfs_insecure]
+
+        if nfs_insecure:
+            findings.append(
+                Finding(
+                    id="hardening:dlp:linux-nfs-insecure",
+                    category="hardening",
+                    severity=Severity.HIGH,
+                    title=f"{len(nfs_insecure)} insecure NFS export(s) detected (wildcard or no_root_squash)",
+                    detail="; ".join(nfs_insecure[:8]),
+                    remediation="Restrict /etc/exports hosts (avoid wildcard '*') and remove no_root_squash, then reload with exportfs -ra.",
+                    source="/etc/exports",
+                )
+            )
+        if smb_shares or other_nfs:
+            parts: list[str] = []
+            if other_nfs:
+                parts.append(f"NFS exports ({len(other_nfs)}): {'; '.join(other_nfs[:5])}")
+            if smb_shares:
+                parts.append(f"Samba shares ({len(smb_shares)}): {', '.join(smb_shares[:8])}")
+            findings.append(
+                Finding(
+                    id="hardening:dlp:linux-network-shares",
+                    category="hardening",
+                    severity=Severity.LOW,
+                    title=f"{len(smb_shares) + len(other_nfs)} active network file share(s) configured (NFS/Samba)",
+                    detail=" | ".join(parts),
+                    remediation="Review /etc/exports and /etc/samba/smb.conf to verify all shared directories require network exposure.",
+                    source="/etc/exports + smb.conf",
+                )
+            )
+
+        user_scan = _scan_dlp_exposed_files([Path.home() / "Desktop", Path.home() / "Downloads"])
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        tmp_scan = _scan_dlp_exposed_files([Path("/tmp")], require_uid=uid)
+        sensitive_files = list(dict.fromkeys(user_scan["sensitive_files"] + tmp_scan["sensitive_files"]))[:15]
+        staging_archives = list(dict.fromkeys(user_scan["staging_archives"] + tmp_scan["staging_archives"]))[:15]
+
+        if platform_kind == "linux":
+            usb_restricted = False
+            if which("systemctl"):
+                ug_res = run_cmd(["systemctl", "is-active", "usbguard"], timeout=5)
+                if ug_res.returncode == 0:
+                    usb_restricted = True
+            if not usb_restricted:
+                modprobe_dir = Path("/etc/modprobe.d")
+                if modprobe_dir.is_dir():
+                    try:
+                        for conf in sorted(modprobe_dir.glob("*.conf")):
+                            try:
+                                txt = conf.read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                continue
+                            for ln in txt.splitlines():
+                                stripped = ln.split("#", 1)[0].strip()
+                                if re.match(r"^blacklist\s+usb[-_]storage\b", stripped):
+                                    usb_restricted = True
+                                    break
+                            if usb_restricted:
+                                break
+                    except OSError:
+                        pass
+        else:
+            usb_restricted = None
+
+    if sensitive_files:
+        findings.append(
+            Finding(
+                id="hardening:dlp:exposed-sensitive-files",
+                category="hardening",
+                severity=Severity.LOW,
+                title=f"{len(sensitive_files)} sensitive credential/DB/env file(s) in user exposure folders",
+                detail=", ".join(sensitive_files[:8]),
+                remediation="Move credential databases, private bundles, .env files, or DB dumps out of Desktop/Downloads/Public/Temp into encrypted or restricted storage.",
+                source="filesystem metadata",
+            )
+        )
+
+    if staging_archives:
+        findings.append(
+            Finding(
+                id="hardening:dlp:staging-archives-24h",
+                category="hardening",
+                severity=Severity.LOW,
+                title=f"{len(staging_archives)} large (>=100 MB) recent archive(s) in exposure folders",
+                detail=", ".join(staging_archives[:5]),
+                remediation="Verify recent large archives in Downloads/Desktop/Temp are legitimate and not data staging for exfiltration.",
+                source="filesystem metadata",
+            )
+        )
+
+    meta["dlp"] = {
+        "shares_count": shares_count,
+        "exposed_sensitive_count": len(sensitive_files),
+        "staging_archives_count": len(staging_archives),
+        "usb_storage_restricted": usb_restricted,
+    }
+    usb_label = "Restricted" if usb_restricted else ("Allowed (Default)" if usb_restricted is False else "Unknown")
+    findings.append(
+        Finding(
+            id="hardening:dlp:posture",
+            category="hardening",
+            severity=Severity.INFO,
+            title="Posture DLP exposure summary",
+            detail=(
+                f"Network shares={shares_count}, "
+                f"Exposed sensitive files={len(sensitive_files)}, "
+                f"Recent >=100MB archives={len(staging_archives)}, "
+                f"USB storage={usb_label}"
+            ),
+            remediation="Informational baseline for local data exposure, network shares, and removable storage controls.",
+            source="dlp-posture",
+        )
+    )
 
 
 def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
@@ -801,6 +1472,140 @@ def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
                         )
                     )
 
+    # MAC (SELinux / AppArmor) status
+    selinux_enforce = ""
+    selinux_path = Path("/sys/fs/selinux/enforce")
+    if selinux_path.is_file():
+        try:
+            selinux_enforce = selinux_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    getenforce_out = ""
+    if which("getenforce"):
+        tools.append("getenforce")
+        ge_res = run_cmd(["getenforce"], timeout=4)
+        if ge_res.returncode == 0:
+            getenforce_out = ge_res.stdout.strip()
+    apparmor_enabled = ""
+    aa_path = Path("/sys/module/apparmor/parameters/enabled")
+    if aa_path.is_file():
+        try:
+            apparmor_enabled = aa_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    aa_status_out = ""
+    if which("aa-status"):
+        tools.append("aa-status")
+        aa_res = run_cmd(["aa-status"], timeout=4)
+        if aa_res.stdout.strip():
+            aa_status_out = aa_res.stdout
+    mac_res = _parse_linux_mac_status(selinux_enforce, getenforce_out, apparmor_enabled, aa_status_out)
+    meta["mac_status"] = mac_res
+    if not mac_res["enforcing"]:
+        findings.append(
+            Finding(
+                id="hardening:linux:no-mac-enforcing",
+                category="hardening",
+                severity=Severity.MEDIUM,
+                title=f"No Mandatory Access Control (MAC) enforcing ({mac_res['engine']}: {mac_res['mode']})",
+                detail=f"Detected MAC engine={mac_res['engine']}, mode={mac_res['mode']}.",
+                remediation="Enable and enforce AppArmor (aa-enforce /etc/apparmor.d/*) or SELinux (setenforce 1 / SELINUX=enforcing).",
+                source="MAC",
+            )
+        )
+
+    # GTFOBins SUID/SGID binary audit
+    if which("find"):
+        tools.append("find")
+        suid_res = run_cmd(
+            ["find", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "-maxdepth", "2", "-perm", "/6000"],
+            timeout=8,
+        )
+        if suid_res.stdout.strip():
+            gtfo_suid = _find_gtfobins_suid(suid_res.stdout.splitlines())
+            meta["gtfobins_suid"] = gtfo_suid
+            if gtfo_suid:
+                findings.append(
+                    Finding(
+                        id="hardening:linux:gtfobins-suid",
+                        category="hardening",
+                        severity=Severity.HIGH,
+                        title=f"{len(gtfo_suid)} GTFOBins binary/binaries with SUID/SGID bit set",
+                        detail=", ".join(gtfo_suid),
+                        remediation="Remove unnecessary SUID/SGID bits (sudo chmod u-s,g-s <path>) and audit against GTFOBins privilege-escalation risks.",
+                        source="find",
+                    )
+                )
+
+    # Dangerous NOPASSWD sudoers rules
+    sudoers_chunks: list[str] = []
+    sudoers_main = Path("/etc/sudoers")
+    if sudoers_main.is_file():
+        try:
+            sudoers_chunks.append(sudoers_main.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    sudoers_d = Path("/etc/sudoers.d")
+    if sudoers_d.is_dir():
+        try:
+            for entry in sorted(sudoers_d.iterdir()):
+                if entry.name == "README" or entry.name.endswith("~") or not entry.is_file():
+                    continue
+                try:
+                    sudoers_chunks.append(entry.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    if sudoers_chunks:
+        nopasswd_hits = _parse_sudoers_nopasswd("\n".join(sudoers_chunks))
+        if nopasswd_hits:
+            findings.append(
+                Finding(
+                    id="hardening:linux:sudoers-nopasswd",
+                    category="hardening",
+                    severity=Severity.MEDIUM,
+                    title=f"{len(nopasswd_hits)} dangerous NOPASSWD sudoers rule(s) detected",
+                    detail="; ".join(nopasswd_hits),
+                    remediation="Restrict NOPASSWD sudoers rules to explicit, non-GTFOBins commands rather than ALL or shell/interpreter binaries.",
+                    source="/etc/sudoers",
+                )
+            )
+
+    # Linux Debloat / Telemetry
+    linux_debloat_items: list[str] = []
+    for bin_name in ("whoopsie", "apport-bug", "ubuntu-report"):
+        if which(bin_name):
+            linux_debloat_items.append(bin_name)
+    popcon = Path("/etc/popularity-contest.conf")
+    if popcon.is_file():
+        try:
+            popcon_txt = popcon.read_text(encoding="utf-8", errors="replace")
+            if re.search(r'^\s*PARTICIPATE\s*=\s*["\']?yes["\']?', popcon_txt, re.IGNORECASE | re.MULTILINE):
+                linux_debloat_items.append("popularity-contest (PARTICIPATE=yes)")
+        except OSError:
+            pass
+    meta["debloat"] = {
+        "active_items": linux_debloat_items,
+        "needs_debloat": bool(linux_debloat_items),
+    }
+    if linux_debloat_items:
+        findings.append(
+            Finding(
+                id="hardening:linux:debloat-telemetry",
+                category="hardening",
+                severity=Severity.LOW,
+                title=f"Linux telemetry/crash-reporting tools active ({len(linux_debloat_items)})",
+                detail=f"Active items: {', '.join(linux_debloat_items)}",
+                remediation=(
+                    "Disable or remove unwanted crash/telemetry reporters (e.g., whoopsie, apport, ubuntu-report, popularity-contest) "
+                    "aligned with privacy.sexy, DevSec Linux Baseline, and Lynis hardening guidance."
+                ),
+                source="linux-debloat",
+            )
+        )
+
+    _collect_dlp_posture("linux", findings, meta, tools)
     return findings, " + ".join(tools), meta
 
 
@@ -1488,6 +2293,170 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
                     )
                 )
 
+    # 14. Debloat & Telemetry (winreg)
+    debloat_res = _evaluate_win_debloat(
+        {
+            "allow_telemetry": _read_reg_dword(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+                "AllowTelemetry",
+            ),
+            "diagtrack_start": _read_reg_dword(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\DiagTrack",
+                "Start",
+            ),
+            "advertising_id": _read_reg_dword(
+                winreg.HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
+                "Enabled",
+            ),
+            "disable_consumer_features": _read_reg_dword(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+                "DisableWindowsConsumerFeatures",
+            ),
+        }
+    )
+    meta["debloat"] = debloat_res
+    if debloat_res["needs_debloat"]:
+        findings.append(
+            Finding(
+                id="hardening:win:debloat-telemetry",
+                category="hardening",
+                severity=Severity.LOW,
+                title=f"Windows telemetry & bloatware settings active ({debloat_res['active_count']} item(s))",
+                detail="; ".join(debloat_res["active_items"]),
+                remediation=(
+                    "Restrict telemetry (AllowTelemetry=0), disable DiagTrack (Start=4), disable Advertising ID, "
+                    "and set DisableWindowsConsumerFeatures=1 via Group Policy or privacy.sexy / WinUtil baselines."
+                ),
+                source="winreg",
+            )
+        )
+
+    # 15. Microsoft Defender Anti-Evasion (Exclusions, Tamper Protection, ASR)
+    if ps_exe:
+        def_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$out = @{}; "
+            "try { $p = Get-MpPreference -ErrorAction Stop; "
+            "$out.ExclusionPath = @($p.ExclusionPath | Where-Object { $_ }); "
+            "$out.ExclusionProcess = @($p.ExclusionProcess | Where-Object { $_ }); "
+            "$out.ExclusionExtension = @($p.ExclusionExtension | Where-Object { $_ }); "
+            "$out.AttackSurfaceReductionRules_Ids = @($p.AttackSurfaceReductionRules_Ids | Where-Object { $_ }) } catch {}; "
+            "try { $s = Get-MpComputerStatus -ErrorAction Stop; "
+            "$out.IsTamperProtected = $s.IsTamperProtected } catch {}; "
+            "$out | ConvertTo-Json -Depth 3 -Compress"
+        )
+        def_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", def_cmd], timeout=10)
+        if def_res.returncode == 0 and def_res.stdout.strip():
+            try:
+                raw_def = json.loads(def_res.stdout.strip())
+            except (json.JSONDecodeError, ValueError, TypeError):
+                raw_def = None
+            if isinstance(raw_def, dict) and raw_def:
+                tools_list.append("Get-MpPreference")
+                def_prefs = _parse_defender_evasion_prefs(raw_def)
+                meta["defender_hardening"] = def_prefs
+                exclusions = def_prefs["exclusions"]
+                if exclusions:
+                    excl_preview = ", ".join(exclusions[:8])
+                    if len(exclusions) > 8:
+                        excl_preview += f" (+{len(exclusions) - 8} more)"
+                    findings.append(
+                        Finding(
+                            id="hardening:win:defender-exclusions",
+                            category="hardening",
+                            severity=Severity.MEDIUM,
+                            title=f"Microsoft Defender has {len(exclusions)} active exclusion(s)",
+                            detail=f"Exclusions: {excl_preview}",
+                            remediation="Audit Defender ExclusionPath, ExclusionProcess, and ExclusionExtension entries and remove unnecessary exclusions.",
+                            source="Get-MpPreference",
+                        )
+                    )
+                if def_prefs["tamper_protected"] is False:
+                    findings.append(
+                        Finding(
+                            id="hardening:win:defender-tamper-off",
+                            category="hardening",
+                            severity=Severity.HIGH,
+                            title="Microsoft Defender Tamper Protection is disabled",
+                            detail="Get-MpComputerStatus reports IsTamperProtected = False.",
+                            remediation="Enable Tamper Protection in Windows Security -> Virus & threat protection settings.",
+                            source="Get-MpComputerStatus",
+                        )
+                    )
+                if def_prefs["asr_rules_count"] == 0:
+                    findings.append(
+                        Finding(
+                            id="hardening:win:defender-asr-missing",
+                            category="hardening",
+                            severity=Severity.LOW,
+                            title="No Microsoft Defender Attack Surface Reduction (ASR) rules configured",
+                            detail="AttackSurfaceReductionRules_Ids is empty.",
+                            remediation="Configure Microsoft Defender Attack Surface Reduction (ASR) rules via Group Policy, Intune, or Add-MpPreference.",
+                            source="Get-MpPreference",
+                        )
+                    )
+
+    # 16. PowerShell Script Block Logging (Event 4104)
+    ps_sbl = _read_reg_dword(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging",
+        "EnableScriptBlockLogging",
+    )
+    meta["ps_scriptblock_logging"] = (ps_sbl == 1)
+    if ps_sbl != 1:
+        findings.append(
+            Finding(
+                id="hardening:win:ps-scriptblock-logging-off",
+                category="hardening",
+                severity=Severity.LOW,
+                title="PowerShell Script Block Logging (Event 4104) is not enabled",
+                detail=f"ScriptBlockLogging\\EnableScriptBlockLogging = {ps_sbl} (expected 1).",
+                remediation=(
+                    "Enable 'Turn on PowerShell Script Block Logging' via Group Policy "
+                    "(HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging\\EnableScriptBlockLogging = 1)."
+                ),
+                source="winreg",
+            )
+        )
+
+    # 17. LAN/AD Lateral-Movement Hardening
+    lan_reg = {
+        "smb_require_sig": _read_reg_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters",
+            "RequireSecuritySignature",
+        ),
+        "llmnr_enable_multicast": _read_reg_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+            "EnableMulticast",
+        ),
+        "ntlm_compat_level": _read_reg_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Lsa",
+            "LmCompatibilityLevel",
+        ),
+    }
+    lan_gaps = _evaluate_win_lan_hardening(lan_reg)
+    meta["lan_hardening"] = {**lan_reg, "gaps": [g["id"] for g in lan_gaps]}
+    for gap in lan_gaps:
+        findings.append(
+            Finding(
+                id=gap["id"],
+                category="hardening",
+                severity=Severity.LOW,
+                title=gap["title"],
+                detail=gap["detail"],
+                remediation=gap["remediation"],
+                source="winreg",
+            )
+        )
+
+    _collect_dlp_posture("windows", findings, meta, tools_list)
     return findings, " + ".join(tools_list), meta
 
 
@@ -1576,6 +2545,42 @@ def _check_macos_hardening() -> tuple[list[Finding], str, dict]:
             except OSError:
                 pass
 
+    # Debloat / Analytics
+    macos_debloat_items: list[str] = []
+    if which("defaults"):
+        tools.append("defaults")
+        diag_res = run_cmd(
+            [
+                "defaults",
+                "read",
+                "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory",
+                "AutoSubmit",
+            ],
+            timeout=4,
+        )
+        if diag_res.returncode == 0 and diag_res.stdout.strip() == "1":
+            macos_debloat_items.append("DiagnosticMessagesHistory AutoSubmit=1")
+    meta["debloat"] = {
+        "active_items": macos_debloat_items,
+        "needs_debloat": bool(macos_debloat_items),
+    }
+    if macos_debloat_items:
+        findings.append(
+            Finding(
+                id="hardening:macos:debloat-telemetry",
+                category="hardening",
+                severity=Severity.LOW,
+                title="macOS diagnostic & analytics auto-submission is enabled",
+                detail=f"Active items: {', '.join(macos_debloat_items)}",
+                remediation=(
+                    "Disable Share Mac Analytics / CrashReporter AutoSubmit and harden according to "
+                    "mSCP, Objective-See (LuLu/KnockKnock/BlockBlock), and privacy.sexy guidance."
+                ),
+                source="defaults",
+            )
+        )
+
+    _collect_dlp_posture("macos", findings, meta, tools)
     return findings, " + ".join(tools), meta
 
 

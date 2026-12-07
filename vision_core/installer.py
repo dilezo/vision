@@ -224,6 +224,18 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
             "macos": ["brew", "install", "--cask", "docker"],
         },
     },
+    "restic": {
+        "display_name": "Restic Backup CLI",
+        "match_tokens": ("backups:restic", "restic cli", "restic"),
+        "commands": {
+            "windows": ["winget", "install", "--id", "restic.restic", "-e"],
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "restic"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "restic"],
+            "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "restic"],
+            "linux_apk": ["sudo", "apk", "add", "restic"],
+            "macos": ["brew", "install", "restic"],
+        },
+    },
 }
 
 

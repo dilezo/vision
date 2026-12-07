@@ -57,6 +57,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "backups": {
         "targets": [],
+        "restic_repos": [],
     },
     "appsec": {
         "paths": [],

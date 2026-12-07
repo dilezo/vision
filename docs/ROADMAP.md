@@ -6,7 +6,22 @@ This document tracks **Vision** capabilities, strictly separating:
 
 ---
 
-## 1. Implemented in v0.2 (100% Local, Linux, Windows & macOS)
+## 1. Implemented in v0.3.x / v0.3.0 (100% Local, Linux, Windows & macOS)
+
+### Added in v0.3.x (Debloat Hygiene, Evasion Defense & Priority Host Gaps)
+1. **Windows / Linux / macOS Debloat & Telemetry Hygiene** ([hardening.py](../vision_core/checks/hardening.py), [html.py](../vision_core/output/html.py)): read-only telemetry and consumer-bloat posture checks (`DiagTrack`, `AllowTelemetry`, `AdvertisingInfo`, `DisableWindowsConsumerFeatures` on Windows; `apport`, `whoopsie`, `popularity-contest` on Linux; `DiagnosticMessagesHistory` `AutoSubmit` on macOS) emitting `LOW` actionable guidance inspired by `Win11Debloat`, `WinUtil`, `privacy.sexy`, and Microsoft `mSCP` without modifying OS settings.
+2. **AV/EDR Evasion & `EDRSilencer` Defense** ([hardening.py](../vision_core/checks/hardening.py), [runtime.py](../vision_core/checks/runtime.py), [html.py](../vision_core/output/html.py)): Windows Defender exclusions (`Get-MpPreference`), Tamper Protection (`IsTamperProtected`), Attack Surface Reduction (ASR) rules, Windows Filtering Platform (WFP) tampering (`Event 5447`/`5157` + `netsh wfp show filters` `EDRSilencer` detection), PowerShell Script Block Logging (`Event 4104`), and `Event 4688` command-line audit policy readiness.
+3. **Top SOC Windows Event IDs Expansion** ([runtime.py](../vision_core/checks/runtime.py)): expanded 24h `Get-WinEvent` triage alongside `4625`, `1102`/`104`, `41`/`1001`, `7045`, `1116`/`5001`, `4720`/`4732` to cover `4697` (service install), `4698` (scheduled task creation), `4722` (account enabled), `4724` (password reset attempt), `4728` (global security group addition), `5447`/`5157` (WFP filter change/block), and `4104` (PowerShell Script Block Logging).
+4. **Linux `GTFOBins` SUID/SGID, `sudoers` `NOPASSWD` & `AppArmor`/`SELinux` Enforcing** ([hardening.py](../vision_core/checks/hardening.py), [html.py](../vision_core/output/html.py)): flags unexpected SUID/SGID binaries (`find ... -perm /6000`) matching curated `GTFOBins` privilege-escalation primitives, audits dangerous `sudoers` `NOPASSWD` rules, and verifies mandatory access control (`AppArmor` / `SELinux`) enforcing mode.
+5. **Windows LAN/AD Lateral-Movement Hardening** ([hardening.py](../vision_core/checks/hardening.py)): audits SMB signing enforcement (`RequireSecuritySignature`), LLMNR (`EnableMulticast`) / NetBIOS / WPAD disablement, and NTLM `LmCompatibilityLevel` posture.
+
+### Added in v0.3.0
+- **Passive VPN Tunnel & Interface Posture** ([network.py](../vision_core/checks/network.py)): cross-platform detection of active VPN tunnels (`WireGuard`, `OpenVPN`, `Tailscale`, `ZeroTier`, `IPsec`/`IKEv2`/`L2TP`) via `ipconfig /all` + `rasdial` (Windows), `ip -o addr` / `wg` / `tailscale` (Linux), and active non-link-local `utun*` / `ipsec*` / `scutil --nc list` (macOS), recording IPs, DNS servers, and deterministic SHA-256 baseline hashes (`network:vpn:active:<hash>`) for `--diff` split-tunnel/drift tracking.
+- **Restic Local Repository Snapshot Freshness** ([backups.py](../vision_core/checks/backups.py), [installer.py](../vision_core/installer.py)): read-only `restic -r <repo> snapshots --json --last` checks under `backups.restic_repos` (with `--password-file` support, zero raw passwords logged or passed on CLI, and remote URIs skipped by default unless `allow_remote: true`), plus `restic` in `--install-missing`.
+- **Instantaneous Reverse-Shell & LOLBin Cmdline Triage** ([network.py](../vision_core/checks/network.py), [runtime.py](../vision_core/checks/runtime.py)): cross-platform detection of `ESTABLISHED` non-loopback outbound TCP connections owned by interactive shells or LOLBins (`ss`, `netstat`, `lsof` -> `CRITICAL`), paired with active command-line inspection (`/proc/*/cmdline`, `Win32_Process`, `ps`) for reverse-shell idioms (`CRITICAL`) and LOLBin/encoded downloads (`HIGH`) with secret redaction and self-PID exclusion.
+- **Posture DLP (Shares, Exposed-File Hygiene & USB Policy)** ([hardening.py](../vision_core/checks/hardening.py)): cross-platform network share audits (`net share`, `/etc/exports`, `/etc/samba/smb.conf`), metadata-only exposure scans of `Desktop`/`Downloads`/`Public`/`/tmp` (`.kdbx`, `.pfx`, `.p12`, `.ovpn`, `.sql`, non-template `.env`, recent `≥100 MB` staging archives — zero file contents read), and USB removable storage restriction checks (`USBSTOR`/`RemovableStorageDevices`/`usbguard`/`modprobe`).
+
+### Core v0.2 Baseline Included in v0.3.0
 
 - **RAM / Swap, CPU Load, Inodes, OOM & RAID/ZFS/S.M.A.R.T.** ([storage.py](../vision_core/checks/storage.py)): `GlobalMemoryStatusEx` on Windows; `/proc/meminfo`, `os.statvfs("/")`, `os.getloadavg()`, OOM killer log scan (`journalctl`/`dmesg`), `/proc/mdstat`, `zpool status -x`, `smartctl -H` on Linux; `Get-PhysicalDisk` on Windows; `vm_stat`, `diskutil info /`, and `getloadavg()` on macOS.
 - **NTP Time Sync & OS End-Of-Life (EOL)** ([system.py](../vision_core/checks/system.py)): `timedatectl` / `chronyc` on Linux, `w32tm /query /status` on Windows, `timed` on macOS, plus built-in local EOL lookup (`/etc/os-release`, Windows build, and macOS version).
@@ -26,7 +41,7 @@ This document tracks **Vision** capabilities, strictly separating:
 
 ---
 
-## 2. Deferred / Kept for Later (v0.3+)
+## 2. Deferred / Kept for Later (v0.4+)
 
 ### A. Multi-Host / Network — Fleet Mode & External Probes
 - **Fleet Mode (Hourly JSON Export & Central Dashboard)**: reuse the exact JSON output of `vision.py --format json` and push it **hourly** (authenticated HTTPS POST) to a lightweight central collector, or pull it over SSH/WinRM from an admin workstation, delivering a unified multi-host dashboard (Linux + Windows + macOS) highlighting `CRITICAL`/`HIGH` findings, PQC readiness, pending reboots, and certificate expirations while keeping every host 100% autonomous locally.
@@ -37,6 +52,9 @@ This document tracks **Vision** capabilities, strictly separating:
 - **Public DNS / RBL & HTTP security headers**: DNSBL checks, SPF/DMARC/DKIM, and HSTS validation for public endpoints.
 
 ### B. Host / Future Posture Enhancements Kept for Later
+- **Borg local repository freshness (`backups`)**: optional read-only `borg list --json` snapshot freshness check mirroring `backups.restic_repos`.
 - **Vendor-specific WMI BIOS password & tamper checks**: Dell CCTK / Command Monitor, Lenovo ThinkVantage WMI, and HP BIOS WMI providers (deferred because no universal OS interface exists for consumer BIOS passwords).
 - **Browser extension offline threat-intel feeds**: local hash/reputation lookup feeds to enrich extension baseline alerts with known-malicious extension IDs.
 - **Linux FreeIPA / Samba AD parity**: opt-in directory healthchecks (`ipa-healthcheck` / `samba-tool dbcheck`) mirroring `PingCastle` on domain-joined Linux hosts.
+- **MITRE ATT&CK / D3FEND `Finding` tagging & offline Sigma 24h triage**: optional taxonomy tags on findings and local `SigmaHQ`-inspired pattern evaluation over 24h exported logs.
+- **Host Wi-Fi & Bluetooth hygiene (`network`)**: open/WEP saved Wi-Fi profile warnings and unused discoverable Bluetooth checks (hardware RF/RFID attacks remain out-of-scope).

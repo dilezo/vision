@@ -149,6 +149,12 @@ def _render_network_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile("Firewall Open Rules", str(fw_cnt)))
     if "windows_inbound_allow_rules" in meta:
         tiles.append(_metric_tile("Inbound Allow Rules", str(meta["windows_inbound_allow_rules"])))
+    if "vpn_count" in meta or meta.get("vpn_tunnels"):
+        vpn_cnt = int(meta.get("vpn_count", len(meta.get("vpn_tunnels", []) or [])) or 0)
+        tiles.append(_metric_tile("Active VPNs", str(vpn_cnt), "#52c41a" if vpn_cnt else "#8b949e"))
+    if "outbound_shell_count" in meta:
+        sh_cnt = int(meta.get("outbound_shell_count", 0) or 0)
+        tiles.append(_metric_tile("Shell Outbound", str(sh_cnt), "#ff4d4f" if sh_cnt > 0 else "#52c41a"))
 
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
     if not exposed:
@@ -220,6 +226,27 @@ def _render_network_inventory(chk: CheckResult) -> str:
             "<div class='tbl-scroll'>"
             "<table><thead><tr><th>Port / Target</th><th>Action</th><th>Source / Rule</th><th>Status</th></tr></thead>"
             f"<tbody>{rows_html(fw_rows)}</tbody></table></div>"
+        )
+
+    vpn_tunnels = meta.get("vpn_tunnels", []) or []
+    if vpn_tunnels:
+        vpn_rows = []
+        for t in vpn_tunnels:
+            ips = ", ".join(str(x) for x in (t.get("ips") or [])) or "n/a"
+            dns = ", ".join(str(x) for x in (t.get("dns") or [])) or "n/a"
+            vpn_rows.append(
+                f"<tr>"
+                f"<td><strong>{html.escape(str(t.get('provider', 'VPN')))}</strong></td>"
+                f"<td><code>{html.escape(str(t.get('interface') or t.get('name') or ''))}</code></td>"
+                f"<td><code>{html.escape(ips)}</code></td>"
+                f"<td class='muted'><code>{html.escape(dns)}</code></td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Active VPN Tunnels &amp; Interfaces</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Provider</th><th>Interface</th><th>IP(s)</th><th>DNS</th></tr></thead>"
+            f"<tbody>{rows_html(vpn_rows)}</tbody></table></div>"
         )
 
     return "".join(parts)
@@ -575,6 +602,58 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
         scan_str = ", ".join(active_scanners) if active_scanners else "None"
         scan_col = "#52c41a" if active_scanners else "#8b949e"
         tiles.append(_metric_tile("Compliance Scanners", scan_str, scan_col))
+    dlp = meta.get("dlp")
+    if isinstance(dlp, dict):
+        shares_cnt = int(dlp.get("shares_count", 0) or 0)
+        exposed_cnt = int(dlp.get("exposed_sensitive_count", 0) or 0)
+        usb_txt = (
+            "Restricted"
+            if dlp.get("usb_storage_restricted")
+            else ("Allowed" if dlp.get("usb_storage_restricted") is False else "N/A")
+        )
+        dlp_col = "#faad14" if (shares_cnt > 0 or exposed_cnt > 0) else "#52c41a"
+        tiles.append(
+            _metric_tile(
+                "DLP Posture",
+                f"Shares: {dlp.get('shares_count', 0)} | Exposed: {dlp.get('exposed_sensitive_count', 0)} | USB: {usb_txt}",
+                dlp_col,
+            )
+        )
+    mac = meta.get("mac_status")
+    if isinstance(mac, dict):
+        engine = str(mac.get("engine") or "Unknown")
+        mode = str(mac.get("mode") or "unknown")
+        enforcing = bool(mac.get("enforcing")) if "enforcing" in mac else mode.lower() == "enforcing"
+        tiles.append(
+            _metric_tile(
+                "MAC (AppArmor/SELinux)",
+                f"{engine} ({mode})",
+                "#52c41a" if enforcing else "#faad14",
+            )
+        )
+    debloat = meta.get("debloat")
+    if isinstance(debloat, dict):
+        needs_debloat = bool(debloat.get("needs_debloat"))
+        tiles.append(
+            _metric_tile(
+                "Telemetry / Debloat",
+                "Unhardened" if needs_debloat else "Clean",
+                "#36cfc9" if needs_debloat else "#52c41a",
+            )
+        )
+    dh = meta.get("defender_hardening")
+    if isinstance(dh, dict):
+        excl_cnt = len(dh.get("exclusions") or [])
+        tamper = dh.get("tamper_protected")
+        tamper_str = "On" if tamper else ("OFF" if tamper is False else "N/A")
+        dh_col = "#ff7a45" if (tamper is False or excl_cnt > 0) else "#52c41a"
+        tiles.append(
+            _metric_tile(
+                "Defender ASR / Excl.",
+                f"Excl: {excl_cnt} | Tamper: {tamper_str}",
+                dh_col,
+            )
+        )
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
 
 
@@ -845,7 +924,43 @@ def _render_simple_inventory(chk: CheckResult) -> str:
         if "running_count" in meta:
             tiles.append(_metric_tile("Running Containers", str(meta["running_count"])))
     elif chk.name == "backups":
-        tiles.append(_metric_tile("Configured Targets", str(meta.get("targets_count", 0))))
+        tiles.append(_metric_tile("Directory Targets", str(meta.get("targets_count", 0))))
+        restic_cnt = int(meta.get("restic_count", 0) or 0)
+        restic_repos = meta.get("restic_repos", []) or []
+        tiles.append(_metric_tile("Restic Repos", str(restic_cnt)))
+        out = f"<div class='m-grid'>{''.join(tiles)}</div>"
+        if restic_repos:
+            r_rows = []
+            status_colors = {
+                "fresh": "#52c41a",
+                "stale": "#ff7a45",
+                "empty": "#ff7a45",
+                "missing": "#ff7a45",
+                "error": "#faad14",
+                "skipped_remote": "#69b1ff",
+                "not_installed": "#a371f7",
+            }
+            for rr in restic_repos:
+                st = str(rr.get("status", "unknown"))
+                sc = status_colors.get(st, "#8b949e")
+                age_val = rr.get("age_hours")
+                age_txt = f"{age_val}h" if age_val is not None else "n/a"
+                snap_txt = str(rr.get("snapshot_id") or "") or "n/a"
+                r_rows.append(
+                    f"<tr>"
+                    f"<td><strong>{html.escape(str(rr.get('name', '')))}</strong></td>"
+                    f"<td><code>{html.escape(snap_txt)}</code></td>"
+                    f"<td>{html.escape(age_txt)}</td>"
+                    f"<td><span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(st)}</span></td>"
+                    f"</tr>"
+                )
+            out += (
+                "<div class='svc-head'><strong>Restic Repositories</strong></div>"
+                "<div class='tbl-scroll'>"
+                "<table><thead><tr><th>Repo</th><th>Snapshot</th><th>Age (h)</th><th>Status</th></tr></thead>"
+                f"<tbody>{rows_html(r_rows)}</tbody></table></div>"
+            )
+        return out
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
 
 
@@ -987,7 +1102,7 @@ def render_html(
 
     hist_count = len(history) if history else 0
     cat_descriptions = {
-        "ALL": "Aggregated local security posture, network exposure, cryptographic readiness, and configuration drift across all 14 supervision modules.",
+        "ALL": f"Aggregated local security posture, network exposure, cryptographic readiness, and configuration drift across all {len(MODULE_DESCRIPTIONS)} supervision modules.",
         **MODULE_DESCRIPTIONS,
     }
     cat_desc_json = json.dumps(cat_descriptions).replace("</", "<\\/")
@@ -1115,7 +1230,7 @@ def render_html(
       <span class="badge" style="background:{overall_color}22;color:{overall_color};border:1px solid {overall_color}55;">{html.escape(overall)}</span>
       {priv_badge}
       <div>
-        <div class="brand-title">Vision &mdash; {html.escape(report.hostname)}</div>
+        <div class="brand-title">Vision v{html.escape(report.version)} &mdash; {html.escape(report.hostname)}</div>
         <div class="host-meta">{html.escape(report.os_name)} {html.escape(report.os_version)} &bull; {html.escape(report.timestamp)}</div>
       </div>
     </div>

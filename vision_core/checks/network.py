@@ -244,6 +244,188 @@ def _scan_macos_sockets() -> tuple[list[dict], str, bool]:
     return _parse_macos_lsof(res.stdout), "lsof", True
 
 
+_SHELL_EXES = frozenset(
+    {
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "ash",
+        "ksh",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "pwsh",
+        "nc",
+        "nc.exe",
+        "ncat",
+        "ncat.exe",
+        "netcat",
+        "socat",
+        "mshta.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "certutil.exe",
+    }
+)
+
+
+def _safe_id(value: str) -> str:
+    """Sanitize a value for use in Finding IDs (alphanumeric, dot, dash, underscore)."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "").strip())
+    return cleaned.strip("_") or "unknown"
+
+
+def _normalize_shell_exe(raw_exe: str) -> str:
+    """Extract lowercased executable basename from a process name or path."""
+    cleaned = str(raw_exe or "").strip().strip('"').strip("'").replace("\\", "/")
+    if not cleaned:
+        return ""
+    return os.path.basename(cleaned).lower()
+
+
+def _validate_outbound_remote_ip(remote_host: str) -> str | None:
+    """Return normalized remote IP if valid and neither loopback nor unspecified."""
+    clean = remote_host.split("%")[0].strip().strip("[]")
+    if not clean:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        return None
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    if ip_obj.is_loopback or ip_obj.is_unspecified:
+        return None
+    return str(ip_obj)
+
+
+def _record_outbound_shell_conn(
+    results: list[dict],
+    seen: set[tuple[str, str]],
+    raw_exe: str,
+    pid: str,
+    local_ep: str,
+    remote_ep: str,
+) -> None:
+    """Validate and append a deduplicated outbound shell connection entry."""
+    exe = _normalize_shell_exe(raw_exe)
+    if exe not in _SHELL_EXES:
+        return
+    if not _split_host_port(local_ep):
+        return
+    remote_parsed = _split_host_port(remote_ep)
+    if not remote_parsed:
+        return
+    remote_ip = _validate_outbound_remote_ip(remote_parsed[0])
+    if not remote_ip:
+        return
+    key = (exe, remote_ip)
+    if key in seen:
+        return
+    seen.add(key)
+    results.append(
+        {
+            "exe": exe,
+            "pid": pid,
+            "local": local_ep,
+            "remote": remote_ep,
+            "remote_ip": remote_ip,
+        }
+    )
+
+
+def _parse_outbound_shell_connections(
+    raw_text: str,
+    platform_os: str,
+    pid_map: dict[str, str] | None = None,
+) -> list[dict]:
+    """Parse ESTABLISHED non-loopback TCP connections owned by shell or LOLBin executables."""
+    if not raw_text:
+        return []
+
+    os_key = (platform_os or "").strip().lower()
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    if os_key == "nt":
+        pids = pid_map or {}
+        for line in raw_text.splitlines():
+            parts = line.split()
+            if len(parts) < 5 or parts[0].upper() != "TCP" or not parts[-1].isdigit():
+                continue
+            state_upper = " ".join(parts[3:-1]).upper()
+            if not (state_upper in {"ESTABLISHED", "ETABLIE", "ÉTABLIE", "HERGESTELLT"} or "TABLI" in state_upper):
+                continue
+            pid = parts[-1]
+            _record_outbound_shell_conn(results, seen, pids.get(pid, ""), pid, parts[1], parts[2])
+        return results
+
+    if os_key.startswith("linux"):
+        for line in raw_text.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            parts = line_s.split()
+            if "users:(" in line_s:
+                if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit():
+                    local_ep, remote_ep = parts[2], parts[3]
+                elif len(parts) >= 6 and parts[0].upper() in {"ESTAB", "ESTABLISHED"}:
+                    local_ep, remote_ep = parts[3], parts[4]
+                elif len(parts) >= 7 and parts[0].lower().startswith("tcp") and parts[1].upper() in {"ESTAB", "ESTABLISHED"}:
+                    local_ep, remote_ep = parts[4], parts[5]
+                else:
+                    continue
+                for m_proc in re.finditer(r'\("([^"]+)",pid=(\d+)', line_s):
+                    _record_outbound_shell_conn(results, seen, m_proc.group(1), m_proc.group(2), local_ep, remote_ep)
+            elif len(parts) >= 7 and parts[0].lower().startswith("tcp") and parts[5].upper() in {"ESTABLISHED", "ESTAB"}:
+                m_proc = re.match(r"^(\d+)/(.+)$", parts[6])
+                if m_proc:
+                    _record_outbound_shell_conn(results, seen, m_proc.group(2), m_proc.group(1), parts[3], parts[4])
+        return results
+
+    if os_key == "darwin":
+        for line in raw_text.splitlines():
+            line_s = line.strip()
+            if not line_s or line_s.startswith("COMMAND"):
+                continue
+            m = re.search(r"\bTCP\s+(\S+)->(\S+)\s+\(ESTABLISHED\)", line_s, re.IGNORECASE)
+            if not m:
+                continue
+            parts = line_s.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            _record_outbound_shell_conn(results, seen, parts[0], parts[1], m.group(1), m.group(2))
+        return results
+
+    return results
+
+
+def _scan_outbound_shell_connections() -> list[dict]:
+    """Collect established non-loopback TCP connections owned by shells or LOLBins."""
+    if os.name == "nt":
+        res = run_cmd(["netstat", "-ano"], timeout=6)
+        if res.returncode != 0 or not res.stdout:
+            return []
+        pid_map = _windows_pid_map()
+        return _parse_outbound_shell_connections(res.stdout, "nt", pid_map)
+
+    if sys.platform == "darwin":
+        if not which("lsof"):
+            return []
+        res = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=6)
+        if res.returncode not in {0, 1} or not res.stdout:
+            return []
+        return _parse_outbound_shell_connections(res.stdout, "darwin")
+
+    if which("ss"):
+        res = run_cmd(["ss", "-H", "-tpn", "state", "established"], timeout=6)
+        if res.returncode == 0 and res.stdout:
+            return _parse_outbound_shell_connections(res.stdout, "linux")
+    return []
+
+
 def _check_macos_firewall() -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     meta: dict = {"fw_active": False, "fw_known_rules": False, "fw_public_ports": [], "fw_public_apps": []}
@@ -1182,6 +1364,571 @@ def _windows_exe_paths() -> dict[str, str]:
 _SHARED_HOST_EXES = frozenset({"svchost.exe", "system", "services.exe", "lsass.exe", "dashost.exe", "wininit.exe"})
 
 
+_NON_VPN_ADAPTER_RE = re.compile(
+    r"(hyper-v virtual ethernet|virtualbox host-only|vmware virtual ethernet|bluetooth|wi-fi direct|vethernet\s*\(\s*wsl\b)",
+    re.IGNORECASE,
+)
+
+_VPN_PROVIDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Tailscale", re.compile(r"tailscale", re.IGNORECASE)),
+    ("ZeroTier", re.compile(r"zerotier", re.IGNORECASE)),
+    ("WireGuard", re.compile(r"(wireguard|\bwg\d*\b)", re.IGNORECASE)),
+    ("OpenVPN", re.compile(r"(openvpn|tap-windows|wintun)", re.IGNORECASE)),
+    (
+        "IPsec",
+        re.compile(
+            r"(ikev2|l2tp|sstp|wan miniport.*(?:ikev2|l2tp|sstp)|anyconnect|fortinet|"
+            r"globalprotect|ipsec|strongswan|charon|nordlynx|mullvad|protonvpn)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_WIN_HEADER_SKIP_RE = re.compile(r"^(?:windows ip configuration|configuration ip de windows)\b", re.IGNORECASE)
+_WIN_ADAPTER_PREFIX_RE = re.compile(
+    r"^(?:Carte\s+(?:Ethernet|r[\w\ufffd]*seau\s+sans\s+fil|inconnue|Tunnel|PPP)|"
+    r"(?:Ethernet|Wireless\s+LAN|Unknown|Tunnel|PPP)\s+adapter)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _classify_vpn_provider(text: str) -> str | None:
+    """Classify a VPN provider name from adapter/profile/interface metadata."""
+    if not text:
+        return None
+    for provider, pattern in _VPN_PROVIDER_PATTERNS:
+        if pattern.search(text):
+            return provider
+    return None
+
+
+def _extract_ip_addr(raw: str, *, allow_link_local: bool = False) -> str | None:
+    """Extract and validate a normalized IPv4/IPv6 address, rejecting loopback/unspecified/link-local."""
+    clean = re.sub(r"\([^)]*\)", "", raw).strip()
+    if not clean:
+        return None
+    token = clean.split()[0].split("/", 1)[0].split("%", 1)[0].strip()
+    if not token:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(token)
+    except ValueError:
+        return None
+    if ip_obj.is_loopback or ip_obj.is_unspecified:
+        return None
+    if not allow_link_local and ip_obj.is_link_local:
+        return None
+    return str(ip_obj)
+
+
+def _extract_tailscale_status(extra_cli: dict | None) -> tuple[bool, list[str]]:
+    """Return (is_running, tailscale_ips) from optional tailscale status JSON."""
+    if not extra_cli:
+        return False, []
+    raw_ts = extra_cli.get("tailscale_status")
+    if not raw_ts:
+        return False, []
+    if isinstance(raw_ts, str):
+        try:
+            raw_ts = json.loads(raw_ts)
+        except json.JSONDecodeError:
+            return False, []
+    if not isinstance(raw_ts, dict):
+        return False, []
+    running = str(raw_ts.get("BackendState") or "").strip().lower() == "running"
+    if not running:
+        return False, []
+    ips: list[str] = []
+    self_info = raw_ts.get("Self")
+    if isinstance(self_info, dict):
+        for raw_ip in self_info.get("TailscaleIPs") or []:
+            ip_val = _extract_ip_addr(str(raw_ip))
+            if ip_val and ip_val not in ips:
+                ips.append(ip_val)
+    return True, ips
+
+
+def _parse_windows_vpn_interfaces(raw_text: str, extra_cli: dict | None = None) -> list[dict]:
+    """Parse active Windows VPN tunnels from `ipconfig /all` (EN/FR) and optional `vpn_connections`."""
+    sections: list[dict] = []
+    current: dict | None = None
+    in_dns = False
+
+    for line in raw_text.splitlines():
+        stripped_right = line.rstrip(" \t\r\n\xa0")
+        if not stripped_right.strip():
+            in_dns = False
+            continue
+        if not line[0].isspace() and stripped_right.endswith(":"):
+            in_dns = False
+            header = stripped_right[:-1].strip(" \t\xa0\ufffd")
+            if _WIN_HEADER_SKIP_RE.match(header):
+                current = None
+                continue
+            m_pref = _WIN_ADAPTER_PREFIX_RE.match(header)
+            iface = m_pref.group(1).strip(" \t\xa0\ufffd") if m_pref else header
+            current = {
+                "interface": iface,
+                "header": header,
+                "description": "",
+                "ips": [],
+                "dns": [],
+                "media_disconnected": False,
+                "is_ppp": header.lower().startswith(("ppp adapter", "carte ppp")),
+            }
+            sections.append(current)
+            continue
+
+        if current is None:
+            continue
+
+        if in_dns and not re.match(r"^\s+[^:\r\n]*\.\s*:", line):
+            dns_cont = _extract_ip_addr(line.strip())
+            if dns_cont:
+                if dns_cont not in current["dns"]:
+                    current["dns"].append(dns_cont)
+                continue
+            in_dns = False
+
+        if ":" not in line:
+            in_dns = False
+            continue
+
+        key_part, val_part = line.split(":", 1)
+        key_low = key_part.lower()
+        val_clean = val_part.strip()
+
+        if "description" in key_low:
+            current["description"] = val_clean
+        elif "media state" in key_low or "statut du m" in key_low:
+            val_low = val_clean.lower()
+            if any(tok in val_low for tok in ("disconnected", "déconnecté", "deconnecte", "d\ufffdconnect")):
+                current["media_disconnected"] = True
+        elif "dns servers" in key_low or "serveurs dns" in key_low or (
+            "dns" in key_low and ("server" in key_low or "serveur" in key_low)
+        ):
+            in_dns = True
+            dns_ip = _extract_ip_addr(val_clean)
+            if dns_ip and dns_ip not in current["dns"]:
+                current["dns"].append(dns_ip)
+        elif (
+            "ipv4" in key_low
+            or "ipv6" in key_low
+            or "ip address" in key_low
+            or "adresse ip" in key_low
+        ) and not any(
+            skip in key_low
+            for skip in (
+                "dhcp",
+                "iaid",
+                "duid",
+                "dns",
+                "gateway",
+                "passerelle",
+                "mask",
+                "masque",
+                "wins",
+                "routing",
+                "routage",
+                "server",
+                "serveur",
+            )
+        ):
+            ip_val = _extract_ip_addr(val_clean)
+            if ip_val and ip_val not in current["ips"]:
+                current["ips"].append(ip_val)
+
+    connected_profiles: list[dict] = []
+    if extra_cli and isinstance(extra_cli.get("vpn_connections"), list):
+        for item in extra_cli["vpn_connections"]:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("ConnectionStatus") or item.get("connection_status") or "").strip().lower()
+            if status != "connected":
+                continue
+            cname = str(item.get("Name") or item.get("name") or "").strip()
+            if not cname:
+                continue
+            ctype = str(item.get("TunnelType") or item.get("tunnel_type") or "").strip()
+            c_ips = [ip for ip in (_extract_ip_addr(str(v)) for v in (item.get("ips") or [])) if ip]
+            connected_profiles.append({"name": cname, "type": ctype, "ips": c_ips})
+
+    connected_map = {p["name"].lower(): p for p in connected_profiles}
+    tunnels: list[dict] = []
+    seen_names: set[str] = set()
+
+    for sec in sections:
+        if sec["media_disconnected"] or not sec["ips"]:
+            continue
+        desc = sec["description"]
+        iface = sec["interface"]
+        if _NON_VPN_ADAPTER_RE.search(desc):
+            continue
+        if _NON_VPN_ADAPTER_RE.search(iface) and not _classify_vpn_provider(desc):
+            continue
+        provider = _classify_vpn_provider(f"{iface} {desc}")
+        if provider is None and sec["is_ppp"] and iface.lower() in connected_map:
+            prof = connected_map[iface.lower()]
+            provider = _classify_vpn_provider(f"{prof['name']} {prof['type']}") or "IPsec"
+        if provider is None:
+            continue
+        name = desc or iface
+        tunnels.append(
+            {
+                "name": name,
+                "provider": provider,
+                "interface": iface,
+                "ips": sec["ips"],
+                "dns": sec["dns"],
+            }
+        )
+        seen_names.add(iface.lower())
+        seen_names.add(name.lower())
+
+    for prof in connected_profiles:
+        if prof["name"].lower() in seen_names:
+            continue
+        provider = _classify_vpn_provider(f"{prof['name']} {prof['type']}") or "IPsec"
+        tunnels.append(
+            {
+                "name": prof["name"],
+                "provider": provider,
+                "interface": prof["name"],
+                "ips": prof["ips"],
+                "dns": [],
+            }
+        )
+        seen_names.add(prof["name"].lower())
+
+    return tunnels
+
+
+def _classify_linux_vpn_iface(iface: str) -> str | None:
+    """Classify a Linux network interface name as a VPN provider if it matches known VPN naming."""
+    if re.fullmatch(r"tailscale\d*", iface, re.IGNORECASE):
+        return "Tailscale"
+    if re.fullmatch(r"zt[a-z0-9]+", iface, re.IGNORECASE):
+        return "ZeroTier"
+    if re.fullmatch(r"wg\d*", iface, re.IGNORECASE):
+        return "WireGuard"
+    if re.fullmatch(r"(?:tun|tap)\d+", iface, re.IGNORECASE):
+        return "OpenVPN"
+    if re.fullmatch(r"(?:ipsec|xfrm)\d*", iface, re.IGNORECASE):
+        return "IPsec"
+    return None
+
+
+def _parse_linux_vpn_interfaces(raw_text: str, extra_cli: dict | None = None) -> list[dict]:
+    """Parse active Linux VPN tunnels from `ip -o addr show` / `ip link show up` and optional CLI extras."""
+    wg_ifaces: set[str] = set()
+    if extra_cli and extra_cli.get("wg_interfaces"):
+        raw_wg = extra_cli["wg_interfaces"]
+        if isinstance(raw_wg, str):
+            wg_ifaces = {tok.strip() for tok in raw_wg.split() if tok.strip()}
+        elif isinstance(raw_wg, (list, tuple, set)):
+            wg_ifaces = {str(tok).strip() for tok in raw_wg if str(tok).strip()}
+
+    by_iface: dict[str, dict] = {}
+    up_link_ifaces: set[str] = set()
+    has_addr_lines = False
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) >= 4 and parts[0].rstrip(":").isdigit() and parts[2] in ("inet", "inet6"):
+            has_addr_lines = True
+            iface = parts[1].split("@", 1)[0].rstrip(":")
+            provider = _classify_linux_vpn_iface(iface)
+            if provider is None and iface in wg_ifaces:
+                provider = "WireGuard"
+            if provider is None:
+                continue
+            entry = by_iface.setdefault(
+                iface,
+                {"name": iface, "provider": provider, "interface": iface, "ips": [], "dns": []},
+            )
+            ip_val = _extract_ip_addr(parts[3])
+            if ip_val and ip_val not in entry["ips"]:
+                entry["ips"].append(ip_val)
+            continue
+
+        m_link = re.match(r"^\d+:\s*([^\s:@]+)(?:@[^\s:]+)?:\s*<([^>]*)>", stripped)
+        if m_link:
+            iface = m_link.group(1)
+            flags = {f.strip().upper() for f in m_link.group(2).split(",")}
+            provider = _classify_linux_vpn_iface(iface)
+            if provider is None and iface in wg_ifaces:
+                provider = "WireGuard"
+            if provider and "UP" in flags and "NO-CARRIER" not in flags:
+                up_link_ifaces.add(iface)
+                by_iface.setdefault(
+                    iface,
+                    {"name": iface, "provider": provider, "interface": iface, "ips": [], "dns": []},
+                )
+
+    tunnels: list[dict] = []
+    seen_ifaces: set[str] = set()
+    for iface, entry in by_iface.items():
+        if entry["ips"] or iface in wg_ifaces or (not has_addr_lines and iface in up_link_ifaces):
+            tunnels.append(entry)
+            seen_ifaces.add(iface)
+
+    for wg_iface in sorted(wg_ifaces):
+        if wg_iface not in seen_ifaces:
+            tunnels.append(
+                {
+                    "name": wg_iface,
+                    "provider": "WireGuard",
+                    "interface": wg_iface,
+                    "ips": [],
+                    "dns": [],
+                }
+            )
+            seen_ifaces.add(wg_iface)
+
+    ts_running, ts_ips = _extract_tailscale_status(extra_cli)
+    if ts_running:
+        ts_entry = next((t for t in tunnels if t["provider"] == "Tailscale"), None)
+        if ts_entry is not None:
+            for ip_val in ts_ips:
+                if ip_val not in ts_entry["ips"]:
+                    ts_entry["ips"].append(ip_val)
+        else:
+            tunnels.append(
+                {
+                    "name": "Tailscale",
+                    "provider": "Tailscale",
+                    "interface": "tailscale0",
+                    "ips": ts_ips,
+                    "dns": [],
+                }
+            )
+
+    return tunnels
+
+
+def _normalize_scutil_connected(extra_cli: dict | None) -> list[dict]:
+    """Normalize optional macOS `scutil --nc list` connected entries."""
+    if not extra_cli:
+        return []
+    raw = extra_cli.get("scutil_connected")
+    if not raw or not isinstance(raw, list):
+        return []
+    items: list[dict] = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or entry.get("Name") or "").strip()
+            typ = str(entry.get("type") or entry.get("Type") or "").strip()
+            if name:
+                items.append({"name": name, "type": typ})
+        elif isinstance(entry, str):
+            text = entry.strip()
+            if not text:
+                continue
+            m_sc = re.search(r'"([^"]+)"(?:\s*\[([^\]]+)\])?', text)
+            if m_sc and "(connected)" in text.lower():
+                items.append({"name": m_sc.group(1).strip(), "type": (m_sc.group(2) or "").strip()})
+            elif "(disconnected)" not in text.lower():
+                items.append({"name": text, "type": ""})
+    return items
+
+
+def _parse_macos_vpn_interfaces(raw_text: str, extra_cli: dict | None = None) -> list[dict]:
+    """Parse active macOS VPN tunnels from `ifconfig` and optional `scutil_connected` / `tailscale_status`."""
+    sections: list[dict] = []
+    current: dict | None = None
+
+    for line in raw_text.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            m_hdr = re.match(r"^([A-Za-z0-9_.-]+):\s+flags=\d+<([^>]*)>", line)
+            if m_hdr:
+                iface = m_hdr.group(1)
+                if re.fullmatch(r"(?:utun|ipsec|ppp)\d+", iface, re.IGNORECASE):
+                    current = {"interface": iface, "ips": []}
+                    sections.append(current)
+                else:
+                    current = None
+            else:
+                current = None
+            continue
+
+        if current is None:
+            continue
+        stripped = line.strip()
+        if stripped.startswith("inet "):
+            ip_val = _extract_ip_addr(stripped.split(None, 2)[1])
+            if ip_val and ip_val not in current["ips"]:
+                current["ips"].append(ip_val)
+        elif stripped.startswith("inet6 "):
+            ip_val = _extract_ip_addr(stripped.split(None, 2)[1])
+            if ip_val and ip_val not in current["ips"]:
+                current["ips"].append(ip_val)
+
+    ts_running, ts_ips = _extract_tailscale_status(extra_cli)
+    ts_ip_set = set(ts_ips)
+    scutil_items = _normalize_scutil_connected(extra_cli)
+
+    tunnels: list[dict] = []
+    ts_matched = False
+    unclaimed_utuns: list[dict] = []
+
+    for sec in sections:
+        if not sec["ips"]:
+            continue
+        iface = sec["interface"]
+        iface_low = iface.lower()
+        if ts_ip_set and any(ip in ts_ip_set for ip in sec["ips"]):
+            rec = {
+                "name": "Tailscale",
+                "provider": "Tailscale",
+                "interface": iface,
+                "ips": sec["ips"],
+                "dns": [],
+            }
+            tunnels.append(rec)
+            ts_matched = True
+            continue
+        if iface_low.startswith(("ipsec", "ppp")):
+            rec = {
+                "name": iface,
+                "provider": "IPsec",
+                "interface": iface,
+                "ips": sec["ips"],
+                "dns": [],
+            }
+            tunnels.append(rec)
+            continue
+        rec = {
+            "name": iface,
+            "provider": "VPN",
+            "interface": iface,
+            "ips": sec["ips"],
+            "dns": [],
+        }
+        tunnels.append(rec)
+        unclaimed_utuns.append(rec)
+
+    if ts_running and not ts_matched:
+        tunnels.append(
+            {
+                "name": "Tailscale",
+                "provider": "Tailscale",
+                "interface": "utun",
+                "ips": ts_ips,
+                "dns": [],
+            }
+        )
+
+    unmatched_scutil: list[dict] = []
+    for item in scutil_items:
+        provider = _classify_vpn_provider(f"{item['name']} {item['type']}") or "IPsec"
+        if len(unclaimed_utuns) == 1 and len(scutil_items) == 1:
+            unclaimed_utuns[0]["name"] = item["name"]
+            unclaimed_utuns[0]["provider"] = provider
+            continue
+        if provider == "IPsec":
+            ipsec_tunnel = next((t for t in tunnels if t["provider"] == "IPsec" and t["name"] == t["interface"]), None)
+            if ipsec_tunnel is not None:
+                ipsec_tunnel["name"] = item["name"]
+                continue
+        unmatched_scutil.append({"name": item["name"], "provider": provider})
+
+    for item in unmatched_scutil:
+        tunnels.append(
+            {
+                "name": item["name"],
+                "provider": item["provider"],
+                "interface": item["name"],
+                "ips": [],
+                "dns": [],
+            }
+        )
+
+    return tunnels
+
+
+def _parse_vpn_interfaces(raw_text: str, platform_os: str, extra_cli: dict | None = None) -> list[dict]:
+    """Parse active/connected VPN interfaces across Windows (`nt`), Linux (`linux`), and macOS (`darwin`)."""
+    os_key = (platform_os or "").strip().lower()
+    if os_key == "nt":
+        return _parse_windows_vpn_interfaces(raw_text, extra_cli)
+    if os_key.startswith("linux"):
+        return _parse_linux_vpn_interfaces(raw_text, extra_cli)
+    if os_key == "darwin":
+        return _parse_macos_vpn_interfaces(raw_text, extra_cli)
+    return []
+
+
+def _collect_vpn_posture() -> tuple[list[dict], list[str]]:
+    """Collect active VPN tunnels and installed VPN CLI clients without blocking or failing unprivileged."""
+    vpn_clis = ["wg", "openvpn", "tailscale", "zerotier-cli", "strongswan", "swanctl"]
+    clients_installed = [cli for cli in vpn_clis if which(cli)]
+
+    if os.name == "nt":
+        raw_text = ""
+        res = run_cmd(["ipconfig", "/all"], timeout=6)
+        if res.returncode == 0 and res.stdout:
+            raw_text = res.stdout
+        extra_cli: dict = {}
+        if which("rasdial"):
+            ras = run_cmd(["rasdial"], timeout=3)
+            if ras.returncode == 0 and ras.stdout:
+                lines = [ln.strip() for ln in ras.stdout.splitlines() if ln.strip()]
+                if len(lines) >= 3:
+                    extra_cli["vpn_connections"] = [
+                        {"Name": name, "ConnectionStatus": "Connected", "TunnelType": "VPN"}
+                        for name in lines[1:-1]
+                    ]
+        return _parse_vpn_interfaces(raw_text, "nt", extra_cli or None), clients_installed
+
+    if sys.platform == "darwin":
+        raw_text = ""
+        if which("ifconfig"):
+            res = run_cmd(["ifconfig"], timeout=4)
+            if res.returncode == 0 and res.stdout:
+                raw_text = res.stdout
+        extra_cli = {}
+        if which("scutil"):
+            sc = run_cmd(["scutil", "--nc", "list"], timeout=3)
+            if sc.returncode == 0 and sc.stdout:
+                connected_lines = [
+                    ln.strip() for ln in sc.stdout.splitlines() if "(connected)" in ln.lower()
+                ]
+                if connected_lines:
+                    extra_cli["scutil_connected"] = connected_lines
+        if which("tailscale"):
+            ts = run_cmd(["tailscale", "status", "--json"], timeout=3)
+            if ts.returncode == 0 and ts.stdout:
+                try:
+                    extra_cli["tailscale_status"] = json.loads(ts.stdout)
+                except json.JSONDecodeError:
+                    pass
+        return _parse_vpn_interfaces(raw_text, "darwin", extra_cli or None), clients_installed
+
+    raw_text = ""
+    if which("ip"):
+        res = run_cmd(["ip", "-o", "addr", "show"], timeout=4)
+        if res.returncode == 0 and res.stdout:
+            raw_text = res.stdout
+    extra_cli = {}
+    if which("wg"):
+        wg = run_cmd(["wg", "show", "interfaces"], timeout=3)
+        if wg.returncode == 0 and wg.stdout.strip():
+            extra_cli["wg_interfaces"] = wg.stdout.strip().split()
+    if which("tailscale"):
+        ts = run_cmd(["tailscale", "status", "--json"], timeout=3)
+        if ts.returncode == 0 and ts.stdout:
+            try:
+                extra_cli["tailscale_status"] = json.loads(ts.stdout)
+            except json.JSONDecodeError:
+                pass
+    return _parse_vpn_interfaces(raw_text, "linux", extra_cli or None), clients_installed
+
+
 def _build_port_findings(actionable: list[tuple[str, int, dict, dict]], whitelist: set[int], source: str) -> list[Finding]:
     """Emit one finding per exposed port, merging generic multi-port exposures of the same process.
 
@@ -1303,6 +2050,39 @@ def run_check(config: dict) -> CheckResult:
 
     findings.extend(_build_port_findings(actionable, whitelist, sock_tool))
 
+    outbound_shell_conns = _scan_outbound_shell_connections()
+    for conn in outbound_shell_conns[:10]:
+        findings.append(
+            Finding(
+                id=f"network:reverse-shell:{_safe_id(conn['exe'])}:{_safe_id(conn['remote_ip'])}",
+                category="network",
+                severity=Severity.CRITICAL,
+                title=f"Possible reverse shell: {conn['exe']} has ESTABLISHED outbound connection to {conn['remote']}",
+                detail=f"PID: {conn['pid']} | Local: {conn['local']} -> Remote: {conn['remote']}",
+                remediation="Verify this process immediately; terminate the PID and inspect parent process and persistence mechanisms if unauthorized.",
+                source="outbound-sockets",
+            )
+        )
+
+    tunnels, clients_installed = _collect_vpn_posture()
+    if tunnels:
+        digest = _short_hash([f"{t['provider']}:{t['interface']}" for t in tunnels])
+        findings.append(
+            Finding(
+                id=f"network:vpn:active:{digest}",
+                category="network",
+                severity=Severity.INFO,
+                title=f"Active VPN tunnel(s) detected ({len(tunnels)}, hash {digest})",
+                detail="; ".join(
+                    f"{t['provider']} ({t['interface']}: {', '.join(t['ips'][:2])})"
+                    + (f" DNS: {', '.join(t['dns'][:2])}" if t["dns"] else "")
+                    for t in tunnels[:8]
+                ),
+                remediation="Informational baseline; verify unexpected VPN tunnels or DNS split-tunnel leaks in --diff.",
+                source="vpn",
+            )
+        )
+
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     summary = (
         f"{len(listeners)} socket(s), {len(exposed_details)} non-loopback, "
@@ -1323,5 +2103,10 @@ def run_check(config: dict) -> CheckResult:
             "exposed_details": exposed_details,
             "unexpected_count": len(actionable_items),
             **fw_meta,
+            "vpn_tunnels": tunnels,
+            "vpn_count": len(tunnels),
+            "vpn_clients_installed": clients_installed,
+            "outbound_shell_conns": outbound_shell_conns[:20],
+            "outbound_shell_count": len(outbound_shell_conns),
         },
     )

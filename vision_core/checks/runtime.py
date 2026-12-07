@@ -7,6 +7,7 @@ import os
 import plistlib
 import re
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -25,6 +26,285 @@ from vision_core.win_trust import (
 _SUDO_FAIL_RE = re.compile(r"sudo:.*authentication failure|incorrect password attempts", re.IGNORECASE)
 _JOURNAL_BANNER_RE = re.compile(r"^--\s+(?:No entries|Logs begin|Journal begins|Boot\b)", re.IGNORECASE)
 _KERNEL_PANIC_TOKENS = ("kernel panic", "oops:", "machine check exception")
+
+_REDACT_KV_RE = re.compile(
+    r"(password|passwd|pwd|token|secret|api[_-]?key)(\s*[=:]\s*)(\S+)",
+    re.IGNORECASE,
+)
+_REDACT_BEARER_RE = re.compile(r"(Bearer\s+)(\S+)", re.IGNORECASE)
+
+_SUSPICIOUS_CMDLINE_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        "/dev/tcp or /dev/udp socket redirection",
+        re.compile(r"/dev/(?:tcp|udp)/", re.IGNORECASE),
+    ),
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        "interactive bash redirection",
+        re.compile(r"\bbash\s+-i\s+>&", re.IGNORECASE),
+    ),
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        "netcat command execution flag",
+        re.compile(r"\b(?:nc|ncat|netcat)(?:\.exe)?\b[^\r\n]*\s-(?:e|c)\s", re.IGNORECASE),
+    ),
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        "socat exec handler",
+        re.compile(r"\bsocat\b[^\r\n]*exec:", re.IGNORECASE),
+    ),
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        "mkfifo named-pipe shell",
+        re.compile(r"\bmkfifo\b[^\r\n]*\b(?:nc|ncat|netcat|bash|sh)\b", re.IGNORECASE),
+    ),
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        ".NET TCPClient reverse shell",
+        re.compile(r"Net\.Sockets\.TCPClient", re.IGNORECASE),
+    ),
+    (
+        "reverse-shell",
+        Severity.CRITICAL,
+        "Invoke-PowerShellTcp reverse shell",
+        re.compile(r"Invoke-PowerShellTcp", re.IGNORECASE),
+    ),
+    (
+        "lolbin",
+        Severity.HIGH,
+        "encoded PowerShell command",
+        re.compile(
+            r"\bpowershell(?:\.exe)?\b[^\r\n]*\s-(?:e|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{24,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "lolbin",
+        Severity.HIGH,
+        "mshta remote URL execution",
+        re.compile(r"\bmshta(?:\.exe)?\s+https?://", re.IGNORECASE),
+    ),
+    (
+        "lolbin",
+        Severity.HIGH,
+        "certutil URLCache download",
+        re.compile(r"\bcertutil(?:\.exe)?\b[^\r\n]*-urlcache", re.IGNORECASE),
+    ),
+    (
+        "lolbin",
+        Severity.HIGH,
+        "bitsadmin file transfer",
+        re.compile(r"\bbitsadmin(?:\.exe)?\b[^\r\n]*/transfer", re.IGNORECASE),
+    ),
+    (
+        "lolbin",
+        Severity.HIGH,
+        "pipe-to-shell download execution",
+        re.compile(
+            r"\b(?:curl|wget)\b[^|\r\n]*\|\s*(?:sudo\s+)?(?:(?:/usr)?/bin/)?(?:sh|bash|zsh)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _parse_int_pid(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = int(stripped)
+            return parsed if parsed >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _redact_and_truncate_cmdline(cmdline: str, limit: int = 180) -> str:
+    """Redact credential/token values from a command line and cap its length."""
+    cleaned = re.sub(r"[\r\n\x00]+", " ", cmdline).strip()
+    redacted = _REDACT_KV_RE.sub(r"\1\2***", cleaned)
+    redacted = _REDACT_BEARER_RE.sub(r"\1***", redacted)
+    if len(redacted) > limit:
+        return redacted[: limit - 3].rstrip() + "..."
+    return redacted
+
+
+def _detect_suspicious_cmdlines(procs: list[dict], self_pid: int | None = None) -> list[dict]:
+    """Detect high-confidence reverse-shell and LOLBin command lines with secret redaction."""
+    if not procs:
+        return []
+    self_pid_int = _parse_int_pid(self_pid)
+    hits: list[dict] = []
+
+    for proc in procs:
+        if not isinstance(proc, dict):
+            continue
+        pid = _parse_int_pid(proc.get("pid"))
+        if pid is None:
+            continue
+        if self_pid_int is not None and pid == self_pid_int:
+            continue
+        raw_cmd = proc.get("cmdline")
+        if raw_cmd is None:
+            continue
+        cmdline = str(raw_cmd).strip()
+        if not cmdline:
+            continue
+        cmd_low = cmdline.lower()
+        if "vision.py" in cmd_low or "vision_core" in cmd_low:
+            continue
+
+        for kind, severity, reason, pattern in _SUSPICIOUS_CMDLINE_RULES:
+            if pattern.search(cmdline):
+                raw_name = str(proc.get("name") or "").strip()
+                name = raw_name or _path_basename(cmdline.split(None, 1)[0])
+                hits.append(
+                    {
+                        "pid": pid,
+                        "name": name,
+                        "kind": kind,
+                        "severity": severity,
+                        "reason": reason,
+                        "cmdline": _redact_and_truncate_cmdline(cmdline),
+                    }
+                )
+                break
+
+    hits.sort(key=lambda item: -Severity.rank(item["severity"]))
+    return hits[:10]
+
+
+def _collect_active_cmdlines() -> list[dict]:
+    """Collect active process PID, name, and full command line across Windows, macOS, and Linux."""
+    if os.name == "nt":
+        ps_exe = which("powershell") or which("pwsh")
+        if not ps_exe:
+            return []
+        ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "try { Get-CimInstance Win32_Process -ErrorAction Stop | "
+            "Where-Object { $_.CommandLine } | "
+            "Select-Object ProcessId,Name,CommandLine | "
+            "ConvertTo-Json -Compress } catch { '[]' }"
+        )
+        res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], timeout=10)
+        if res.timed_out or res.returncode != 0 or not res.stdout.strip():
+            return []
+        try:
+            data = json.loads(res.stdout.strip())
+        except json.JSONDecodeError:
+            return []
+        items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        procs: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("ProcessId") if item.get("ProcessId") is not None else item.get("pid")
+            name = item.get("Name") if item.get("Name") is not None else item.get("name")
+            cmdline = item.get("CommandLine") if item.get("CommandLine") is not None else item.get("cmdline")
+            if pid is None or not cmdline:
+                continue
+            procs.append(
+                {
+                    "pid": pid,
+                    "name": str(name or "").strip(),
+                    "cmdline": str(cmdline),
+                }
+            )
+        return procs
+
+    if sys.platform == "darwin":
+        ps_res = run_cmd(["ps", "-axo", "pid=,comm=,args="], timeout=6)
+        if ps_res.timed_out or ps_res.returncode != 0 or not ps_res.stdout:
+            return []
+        procs = []
+        for line in ps_res.stdout.splitlines():
+            st = line.strip()
+            if not st:
+                continue
+            parts = st.split(None, 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            rest = parts[1].strip()
+            if not rest:
+                continue
+            rest_parts = rest.split(None, 1)
+            comm_part = rest_parts[0]
+            cmdline = rest_parts[1].strip() if len(rest_parts) == 2 else comm_part
+            if not cmdline:
+                continue
+            procs.append(
+                {
+                    "pid": pid,
+                    "name": _path_basename(comm_part),
+                    "cmdline": cmdline,
+                }
+            )
+        return procs
+
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    procs = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except (PermissionError, FileNotFoundError, ProcessLookupError, OSError):
+            continue
+        if not raw_cmd:
+            continue
+        cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        if not cmdline:
+            continue
+        name = ""
+        try:
+            name = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except (PermissionError, FileNotFoundError, ProcessLookupError, OSError):
+            pass
+        if not name:
+            name = _path_basename(cmdline.split(None, 1)[0])
+        procs.append({"pid": pid, "name": name, "cmdline": cmdline})
+    return procs
+
+
+def _audit_active_cmdlines(findings: list[Finding], meta: dict) -> None:
+    """Collect active process command lines and emit findings for high-confidence suspicious idioms."""
+    active_procs = _collect_active_cmdlines()
+    hits = _detect_suspicious_cmdlines(active_procs, self_pid=os.getpid())[:10]
+    meta["suspicious_cmdlines_count"] = len(hits)
+    for hit in hits:
+        findings.append(
+            Finding(
+                id=f"runtime:cmdline:{hit['kind']}:{hit['pid']}",
+                category="runtime",
+                severity=hit["severity"],
+                title=f"Suspicious active command line ({hit['reason']}): {hit['name']} (pid:{hit['pid']})",
+                detail=hit["cmdline"],
+                remediation="Inspect the running process tree and parent PID immediately; terminate if unauthorized and check persistence baselines.",
+                source="process-cmdline",
+            )
+        )
 
 
 def _safe_id(value: str) -> str:
@@ -65,14 +345,266 @@ def _normalize_service_entry(item: object) -> dict[str, str] | None:
     return None
 
 
+_WFP_EDR_TOKENS: tuple[str, ...] = (
+    "custom outbound filter",
+    "msmpeng",
+    "mssense",
+    "csfalcon",
+    "sentinel",
+    "cortex",
+    "carbonblack",
+    "edrsilencer",
+)
+_WFP_FILTER_NAME_RE = re.compile(r"filter\s*name\s*[:=]\s*\S+", re.IGNORECASE)
+_WFP_CHANGE_DELETE_RE = re.compile(r"change\s*type\s*[:=]\s*delete\b", re.IGNORECASE)
+
+_WFP_EDR_BINARIES: tuple[str, ...] = (
+    "msmpeng.exe",
+    "mssense.exe",
+    "windefend",
+    "csfalconservice.exe",
+    "sentinelagent.exe",
+    "cyserver.exe",
+    "cb.exe",
+)
+
+_PS_4104_INDICATORS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AmsiUtils", re.compile(r"\bAmsiUtils\b", re.IGNORECASE)),
+    ("amsiInitFailed", re.compile(r"\bamsiInitFailed\b", re.IGNORECASE)),
+    ("FromBase64String", re.compile(r"\bFromBase64String\b", re.IGNORECASE)),
+    ("Net.Sockets.TCPClient", re.compile(r"Net\.Sockets\.TCPClient", re.IGNORECASE)),
+    ("DownloadString", re.compile(r"\bDownloadString\b", re.IGNORECASE)),
+    ("DownloadFile", re.compile(r"\bDownloadFile\b", re.IGNORECASE)),
+    ("Invoke-Mimikatz", re.compile(r"\bInvoke-Mimikatz\b", re.IGNORECASE)),
+    ("VirtualAlloc", re.compile(r"\bVirtualAlloc\b", re.IGNORECASE)),
+    ("Reflection.Assembly", re.compile(r"Reflection\.Assembly", re.IGNORECASE)),
+)
+
+
+def _is_wfp_edrsilencer_event(ev: dict, ev_id: int) -> bool:
+    """Return True when Security Event 5447/5157 references EDRSilencer, Defender/EDR, or a 5447 filter name."""
+    parts: list[str] = []
+    for key in ("Detail", "detail", "Message", "message", "FilterName", "filter_name", "Application", "application"):
+        val = ev.get(key)
+        if val is not None and str(val).strip():
+            parts.append(str(val).strip())
+    detail = " ".join(parts)
+    if not detail:
+        return False
+    detail_low = detail.lower()
+    if any(tok in detail_low for tok in _WFP_EDR_TOKENS):
+        return True
+    if ev_id == 5447:
+        if _WFP_CHANGE_DELETE_RE.search(detail_low):
+            return False
+        if str(ev.get("FilterName") or ev.get("filter_name") or "").strip():
+            return True
+        if _WFP_FILTER_NAME_RE.search(detail_low):
+            return True
+    return False
+
+
+def _detect_suspicious_ps_scriptblocks(events: list[dict] | str) -> list[dict]:
+    """Scan PowerShell Event 4104 script blocks for evasion/injection indicators with secret redaction."""
+    data: object = events
+    if isinstance(events, str):
+        stripped = events.strip()
+        if not stripped:
+            return []
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            return []
+
+    if isinstance(data, dict):
+        if "events" in data or "Events" in data:
+            raw_ev = data.get("events") if "events" in data else data.get("Events")
+            items = raw_ev if isinstance(raw_ev, list) else ([raw_ev] if isinstance(raw_ev, dict) else [])
+        else:
+            items = [data]
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+
+    hits: list[dict] = []
+    for ev in items:
+        if not isinstance(ev, dict):
+            continue
+        raw_id = (
+            ev.get("Id")
+            if ev.get("Id") is not None
+            else ev.get("id")
+            if ev.get("id") is not None
+            else ev.get("EventID")
+            if ev.get("EventID") is not None
+            else ev.get("event_id")
+        )
+        if isinstance(raw_id, bool) or raw_id is None:
+            continue
+        try:
+            ev_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if ev_id != 4104:
+            continue
+
+        text = ""
+        for key in ("ScriptBlockText", "script_block_text", "scriptblocktext", "Detail", "detail", "Message", "message"):
+            val = ev.get(key)
+            if val is not None and str(val).strip():
+                text = str(val)
+                break
+        if not text:
+            continue
+
+        text_low = text.lower()
+        if "vision.py" in text_low or "vision_core" in text_low or "get-winevent -filterhashtable" in text_low:
+            continue
+
+        matched = [label for label, pat in _PS_4104_INDICATORS if pat.search(text)]
+        if not matched:
+            continue
+
+        raw_time = ev.get("Time") or ev.get("time") or ev.get("TimeCreated") or ev.get("time_created") or ""
+        hits.append(
+            {
+                "id": 4104,
+                "time": str(raw_time).strip()[:64],
+                "indicator": ", ".join(matched),
+                "indicators": matched,
+                "snippet": _redact_and_truncate_cmdline(text, limit=180),
+            }
+        )
+        if len(hits) >= 5:
+            break
+
+    return hits
+
+
+def _match_wfp_filter_block(name_text: str, block_low: str) -> str | None:
+    """Return a normalized description if a WFP filter block matches EDRSilencer artifacts."""
+    clean_name = re.sub(r"\s+", " ", name_text).strip()[:100]
+    if clean_name.lower() == "custom outbound filter":
+        matched_bin = next((b for b in _WFP_EDR_BINARIES if b in block_low), "")
+        if "fwp_action_block" in block_low and matched_bin:
+            return f"Filter '{clean_name}' (FWP_ACTION_BLOCK targeting {matched_bin})"
+        return f"Filter '{clean_name}' (EDRSilencer default filter name)"
+
+    if "fwp_action_block" in block_low:
+        matched_bin = next((b for b in _WFP_EDR_BINARIES if b in block_low), "")
+        if matched_bin:
+            label = clean_name or "unnamed"
+            return f"Filter '{label}' (FWP_ACTION_BLOCK targeting {matched_bin})"
+    return None
+
+
+def _scan_wfp_filters_fallback(xml_text: str) -> list[str]:
+    """Regex/line-based fallback parser for truncated or malformed `netsh wfp show filters` XML."""
+    matches: list[str] = []
+    seen: set[str] = set()
+
+    def _add(desc: str | None) -> None:
+        if desc and desc not in seen and len(matches) < 10:
+            seen.add(desc)
+            matches.append(desc)
+
+    blocks: list[str] = []
+    depth = 0
+    block_start = -1
+    for m in re.finditer(r"<(/?)item\b([^>]*)>", xml_text, re.IGNORECASE):
+        is_close = bool(m.group(1))
+        is_self_close = m.group(2).rstrip().endswith("/")
+        if is_self_close:
+            continue
+        if not is_close:
+            if depth == 0:
+                block_start = m.start()
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0 and block_start >= 0:
+                blocks.append(xml_text[block_start : m.end()])
+                block_start = -1
+    if depth > 0 and block_start >= 0:
+        blocks.append(xml_text[block_start:])
+
+    name_re = re.compile(r"<name[^>]*>(.*?)</name>", re.IGNORECASE | re.DOTALL)
+    for block in blocks:
+        nm = name_re.search(block)
+        name_text = nm.group(1) if nm else ""
+        _add(_match_wfp_filter_block(name_text, block.lower()))
+        if len(matches) >= 10:
+            return matches
+
+    for nm in name_re.finditer(xml_text):
+        clean = re.sub(r"\s+", " ", nm.group(1)).strip()
+        if clean.lower() == "custom outbound filter" and not any("custom outbound filter" in x.lower() for x in matches):
+            _add(f"Filter '{clean}' (EDRSilencer default filter name)")
+            if len(matches) >= 10:
+                break
+    return matches
+
+
+def _parse_wfp_filters_xml(xml_text: str) -> list[str]:
+    """Parse `netsh wfp show filters` XML for EDRSilencer filters and EDR block rules."""
+    if not xml_text or not xml_text.strip():
+        return []
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return _scan_wfp_filters_fallback(xml_text)
+
+    matches: list[str] = []
+    seen: set[str] = set()
+
+    def _add(desc: str | None) -> None:
+        if desc and desc not in seen and len(matches) < 10:
+            seen.add(desc)
+            matches.append(desc)
+
+    filter_markers = {"displayData", "name", "action", "filterKey", "layerKey", "filterCondition", "condition"}
+    filter_items = [
+        el
+        for el in root.iter()
+        if el.tag.rsplit("}", 1)[-1] == "item"
+        and any(child.tag.rsplit("}", 1)[-1] in filter_markers for child in el)
+    ]
+
+    for item_el in filter_items:
+        name_text = ""
+        for sub in item_el.iter():
+            if sub.tag.rsplit("}", 1)[-1] == "name" and sub.text and sub.text.strip():
+                name_text = sub.text.strip()
+                break
+        block_text = " ".join(t.strip() for t in item_el.itertext() if t and t.strip())
+        _add(_match_wfp_filter_block(name_text, block_text.lower()))
+        if len(matches) >= 10:
+            return matches
+
+    for sub in root.iter():
+        if sub.tag.rsplit("}", 1)[-1] == "name" and sub.text:
+            clean = re.sub(r"\s+", " ", sub.text).strip()
+            if clean.lower() == "custom outbound filter" and not any("custom outbound filter" in x.lower() for x in matches):
+                _add(f"Filter '{clean}' (EDRSilencer default filter name)")
+                if len(matches) >= 10:
+                    break
+
+    return matches
+
+
 def _summarize_windows_security_events(payload: str | dict | list) -> dict:
     """Parse 24h PowerShell Get-WinEvent JSON output into normalized counts and safe service entries."""
     result: dict = {
         "log_cleared": 0,
         "crashes_24h": 0,
+        "new_services_24h": 0,
         "new_services": [],
         "defender_alerts_24h": 0,
         "account_changes_24h": 0,
+        "sec_persistence_24h": 0,
+        "wfp_edrsilencer_24h": 0,
     }
     data: object = payload
     if isinstance(payload, str):
@@ -90,14 +622,20 @@ def _summarize_windows_security_events(payload: str | dict | list) -> dict:
     summary_keys = {
         "log_cleared",
         "crashes_24h",
+        "new_services_24h",
         "new_services",
         "defender_alerts_24h",
         "account_changes_24h",
+        "sec_persistence_24h",
+        "wfp_edrsilencer_24h",
         "LogCleared",
         "Crashes",
         "NewServices",
         "DefenderAlerts",
         "AccountChanges",
+        "SecPersistence",
+        "WfpEdrSilencer",
+        "WfpEvents",
     }
     if isinstance(data, dict) and any(k in data for k in summary_keys):
         result["log_cleared"] = _safe_nonneg_int(
@@ -112,6 +650,28 @@ def _summarize_windows_security_events(payload: str | dict | list) -> dict:
         result["account_changes_24h"] = _safe_nonneg_int(
             data.get("account_changes_24h") if "account_changes_24h" in data else data.get("AccountChanges")
         )
+        result["sec_persistence_24h"] = _safe_nonneg_int(
+            data.get("sec_persistence_24h") if "sec_persistence_24h" in data else data.get("SecPersistence")
+        )
+        if "wfp_edrsilencer_24h" in data or "WfpEdrSilencer" in data:
+            result["wfp_edrsilencer_24h"] = _safe_nonneg_int(
+                data.get("wfp_edrsilencer_24h") if "wfp_edrsilencer_24h" in data else data.get("WfpEdrSilencer")
+            )
+        raw_wfp = data.get("wfp_events") if "wfp_events" in data else data.get("WfpEvents")
+        if isinstance(raw_wfp, dict):
+            raw_wfp = [raw_wfp]
+        if isinstance(raw_wfp, list):
+            for ev in raw_wfp:
+                if not isinstance(ev, dict):
+                    continue
+                raw_id = ev.get("Id") if ev.get("Id") is not None else ev.get("id")
+                try:
+                    ev_id = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else -1
+                except (TypeError, ValueError):
+                    continue
+                if ev_id in (5447, 5157) and _is_wfp_edrsilencer_event(ev, ev_id):
+                    result["wfp_edrsilencer_24h"] += 1
+
         raw_svcs = data.get("new_services") if "new_services" in data else data.get("NewServices")
         if isinstance(raw_svcs, dict):
             raw_svcs = [raw_svcs]
@@ -122,6 +682,8 @@ def _summarize_windows_security_events(payload: str | dict | list) -> dict:
                 norm = _normalize_service_entry(entry)
                 if norm is not None:
                     result["new_services"].append(norm)
+        explicit_svc_count = _safe_nonneg_int(data.get("new_services_24h")) if "new_services_24h" in data else 0
+        result["new_services_24h"] = max(len(result["new_services"]), explicit_svc_count)
         return result
 
     events: list = []
@@ -162,9 +724,15 @@ def _summarize_windows_security_events(payload: str | dict | list) -> dict:
                     result["new_services"].append(norm)
         elif ev_id in (1116, 5001) and (not log_name or "defender" in log_name):
             result["defender_alerts_24h"] += 1
-        elif ev_id in (4720, 4732) and (not log_name or "security" in log_name):
+        elif ev_id in (4697, 4698) and (not log_name or "security" in log_name):
+            result["sec_persistence_24h"] += 1
+        elif ev_id in (4720, 4722, 4724, 4728, 4732) and (not log_name or "security" in log_name):
             result["account_changes_24h"] += 1
+        elif ev_id in (5447, 5157) and (not log_name or "security" in log_name):
+            if _is_wfp_edrsilencer_event(ev, ev_id):
+                result["wfp_edrsilencer_24h"] += 1
 
+    result["new_services_24h"] = len(result["new_services"])
     return result
 
 
@@ -805,6 +1373,8 @@ def _check_linux_runtime(config: dict) -> tuple[list[Finding], str, dict]:
             )
         )
 
+    _audit_active_cmdlines(findings, meta)
+
     return findings, " + ".join(tools) or "linux-proc", meta
 
 
@@ -887,6 +1457,8 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
         third_party_procs.sort(key=lambda item: (item["signature"] in TRUSTED_SIGNATURES | {"Allowlisted"}, item["name"].lower()))
         meta["running_third_party_procs"] = third_party_procs[:100]
         meta["unsigned_procs_count"] = unsigned_count
+
+    _audit_active_cmdlines(findings, meta)
 
     ps_exe = which("powershell") or which("pwsh")
     if not ps_exe:
@@ -1011,15 +1583,22 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
         except json.JSONDecodeError:
             pass
 
-    # 4. Critical Windows Event Log triage (last 24h across Security, System, Defender)
+    # 4. Critical Windows Event Log triage (last 24h across Security, System, Defender, PowerShell)
     ps_ev24 = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$since = (Get-Date).AddHours(-24); "
-        "$lc = 0; $ac = 0; "
-        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=1102,4720,4732;StartTime=$since} -ErrorAction Stop)) { "
-        "if ($e.Id -eq 1102) { $lc++ } else { $ac++ } } } catch {} "
+        "$lc = 0; $ac = 0; $sp = 0; $wfp = @(); "
+        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=1102,4697,4698,4720,4722,4724,4728,4732;StartTime=$since} -MaxEvents 200 -ErrorAction Stop)) { "
+        "if ($e.Id -eq 1102) { $lc++ } "
+        "elseif ($e.Id -eq 4697 -or $e.Id -eq 4698) { $sp++ } "
+        "else { $ac++ } } } catch {} "
+        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=5447,5157;StartTime=$since} -MaxEvents 100 -ErrorAction Stop)) { "
+        "$m = if ($e.Message) { [string]$e.Message } else { '' }; "
+        "if ($m.Length -gt 800) { $m = $m.Substring(0, 800) }; "
+        "if ($e.Id -eq 5447 -or $m -match 'custom outbound filter|msmpeng|mssense|csfalcon|sentinel|cortex|carbonblack|edrsilencer') { "
+        "if ($wfp.Count -lt 50) { $wfp += [PSCustomObject]@{ Id=$e.Id; LogName='Security'; Detail=$m } } } } } catch {} "
         "$cr = 0; $sv = @(); "
-        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='System';Id=104,41,1001,7045;StartTime=$since} -ErrorAction Stop)) { "
+        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='System';Id=104,41,1001,7045;StartTime=$since} -MaxEvents 200 -ErrorAction Stop)) { "
         "if ($e.Id -eq 104) { $lc++ } "
         "elseif ($e.Id -eq 41 -or $e.Id -eq 1001) { $cr++ } "
         "elseif ($e.Id -eq 7045 -and $sv.Count -lt 5) { "
@@ -1029,15 +1608,51 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
         "$tm = if ($e.TimeCreated) { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; "
         "$sv += [PSCustomObject]@{ name=$sn; time=$tm } } } } catch {} "
         "$da = 0; "
-        "try { $da = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,5001;StartTime=$since} -ErrorAction Stop).Count } catch {} "
-        "[PSCustomObject]@{ LogCleared=$lc; Crashes=$cr; NewServices=@($sv); DefenderAlerts=$da; AccountChanges=$ac } | ConvertTo-Json -Compress -Depth 3"
+        "try { $da = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,5001;StartTime=$since} -MaxEvents 100 -ErrorAction Stop).Count } catch {} "
+        "$ps4104 = @(); "
+        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational';Id=4104;StartTime=$since} -MaxEvents 40 -ErrorAction Stop)) { "
+        "$sb = if ($e.Properties -and $e.Properties.Count -ge 3 -and $e.Properties[2].Value) { [string]$e.Properties[2].Value } "
+        "elseif ($e.Message) { [string]$e.Message } else { '' }; "
+        "if ($sb.Length -gt 500) { $sb = $sb.Substring(0, 500) }; "
+        "$tm = if ($e.TimeCreated) { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; "
+        "$ps4104 += [PSCustomObject]@{ Id=$e.Id; Time=$tm; ScriptBlockText=$sb } } } catch {} "
+        "[PSCustomObject]@{ LogCleared=$lc; Crashes=$cr; NewServices=@($sv); DefenderAlerts=$da; AccountChanges=$ac; SecPersistence=$sp; WfpEvents=@($wfp); Ps4104Events=@($ps4104) } | ConvertTo-Json -Compress -Depth 4"
     )
     ev24_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_ev24], timeout=12)
+    ps_4104_hits: list[dict] = []
     if ev24_res.returncode == 0 and ev24_res.stdout.strip():
         tools.append("EventLog24h")
         win_ev = _summarize_windows_security_events(ev24_res.stdout)
+        try:
+            ev24_json = json.loads(ev24_res.stdout.strip())
+            if isinstance(ev24_json, dict):
+                ps4104_raw = ev24_json.get("Ps4104Events") or ev24_json.get("ps_4104_events") or []
+                if isinstance(ps4104_raw, dict):
+                    ps4104_raw = [ps4104_raw]
+                if isinstance(ps4104_raw, list):
+                    ps_4104_hits = _detect_suspicious_ps_scriptblocks(ps4104_raw)
+        except json.JSONDecodeError:
+            pass
     else:
         win_ev = _summarize_windows_security_events("")
+
+    wfp_hits: list[str] = []
+    netsh_exe = which("netsh")
+    if netsh_exe:
+        try:
+            with tempfile.TemporaryDirectory(prefix="vision_wfp_") as tmp_dir:
+                tmp_xml = Path(tmp_dir) / "wfp_filters.xml"
+                wfp_res = run_cmd([netsh_exe, "wfp", "show", "filters", f"file={tmp_xml}"], timeout=8)
+                if not wfp_res.timed_out and wfp_res.returncode == 0 and tmp_xml.is_file():
+                    tools.append("WFPFilters")
+                    raw_bytes = tmp_xml.read_bytes()
+                    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                        xml_text = raw_bytes.decode("utf-16", errors="replace")
+                    else:
+                        xml_text = raw_bytes.decode("utf-8", errors="replace")
+                    wfp_hits = _parse_wfp_filters_xml(xml_text)
+        except OSError:
+            pass
 
     meta["critical_events_24h"] = {
         "log_cleared": win_ev["log_cleared"],
@@ -1046,6 +1661,10 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
         "new_services": win_ev["new_services"],
         "defender_alerts_24h": win_ev["defender_alerts_24h"],
         "account_changes_24h": win_ev["account_changes_24h"],
+        "sec_persistence_24h": win_ev["sec_persistence_24h"],
+        "wfp_edrsilencer_24h": win_ev["wfp_edrsilencer_24h"],
+        "wfp_edrsilencer_filters": wfp_hits,
+        "ps_4104_suspicious_count": len(ps_4104_hits),
     }
 
     if win_ev["log_cleared"] > 0:
@@ -1104,9 +1723,57 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
                 category="runtime",
                 severity=Severity.MEDIUM,
                 title=f"Local user or admin group modified in the last 24h ({win_ev['account_changes_24h']} event(s))",
-                detail="Security Event ID 4720 (user created) or 4732 (member added to local security group) recorded.",
-                remediation="Audit Event Viewer -> Security (Event IDs 4720/4732) to confirm authorized account changes.",
-                source="Get-WinEvent 4720/4732",
+                detail="Security Event ID 4720 (user created), 4722 (enabled), 4724 (password reset), 4728 (global group add), or 4732 (local group add) recorded.",
+                remediation="Audit Event Viewer -> Security (Event IDs 4720/4722/4724/4728/4732) to confirm authorized account changes.",
+                source="Get-WinEvent 4720/4722/4724/4728/4732",
+            )
+        )
+    if win_ev["sec_persistence_24h"] > 0:
+        findings.append(
+            Finding(
+                id="runtime:win:sec-persistence-24h",
+                category="runtime",
+                severity=Severity.LOW,
+                title=f"Security log service/scheduled-task creation in 24h ({win_ev['sec_persistence_24h']} event(s))",
+                detail="Security Event ID 4697 (service installed) or 4698 (scheduled task created) recorded in the last 24 hours.",
+                remediation="Audit Event Viewer -> Security (Event IDs 4697/4698) to verify newly registered services or scheduled tasks.",
+                source="Get-WinEvent 4697/4698",
+            )
+        )
+    if win_ev["wfp_edrsilencer_24h"] > 0:
+        findings.append(
+            Finding(
+                id="runtime:win:wfp-edrsilencer-24h",
+                category="runtime",
+                severity=Severity.HIGH,
+                title=f"WFP filter modification or EDR block event in 24h ({win_ev['wfp_edrsilencer_24h']} event(s) — check for EDRSilencer)",
+                detail="Security Event ID 5447 (WFP filter changed) or 5157 (WFP blocked connection referencing Defender/EDR) recorded in the last 24 hours.",
+                remediation="Inspect active WFP filters (netsh wfp show filters) and Security Event IDs 5447/5157 for unauthorized EDRSilencer-style blocking.",
+                source="Get-WinEvent 5447/5157",
+            )
+        )
+    if ps_4104_hits:
+        findings.append(
+            Finding(
+                id="runtime:win:ps-4104-suspicious",
+                category="runtime",
+                severity=Severity.HIGH,
+                title=f"Suspicious PowerShell Script Block (Event 4104) in 24h ({len(ps_4104_hits)})",
+                detail="; ".join(f"[{h['indicator']}] {h['snippet']}" for h in ps_4104_hits[:3]),
+                remediation="Inspect Microsoft-Windows-PowerShell/Operational (Event ID 4104) and review the executing user/process tree.",
+                source="Get-WinEvent 4104",
+            )
+        )
+    if wfp_hits:
+        findings.append(
+            Finding(
+                id="runtime:win:edrsilencer-wfp-filter",
+                category="runtime",
+                severity=Severity.CRITICAL,
+                title=f"Suspected EDRSilencer WFP block filter detected ({len(wfp_hits)})",
+                detail="; ".join(wfp_hits[:5]),
+                remediation="Inspect active WFP filters immediately (netsh wfp show filters) and remove unauthorized outbound EDR/AV block filters.",
+                source="netsh wfp show filters",
             )
         )
 
@@ -1381,6 +2048,8 @@ def _check_macos_runtime(config: dict) -> tuple[list[Finding], str, dict]:
             third_party_procs.sort(key=lambda item: (item["signature"] in {"Signed", "Allowlisted"}, item["name"].lower()))
             meta["running_third_party_procs"] = third_party_procs
             meta["unsigned_procs_count"] = unsigned_mac
+
+    _audit_active_cmdlines(findings, meta)
 
     return findings, " + ".join(tools) or "macos-proc", meta
 
