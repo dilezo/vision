@@ -7,7 +7,13 @@
     "max_entries": 90
   },
   "network": {
-    "exposed_ports_whitelist": []
+    "exposed_ports_whitelist": [],
+    "outbound_ports_whitelist": [
+      53,
+      80,
+      123,
+      443
+    ]
   },
   "crypto": {
     "tls_targets": [],

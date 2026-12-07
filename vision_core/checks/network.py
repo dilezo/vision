@@ -14,6 +14,31 @@ import sys
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
 
+try:
+    from vision_core.win_trust import is_suspicious_exec_path
+except ImportError:
+    def is_suspicious_exec_path(path_str: str) -> tuple[bool, str]:
+        """Fallback suspicious path detector when win_trust is unavailable."""
+        if not path_str:
+            return False, ""
+        low_win = path_str.replace("/", "\\").lower()
+        for marker in (
+            "\\appdata\\local\\temp\\",
+            "\\windows\\temp\\",
+            "\\temp\\",
+            "\\downloads\\",
+            "\\users\\public\\",
+            "\\$recycle.bin\\",
+            "\\perflogs\\",
+        ):
+            if marker in low_win:
+                return True, marker.strip("\\")
+        low_posix = path_str.lower()
+        for marker in ("/tmp/", "/var/tmp/", "/dev/shm/", "/private/tmp/", "/users/shared/"):
+            if marker in low_posix:
+                return True, marker.strip("/")
+        return False, ""
+
 
 def _split_host_port(endpoint: str) -> tuple[str, int] | None:
     endpoint = endpoint.strip()
@@ -252,6 +277,12 @@ _SHELL_EXES = frozenset(
         "zsh",
         "ash",
         "ksh",
+        "ruby",
+        "ruby.exe",
+        "perl",
+        "perl.exe",
+        "php",
+        "php.exe",
         "cmd.exe",
         "powershell.exe",
         "pwsh.exe",
@@ -266,8 +297,12 @@ _SHELL_EXES = frozenset(
         "wscript.exe",
         "cscript.exe",
         "certutil.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
     }
 )
+
+_C2_PORTS: frozenset[int] = frozenset({4444, 4445, 1337, 31337, 6667, 9001})
 
 
 def _safe_id(value: str) -> str:
@@ -301,18 +336,16 @@ def _validate_outbound_remote_ip(remote_host: str) -> str | None:
     return str(ip_obj)
 
 
-def _record_outbound_shell_conn(
+def _record_outbound_conn(
     results: list[dict],
-    seen: set[tuple[str, str]],
+    seen: set[tuple[str, str, int]],
     raw_exe: str,
     pid: str,
     local_ep: str,
     remote_ep: str,
+    norm_paths: dict[str, str],
 ) -> None:
-    """Validate and append a deduplicated outbound shell connection entry."""
-    exe = _normalize_shell_exe(raw_exe)
-    if exe not in _SHELL_EXES:
-        return
+    """Validate and append a deduplicated outbound ESTABLISHED TCP connection entry."""
     if not _split_host_port(local_ep):
         return
     remote_parsed = _split_host_port(remote_ep)
@@ -321,33 +354,41 @@ def _record_outbound_shell_conn(
     remote_ip = _validate_outbound_remote_ip(remote_parsed[0])
     if not remote_ip:
         return
-    key = (exe, remote_ip)
+    remote_port = int(remote_parsed[1])
+    exe = _normalize_shell_exe(raw_exe) or (f"pid:{pid}" if pid and pid != "?" else "unknown")
+    key = (exe.lower(), remote_ip, remote_port)
     if key in seen:
         return
     seen.add(key)
+    pid_str = str(pid or "?")
+    path = norm_paths.get(pid_str.lower()) or norm_paths.get(exe.lower()) or ""
     results.append(
         {
             "exe": exe,
-            "pid": pid,
+            "pid": pid_str,
+            "path": path,
             "local": local_ep,
             "remote": remote_ep,
             "remote_ip": remote_ip,
+            "remote_port": remote_port,
         }
     )
 
 
-def _parse_outbound_shell_connections(
+def _parse_outbound_connections(
     raw_text: str,
     platform_os: str,
     pid_map: dict[str, str] | None = None,
+    exe_paths: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Parse ESTABLISHED non-loopback TCP connections owned by shell or LOLBin executables."""
+    """Parse ALL non-loopback, non-unspecified ESTABLISHED TCP connections across OSes."""
     if not raw_text:
         return []
 
     os_key = (platform_os or "").strip().lower()
+    norm_paths = {str(k).lower(): str(v) for k, v in (exe_paths or {}).items() if v}
     results: list[dict] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, int]] = set()
 
     if os_key == "nt":
         pids = pid_map or {}
@@ -359,7 +400,8 @@ def _parse_outbound_shell_connections(
             if not (state_upper in {"ESTABLISHED", "ETABLIE", "ÉTABLIE", "HERGESTELLT"} or "TABLI" in state_upper):
                 continue
             pid = parts[-1]
-            _record_outbound_shell_conn(results, seen, pids.get(pid, ""), pid, parts[1], parts[2])
+            raw_exe = pids.get(pid) or f"pid:{pid}"
+            _record_outbound_conn(results, seen, raw_exe, pid, parts[1], parts[2], norm_paths)
         return results
 
     if os_key.startswith("linux"):
@@ -377,12 +419,22 @@ def _parse_outbound_shell_connections(
                     local_ep, remote_ep = parts[4], parts[5]
                 else:
                     continue
-                for m_proc in re.finditer(r'\("([^"]+)",pid=(\d+)', line_s):
-                    _record_outbound_shell_conn(results, seen, m_proc.group(1), m_proc.group(2), local_ep, remote_ep)
+                matches = list(re.finditer(r'\("([^"]+)",pid=(\d+)', line_s))
+                if matches:
+                    for m_proc in matches:
+                        _record_outbound_conn(results, seen, m_proc.group(1), m_proc.group(2), local_ep, remote_ep, norm_paths)
+                else:
+                    _record_outbound_conn(results, seen, "unknown", "?", local_ep, remote_ep, norm_paths)
             elif len(parts) >= 7 and parts[0].lower().startswith("tcp") and parts[5].upper() in {"ESTABLISHED", "ESTAB"}:
                 m_proc = re.match(r"^(\d+)/(.+)$", parts[6])
                 if m_proc:
-                    _record_outbound_shell_conn(results, seen, m_proc.group(2), m_proc.group(1), parts[3], parts[4])
+                    _record_outbound_conn(results, seen, m_proc.group(2), m_proc.group(1), parts[3], parts[4], norm_paths)
+                else:
+                    _record_outbound_conn(results, seen, "unknown", "?", parts[3], parts[4], norm_paths)
+            elif len(parts) >= 4 and parts[0].isdigit() and parts[1].isdigit():
+                _record_outbound_conn(results, seen, "unknown", "?", parts[2], parts[3], norm_paths)
+            elif len(parts) >= 5 and parts[0].upper() in {"ESTAB", "ESTABLISHED"}:
+                _record_outbound_conn(results, seen, "unknown", "?", parts[3], parts[4], norm_paths)
         return results
 
     if os_key == "darwin":
@@ -396,34 +448,248 @@ def _parse_outbound_shell_connections(
             parts = line_s.split()
             if len(parts) < 2 or not parts[1].isdigit():
                 continue
-            _record_outbound_shell_conn(results, seen, parts[0], parts[1], m.group(1), m.group(2))
+            _record_outbound_conn(results, seen, parts[0], parts[1], m.group(1), m.group(2), norm_paths)
         return results
 
     return results
 
 
-def _scan_outbound_shell_connections() -> list[dict]:
-    """Collect established non-loopback TCP connections owned by shells or LOLBins."""
+def _parse_outbound_shell_connections(
+    raw_text: str,
+    platform_os: str,
+    pid_map: dict[str, str] | None = None,
+) -> list[dict]:
+    """Parse ESTABLISHED non-loopback TCP connections owned by shell or LOLBin executables."""
+    conns = _parse_outbound_connections(raw_text, platform_os, pid_map=pid_map)
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for conn in conns:
+        exe = str(conn.get("exe") or "").lower()
+        if exe not in _SHELL_EXES:
+            continue
+        remote_ip = str(conn.get("remote_ip") or "")
+        key = (exe, remote_ip)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(
+            {
+                "exe": exe,
+                "pid": str(conn.get("pid") or ""),
+                "local": str(conn.get("local") or ""),
+                "remote": str(conn.get("remote") or ""),
+                "remote_ip": remote_ip,
+            }
+        )
+    return results
+
+
+def _parse_outbound_fw_policy(raw_text: str, platform_os: str) -> str:
+    """Parse default outbound firewall policy ('Block', 'Allow', or 'Unknown')."""
+    if not raw_text:
+        return "Unknown"
+    os_key = (platform_os or "").strip().lower()
+    low = raw_text.lower()
+
+    if os_key == "nt":
+        if "allowoutbound" in low:
+            return "Allow"
+        if "blockoutbound" in low:
+            return "Block"
+        return "Unknown"
+
+    if os_key.startswith("linux"):
+        for line in raw_text.splitlines():
+            stripped = line.strip().lower()
+            if stripped.startswith("default:"):
+                if "deny (outgoing)" in stripped or "reject (outgoing)" in stripped:
+                    return "Block"
+                if "allow (outgoing)" in stripped:
+                    return "Allow"
+        return "Unknown"
+
+    return "Unknown"
+
+
+def _evaluate_outbound_connections(
+    conns: list[dict],
+    outbound_whitelist: set[int],
+) -> tuple[list[Finding], list[dict]]:
+    """Classify active outbound connections and emit Zero-Trust egress findings."""
+    findings: list[Finding] = []
+    annotated: list[dict] = []
+    seen_alerts: set[tuple] = set()
+    alert_count = 0
+    seen_nonstandard: set[tuple[str, int]] = set()
+    nonstandard_entries: list[str] = []
+
+    for conn in conns:
+        entry = dict(conn)
+        exe = str(entry.get("exe") or "unknown")
+        exe_low = exe.lower()
+        pid = str(entry.get("pid") or "?")
+        path = str(entry.get("path") or "")
+        local = str(entry.get("local") or "")
+        remote = str(entry.get("remote") or "")
+        remote_ip = str(entry.get("remote_ip") or "")
+        raw_port = entry.get("remote_port")
+        if raw_port is not None:
+            remote_port = int(raw_port)
+        else:
+            parsed_rp = _split_host_port(remote)
+            remote_port = int(parsed_rp[1]) if parsed_rp else 0
+
+        if exe_low in _SHELL_EXES:
+            entry["status"] = "Reverse Shell"
+            key = ("shell", exe_low, remote_ip)
+            if key not in seen_alerts and alert_count < 10:
+                seen_alerts.add(key)
+                alert_count += 1
+                findings.append(
+                    Finding(
+                        id=f"network:reverse-shell:{_safe_id(exe)}:{_safe_id(remote_ip)}",
+                        category="network",
+                        severity=Severity.CRITICAL,
+                        title=f"Possible reverse shell: {exe} has ESTABLISHED outbound connection to {remote}",
+                        detail=f"PID: {pid} | Local: {local} -> Remote: {remote}" + (f" | Path: {path}" if path else ""),
+                        remediation="Verify this process immediately; terminate the PID and inspect parent process and persistence mechanisms if unauthorized.",
+                        source="outbound-sockets",
+                    )
+                )
+        elif remote_port in _C2_PORTS:
+            entry["status"] = "C2 Port"
+            key = ("c2", exe_low, remote_port)
+            if key not in seen_alerts and alert_count < 10:
+                seen_alerts.add(key)
+                alert_count += 1
+                findings.append(
+                    Finding(
+                        id=f"network:egress:c2-port:{_safe_id(exe)}:{remote_port}",
+                        category="network",
+                        severity=Severity.CRITICAL,
+                        title=f"Outbound connection to known C2 port {remote_port}: {exe} -> {remote}",
+                        detail=f"PID: {pid} | Local: {local} -> Remote: {remote}" + (f" | Path: {path}" if path else ""),
+                        remediation="Investigate this process immediately, verify its binary signature and origin, and block the destination or terminate the PID if unauthorized.",
+                        source="outbound-sockets",
+                    )
+                )
+        else:
+            susp_path, susp_marker = is_suspicious_exec_path(path) if path else (False, "")
+            if susp_path:
+                entry["status"] = "Temp Binary"
+                key = ("temp", exe_low, remote_ip)
+                if key not in seen_alerts and alert_count < 10:
+                    seen_alerts.add(key)
+                    alert_count += 1
+                    findings.append(
+                        Finding(
+                            id=f"network:egress:temp-binary:{_safe_id(exe)}:{_safe_id(remote_ip)}",
+                            category="network",
+                            severity=Severity.HIGH,
+                            title=f"Binary in temporary/user directory has active outbound connection: {exe} -> {remote}",
+                            detail=f"PID: {pid} | Path: {path} ({susp_marker}) | Local: {local} -> Remote: {remote}",
+                            remediation="Inspect and verify the executable in the temporary/user directory; quarantine or terminate if unauthorized.",
+                            source="outbound-sockets",
+                        )
+                    )
+            elif remote_port in outbound_whitelist:
+                entry["status"] = "Whitelisted"
+            else:
+                entry["status"] = "Non-Standard Port"
+                ns_key = (exe_low, remote_port)
+                if ns_key not in seen_nonstandard:
+                    seen_nonstandard.add(ns_key)
+                    nonstandard_entries.append(f"{exe} -> {remote_ip}:{remote_port}")
+
+        annotated.append(entry)
+
+    if nonstandard_entries:
+        shown = "; ".join(nonstandard_entries[:10])
+        extra = f" (+{len(nonstandard_entries) - 10} more)" if len(nonstandard_entries) > 10 else ""
+        findings.append(
+            Finding(
+                id="network:egress:nonstandard-ports",
+                category="network",
+                severity=Severity.LOW,
+                title=f"{len(nonstandard_entries)} outbound connection(s) on non-whitelisted port(s)",
+                detail=f"{shown}{extra}",
+                remediation="Review active non-standard outbound connections and add legitimate ports to network.outbound_ports_whitelist in config.json.",
+                source="outbound-sockets",
+            )
+        )
+
+    return findings, annotated
+
+
+def _linux_proc_exe_paths(raw_text: str) -> dict[str, str]:
+    """Resolve /proc/<pid>/exe paths for PIDs present in Linux socket output."""
+    paths: dict[str, str] = {}
+    pids = set(re.findall(r"pid=(\d+)", raw_text))
+    pids.update(re.findall(r"\b(\d+)/\S+", raw_text))
+    for pid in pids:
+        try:
+            target = os.readlink(f"/proc/{pid}/exe")
+            if target:
+                paths[pid] = target.removesuffix(" (deleted)")
+        except OSError:
+            continue
+    return paths
+
+
+def _scan_outbound_connections() -> list[dict]:
+    """Collect all established non-loopback TCP connections across OSes."""
     if os.name == "nt":
-        res = run_cmd(["netstat", "-ano"], timeout=6)
+        res = run_cmd(["netstat", "-ano"], timeout=4)
         if res.returncode != 0 or not res.stdout:
             return []
         pid_map = _windows_pid_map()
-        return _parse_outbound_shell_connections(res.stdout, "nt", pid_map)
+        exe_paths = _windows_exe_paths()
+        return _parse_outbound_connections(res.stdout, "nt", pid_map, exe_paths)
 
     if sys.platform == "darwin":
         if not which("lsof"):
             return []
-        res = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=6)
+        res = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=4)
         if res.returncode not in {0, 1} or not res.stdout:
             return []
-        return _parse_outbound_shell_connections(res.stdout, "darwin")
+        return _parse_outbound_connections(res.stdout, "darwin")
 
     if which("ss"):
-        res = run_cmd(["ss", "-H", "-tpn", "state", "established"], timeout=6)
+        res = run_cmd(["ss", "-H", "-tpn", "state", "established"], timeout=4)
         if res.returncode == 0 and res.stdout:
-            return _parse_outbound_shell_connections(res.stdout, "linux")
+            return _parse_outbound_connections(res.stdout, "linux", exe_paths=_linux_proc_exe_paths(res.stdout))
+
+    if which("netstat"):
+        res = run_cmd(["netstat", "-tpn"], timeout=4)
+        if res.returncode == 0 and res.stdout:
+            return _parse_outbound_connections(res.stdout, "linux", exe_paths=_linux_proc_exe_paths(res.stdout))
+
     return []
+
+
+def _scan_outbound_shell_connections() -> list[dict]:
+    """Collect established non-loopback TCP connections owned by shells or LOLBins."""
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for conn in _scan_outbound_connections():
+        exe = str(conn.get("exe") or "").lower()
+        if exe not in _SHELL_EXES:
+            continue
+        remote_ip = str(conn.get("remote_ip") or "")
+        key = (exe, remote_ip)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(
+            {
+                "exe": exe,
+                "pid": str(conn.get("pid") or ""),
+                "local": str(conn.get("local") or ""),
+                "remote": str(conn.get("remote") or ""),
+                "remote_ip": remote_ip,
+            }
+        )
+    return results
 
 
 def _check_macos_firewall() -> tuple[list[Finding], str, dict]:
@@ -455,7 +721,7 @@ def _check_linux_firewall(whitelist: set[int]) -> tuple[list[Finding], str, dict
     findings: list[Finding] = []
     meta: dict = {"fw_active": False, "fw_known_rules": False, "fw_public_ports": [], "fw_public_apps": []}
     if which("ufw"):
-        res = run_cmd(["ufw", "status"], timeout=10)
+        res = run_cmd(["ufw", "status", "verbose"], timeout=10)
         out = (res.stdout + res.stderr).lower()
         if "inactive" in out:
             findings.append(
@@ -473,6 +739,7 @@ def _check_linux_firewall(whitelist: set[int]) -> tuple[list[Finding], str, dict
         if "active" in out:
             meta["fw_active"] = True
             meta["fw_known_rules"] = True
+            meta["outbound_policy"] = _parse_outbound_fw_policy(res.stdout, "linux")
             rules = _parse_ufw_allow_rules(res.stdout)
             _collect_firewall_rule_findings(rules, whitelist, "ufw", "Close port {port} in UFW (sudo ufw delete allow {port}/{proto}) or add {port} to exposed_ports_whitelist.", findings, meta)
             return findings, "ufw", meta
@@ -1078,6 +1345,13 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                         findings.extend(eval_findings)
             except (json.JSONDecodeError, ValueError, TypeError):
                 pass
+
+    pol_res = run_cmd(["netsh", "advfirewall", "show", "allprofiles", "firewallpolicy"], timeout=4)
+    meta["outbound_policy"] = (
+        _parse_outbound_fw_policy(pol_res.stdout, "nt")
+        if pol_res.returncode == 0 and pol_res.stdout
+        else "Unknown"
+    )
 
     return findings, "netsh advfirewall", meta
 
@@ -2213,7 +2487,9 @@ def _collect_wireless_posture() -> dict:
 
 def run_check(config: dict) -> CheckResult:
     """Inspect exposed listening sockets and firewall activation state."""
-    whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [80, 443]))
+    net_cfg = config.get("network", {})
+    whitelist = set(int(p) for p in net_cfg.get("exposed_ports_whitelist", [80, 443]))
+    outbound_whitelist = set(int(p) for p in net_cfg.get("outbound_ports_whitelist", [53, 80, 123, 443]))
     virtual_ips = _detect_virtual_switch_ips()
     fw_meta: dict = {}
     if os.name == "nt":
@@ -2261,19 +2537,26 @@ def run_check(config: dict) -> CheckResult:
 
     findings.extend(_build_port_findings(actionable, whitelist, sock_tool))
 
-    outbound_shell_conns = _scan_outbound_shell_connections()
-    for conn in outbound_shell_conns[:10]:
+    outbound_conns = _scan_outbound_connections()
+    egress_findings, annotated_outbound = _evaluate_outbound_connections(outbound_conns, outbound_whitelist)
+    findings.extend(egress_findings)
+
+    fw_out_policy = str(fw_meta.get("outbound_policy") or "Unknown")
+    if fw_out_policy == "Allow":
         findings.append(
             Finding(
-                id=f"network:reverse-shell:{_safe_id(conn['exe'])}:{_safe_id(conn['remote_ip'])}",
+                id="network:egress:default-allow",
                 category="network",
-                severity=Severity.CRITICAL,
-                title=f"Possible reverse shell: {conn['exe']} has ESTABLISHED outbound connection to {conn['remote']}",
-                detail=f"PID: {conn['pid']} | Local: {conn['local']} -> Remote: {conn['remote']}",
-                remediation="Verify this process immediately; terminate the PID and inspect parent process and persistence mechanisms if unauthorized.",
-                source="outbound-sockets",
+                severity=Severity.INFO,
+                title="Firewall default outbound policy is Allow (standard workstation default)",
+                detail="Outbound connections are allowed by default; explicit Zero-Trust egress filtering is not enforced.",
+                remediation="For Zero-Trust egress hardening, configure outbound firewall rules to block default egress and allow only required ports/applications.",
+                source=fw_tool,
             )
         )
+
+    outbound_shell_conns = [c for c in annotated_outbound if c.get("status") == "Reverse Shell"]
+    outbound_nonstandard_count = sum(1 for c in annotated_outbound if c.get("status") == "Non-Standard Port")
 
     tunnels, clients_installed = _collect_vpn_posture()
     if tunnels:
@@ -2344,8 +2627,12 @@ def run_check(config: dict) -> CheckResult:
             "vpn_tunnels": tunnels,
             "vpn_count": len(tunnels),
             "vpn_clients_installed": clients_installed,
+            "outbound_connections": annotated_outbound[:60],
+            "outbound_count": len(annotated_outbound),
             "outbound_shell_conns": outbound_shell_conns[:20],
             "outbound_shell_count": len(outbound_shell_conns),
+            "outbound_nonstandard_count": outbound_nonstandard_count,
+            "outbound_policy": fw_out_policy,
             "wireless": wireless_meta,
         },
     )

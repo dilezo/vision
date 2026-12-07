@@ -13,6 +13,9 @@ _PREFIX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
     sorted(
         (
             ("network:reverse-shell", ("T1059", "T1071", "D3-NTF")),
+            ("network:egress:c2-port", ("T1071", "T1571", "D3-NTF")),
+            ("network:egress:temp-binary", ("T1071", "T1204", "D3-NTF")),
+            ("network:egress:", ("T1071", "T1048", "D3-NTF")),
             ("network:wifi:", ("T1557", "D3-NTF")),
             ("network:bluetooth:", ("T1011", "D3-NI")),
             ("network:firewall:", ("T1190", "D3-NI")),

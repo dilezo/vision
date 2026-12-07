@@ -18,6 +18,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "network": {
         "exposed_ports_whitelist": [80, 443],
+        "outbound_ports_whitelist": [53, 80, 123, 443],
     },
     "crypto": {
         "tls_targets": [],

@@ -159,6 +159,14 @@ def _render_network_inventory(chk: CheckResult) -> str:
     if "outbound_shell_count" in meta:
         sh_cnt = int(meta.get("outbound_shell_count", 0) or 0)
         tiles.append(_metric_tile("Shell Outbound", str(sh_cnt), "#ff4d4f" if sh_cnt > 0 else "#52c41a"))
+    outbound_conns = meta.get("outbound_connections", []) or []
+    if "outbound_count" in meta or outbound_conns:
+        out_cnt = int(meta.get("outbound_count", len(outbound_conns)) or 0)
+        tiles.append(_metric_tile("Outbound Conns", str(out_cnt), "#69b1ff" if out_cnt > 0 else "#8b949e"))
+    if "outbound_policy" in meta:
+        out_pol = str(meta.get("outbound_policy") or "Unknown")
+        pol_accent = "#52c41a" if out_pol == "Block" else ("#69b1ff" if out_pol == "Allow" else "#8b949e")
+        tiles.append(_metric_tile("Outbound Policy", out_pol, pol_accent))
     w = meta.get("wireless")
     if isinstance(w, dict):
         ins_w = len(w.get("insecure_wifi") or [])
@@ -264,6 +272,51 @@ def _render_network_inventory(chk: CheckResult) -> str:
             "<table><thead><tr><th>Provider</th><th>Interface</th><th>IP(s)</th><th>DNS</th></tr></thead>"
             f"<tbody>{rows_html(vpn_rows)}</tbody></table></div>"
         )
+
+    if outbound_conns:
+        out_status_colors = {
+            "Reverse Shell": "#ff4d4f",
+            "C2 Port": "#ff4d4f",
+            "Temp Binary": "#ff7a45",
+            "Non-Standard Port": "#36cfc9",
+            "Whitelisted": "#52c41a",
+        }
+        max_out_rows = 60
+        out_rows = []
+        for conn in outbound_conns[:max_out_rows]:
+            proc = str(conn.get("process") or conn.get("proc") or conn.get("exe") or "unknown")
+            pid = str(conn.get("pid") or "").strip()
+            proc_html = (
+                f"{html.escape(proc)} <span class='muted'>(pid:{html.escape(pid)})</span>"
+                if pid and f"pid:{pid}" not in proc
+                else html.escape(proc)
+            )
+            remote = str(conn.get("remote") or conn.get("remote_endpoint") or conn.get("remote_ip") or "")
+            port_val = conn.get("port") if conn.get("port") is not None else conn.get("remote_port")
+            if port_val is None and ":" in remote:
+                tail = remote.rsplit(":", 1)[-1]
+                if tail.isdigit():
+                    port_val = tail
+            port_str = str(port_val) if port_val is not None else ""
+            status_lbl = str(conn.get("status") or conn.get("classification") or "Whitelisted")
+            sc = out_status_colors.get(status_lbl, "#8b949e")
+            badge = f"<span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(status_lbl)}</span>"
+            out_rows.append(
+                f"<tr>"
+                f"<td>{proc_html}</td>"
+                f"<td><code>{html.escape(remote)}</code></td>"
+                f"<td><code>{html.escape(port_str)}</code></td>"
+                f"<td>{badge}</td>"
+                f"</tr>"
+            )
+        parts.append(
+            "<div class='svc-head'><strong>Active Outbound Connections (ESTABLISHED)</strong></div>"
+            "<div class='tbl-scroll'>"
+            "<table><thead><tr><th>Process</th><th>Remote Endpoint</th><th>Port</th><th>Status</th></tr></thead>"
+            f"<tbody>{rows_html(out_rows)}</tbody></table></div>"
+        )
+        if len(outbound_conns) > max_out_rows:
+            parts.append(f"<p class='muted'>Showing first {max_out_rows} of {len(outbound_conns)} outbound connections.</p>")
 
     return "".join(parts)
 
