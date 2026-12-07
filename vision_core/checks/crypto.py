@@ -10,6 +10,7 @@ import socket
 import ssl
 import stat
 import struct
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -643,6 +644,123 @@ def _check_local_private_keys(crypto_cfg: dict) -> tuple[list[Finding], list[dic
     return findings, keys_meta
 
 
+def _evaluate_os_tls_policy(
+    win_schannel: dict | None = None,
+    linux_policy: str = "",
+    openssl_cnf: str = "",
+) -> dict:
+    """Evaluate OS-wide TLS/crypto policy posture for Windows Schannel or Linux crypto-policies/OpenSSL."""
+    if win_schannel is not None:
+        legacy_enabled = [
+            proto
+            for proto in ("SSL 3.0", "TLS 1.0", "TLS 1.1")
+            if win_schannel.get(proto) == 1
+        ]
+        fips_enabled = bool(win_schannel.get("fips") == 1)
+        fips_txt = "enabled" if fips_enabled else "disabled"
+        if legacy_enabled:
+            summary = f"Windows Schannel: legacy protocol(s) enabled ({', '.join(legacy_enabled)}); FIPS={fips_txt}"
+        else:
+            summary = f"Windows Schannel: no legacy protocols explicitly enabled; FIPS={fips_txt}"
+        return {
+            "legacy_enabled": legacy_enabled,
+            "fips_enabled": fips_enabled,
+            "policy_name": "Windows Schannel",
+            "summary": summary,
+        }
+
+    policy_clean = (linux_policy or "").strip()
+    min_protocol = ""
+    m_min = re.search(r"^\s*MinProtocol\s*=\s*([^\s#;]+)", openssl_cnf or "", re.MULTILINE | re.IGNORECASE)
+    if m_min:
+        min_protocol = m_min.group(1).strip()
+
+    legacy_enabled = []
+    if policy_clean.upper() == "LEGACY":
+        legacy_enabled.append("LEGACY")
+    if min_protocol.lower() in {"sslv3", "tlsv1", "tlsv1.0", "tlsv1.1"}:
+        legacy_enabled.append(f"OpenSSL MinProtocol={min_protocol}")
+
+    fips_enabled = "FIPS" in policy_clean.upper()
+    policy_name = policy_clean or f"OpenSSL MinProtocol={min_protocol or 'default'}"
+    fips_txt = "enabled" if fips_enabled else "disabled"
+    if legacy_enabled:
+        summary = f"Policy {policy_name}: legacy TLS enabled ({', '.join(legacy_enabled)}); FIPS={fips_txt}"
+    else:
+        summary = f"Policy {policy_name}; FIPS={fips_txt}"
+    return {
+        "legacy_enabled": legacy_enabled,
+        "fips_enabled": fips_enabled,
+        "policy_name": policy_name,
+        "summary": summary,
+    }
+
+
+def _collect_os_tls_policy() -> tuple[dict, str]:
+    """Read OS TLS/crypto policy configuration from Windows Schannel or Linux files."""
+    if os.name == "nt":
+        win_schannel: dict[str, int | None] = {}
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            for proto in ("SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3"):
+                subkey = rf"SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\{proto}\Server"
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
+                        val, _ = winreg.QueryValueEx(key, "Enabled")
+                        win_schannel[proto] = int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+                except (OSError, ValueError, TypeError):
+                    win_schannel[proto] = None
+
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy",
+                ) as key:
+                    val, _ = winreg.QueryValueEx(key, "Enabled")
+                    win_schannel["fips"] = int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+            except (OSError, ValueError, TypeError):
+                win_schannel["fips"] = None
+        except ImportError:
+            pass
+        return _evaluate_os_tls_policy(win_schannel=win_schannel), "winreg"
+
+    if sys.platform.startswith("linux"):
+        linux_policy = ""
+        openssl_cnf = ""
+        try:
+            pol_path = Path("/etc/crypto-policies/state/current")
+            if pol_path.is_file():
+                linux_policy = pol_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+        try:
+            cnf_path = Path("/etc/ssl/openssl.cnf")
+            if cnf_path.is_file():
+                openssl_cnf = cnf_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+        return _evaluate_os_tls_policy(linux_policy=linux_policy, openssl_cnf=openssl_cnf), "os-tls-policy"
+
+    policy_name = "macOS Security.framework" if sys.platform == "darwin" else "OS Default"
+    return {
+        "legacy_enabled": [],
+        "fips_enabled": False,
+        "policy_name": policy_name,
+        "summary": f"{policy_name}: system TLS defaults",
+    }, "os-tls-policy"
+
+
+def _collect_gpg_secret_keys_count() -> int | None:
+    """Count local GPG secret keys non-interactively, or return None if gpg is unavailable."""
+    if not which("gpg"):
+        return None
+    res = run_cmd(["gpg", "--batch", "--no-tty", "--list-secret-keys", "--with-colons"], timeout=4)
+    if res.timed_out or res.returncode != 0:
+        return None
+    return sum(1 for line in res.stdout.splitlines() if line.startswith("sec:"))
+
+
 def run_check(config: dict) -> CheckResult:
     """Audit configured TLS targets (TLS 1.3, PQC, cert expiry) and local SSH posture."""
     crypto_cfg = config.get("crypto", {})
@@ -710,7 +828,69 @@ def run_check(config: dict) -> CheckResult:
         tools.append("local-keys")
     unencrypted_keys = sum(1 for k in keys_meta if k["status"] == "Unencrypted")
 
-    if not targets and not tools:
+    tls_policy, tls_tool = _collect_os_tls_policy()
+    if tls_tool:
+        tools.append(tls_tool)
+    legacy_protos = tls_policy.get("legacy_enabled") or []
+    if legacy_protos:
+        legacy_txt = ", ".join(legacy_protos)
+        if os.name == "nt":
+            findings.append(
+                Finding(
+                    id="crypto:win:legacy-tls-enabled",
+                    category="crypto",
+                    severity=Severity.MEDIUM,
+                    title=f"Windows Schannel explicitly enables legacy protocol(s): {legacy_txt}",
+                    detail=tls_policy["summary"],
+                    remediation=(
+                        "Disable legacy SSL 3.0 / TLS 1.0 / TLS 1.1 Server protocols under "
+                        "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols."
+                    ),
+                    source="winreg",
+                )
+            )
+        elif sys.platform.startswith("linux"):
+            findings.append(
+                Finding(
+                    id="crypto:linux:legacy-crypto-policy",
+                    category="crypto",
+                    severity=Severity.MEDIUM,
+                    title=f"Legacy Linux TLS/crypto policy detected: {legacy_txt}",
+                    detail=tls_policy["summary"],
+                    remediation=(
+                        "Set system crypto policy to DEFAULT or FUTURE (update-crypto-policies --set DEFAULT) "
+                        "and enforce MinProtocol = TLSv1.2 or higher in /etc/ssl/openssl.cnf."
+                    ),
+                    source="os-tls-policy",
+                )
+            )
+
+    gpg_secret_keys_count = _collect_gpg_secret_keys_count()
+    if gpg_secret_keys_count is not None:
+        tools.append("gpg")
+
+    fips_txt = "enabled" if tls_policy.get("fips_enabled") else "disabled"
+    gpg_txt = (
+        f"{gpg_secret_keys_count} GPG secret key(s)"
+        if gpg_secret_keys_count is not None
+        else "gpg not available"
+    )
+    findings.append(
+        Finding(
+            id="crypto:os-tls-posture",
+            category="crypto",
+            severity=Severity.INFO,
+            title=f"OS TLS policy: {tls_policy['policy_name']} (FIPS: {fips_txt}, {gpg_txt})",
+            detail=(
+                f"{tls_policy['summary']} | Legacy enabled: {', '.join(legacy_protos) or 'none'} "
+                f"| GPG secret keys: {gpg_secret_keys_count if gpg_secret_keys_count is not None else 'unavailable'}"
+            ),
+            remediation="Informational baseline of OS-wide TLS/crypto policy and local GPG secret key inventory.",
+            source=tls_tool or "os-tls-policy",
+        )
+    )
+
+    if not targets and not tools and not findings:
         return CheckResult(
             name="crypto",
             category="crypto",
@@ -726,6 +906,8 @@ def run_check(config: dict) -> CheckResult:
                 "unencrypted_keys_count": unencrypted_keys,
                 "python_ssl_version": ssl.OPENSSL_VERSION,
                 "pqc_posture": pqc_posture,
+                "tls_policy": tls_policy,
+                "gpg_secret_keys_count": gpg_secret_keys_count,
                 **ssh_ver_meta,
             },
         )
@@ -741,7 +923,7 @@ def run_check(config: dict) -> CheckResult:
     if keys_meta:
         parts.append(f"{len(keys_meta)} key(s)")
     if not parts:
-        parts.append("Local SSH audit")
+        parts.append(f"OS TLS: {tls_policy['policy_name']}")
     summary = f"{' | '.join(parts)} | {len(findings)} finding(s)"
 
     return CheckResult(
@@ -760,6 +942,8 @@ def run_check(config: dict) -> CheckResult:
             "openssl_version": ".".join(map(str, ossl_ver)) if ossl_ver else None,
             "python_ssl_version": ssl.OPENSSL_VERSION,
             "pqc_posture": pqc_posture,
+            "tls_policy": tls_policy,
+            "gpg_secret_keys_count": gpg_secret_keys_count,
             **ssh_ver_meta,
         },
     )

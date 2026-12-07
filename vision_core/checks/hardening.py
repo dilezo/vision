@@ -503,9 +503,57 @@ def _parse_sudoers_nopasswd(sudoers_text: str) -> list[str]:
     return flagged
 
 
+def _normalize_wdac_status(ci_status: object, umci_status: object = None) -> dict[str, str | None]:
+    """Normalize Win32_DeviceGuard WDAC enforcement status codes into labels."""
+    code_map = {0: "Off", 1: "Audit", 2: "Enforced"}
+
+    def _map_code(val: object) -> str | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, (int, float)):
+            return code_map.get(int(val))
+        if isinstance(val, str):
+            s = val.strip()
+            if s.isdigit():
+                return code_map.get(int(s))
+            low = s.lower()
+            for label in code_map.values():
+                if low == label.lower():
+                    return label
+        return None
+
+    return {
+        "kernel": _map_code(ci_status),
+        "usermode": _map_code(umci_status),
+    }
+
+
+def _normalize_cfa_status(cfa_value: object) -> str | None:
+    """Normalize Defender EnableControlledFolderAccess code into a readable label."""
+    code_map = {0: "Disabled", 1: "Enabled", 2: "Audit"}
+    if cfa_value is None or isinstance(cfa_value, bool):
+        return None
+    if isinstance(cfa_value, (int, float)):
+        return code_map.get(int(cfa_value))
+    if isinstance(cfa_value, str):
+        s = cfa_value.strip()
+        if s.isdigit():
+            return code_map.get(int(s))
+        low = s.lower()
+        for label in code_map.values():
+            if low == label.lower():
+                return label
+    return None
+
+
 def _parse_defender_evasion_prefs(payload: str | dict) -> dict:
     """Parse Defender Get-MpPreference + Get-MpComputerStatus JSON payload."""
-    default = {"exclusions": [], "tamper_protected": None, "asr_rules_count": 0}
+    default = {
+        "exclusions": [],
+        "tamper_protected": None,
+        "asr_rules_count": 0,
+        "controlled_folder_access": None,
+    }
     data: dict | None = None
     if isinstance(payload, dict):
         data = payload
@@ -569,10 +617,12 @@ def _parse_defender_evasion_prefs(payload: str | dict) -> dict:
         tamper_protected = None
 
     asr_ids = _as_str_list(data.get("AttackSurfaceReductionRules_Ids"))
+    cfa_status = _normalize_cfa_status(data.get("EnableControlledFolderAccess"))
     return {
         "exclusions": exclusions,
         "tamper_protected": tamper_protected,
         "asr_rules_count": len(asr_ids),
+        "controlled_folder_access": cfa_status,
     }
 
 
@@ -624,6 +674,196 @@ def _evaluate_win_lan_hardening(reg_state: dict) -> list[dict]:
             }
         )
     return gaps
+
+
+_AUDITPOL_SUBCATEGORIES: dict[str, tuple[str, ...]] = {
+    "Process Creation": ("process creation", "création de processus"),
+    "Filtering Platform Policy Change": (
+        "filtering platform policy change",
+        "modification de stratégie de la plateforme de filtrage",
+    ),
+    "Filtering Platform Connection": (
+        "filtering platform connection",
+        "connexion de la plateforme de filtrage",
+    ),
+    "Security System Extension": (
+        "security system extension",
+        "extension système de sécurité",
+    ),
+    "Audit Policy Change": (
+        "audit policy change",
+        "modification de stratégie d'audit",
+    ),
+}
+
+_AUDITPOL_ALIAS_TO_CANON: dict[str, str] = {
+    alias: canon
+    for canon, aliases in _AUDITPOL_SUBCATEGORIES.items()
+    for alias in aliases
+}
+
+
+def _parse_auditpol_output(stdout: str) -> dict:
+    """Parse English or French `auditpol /get /category:*` output for key SOC subcategories."""
+    subcategories: dict[str, bool] = {}
+    if not stdout or not stdout.strip():
+        return {"checked": False, "subcategories": subcategories, "disabled_count": 0, "disabled": []}
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.replace("’", "'").strip()
+        if not line:
+            continue
+
+        name_part: str | None = None
+        setting_part: str | None = None
+
+        cols = re.split(r"\t+|\s{2,}", line, maxsplit=1)
+        if len(cols) == 2:
+            name_part, setting_part = cols[0], cols[1]
+        else:
+            norm_line = " ".join(line.split()).lower()
+            for alias in _AUDITPOL_ALIAS_TO_CANON:
+                if norm_line.startswith(alias) and len(norm_line) > len(alias) and norm_line[len(alias)] in (" ", ":"):
+                    name_part = alias
+                    setting_part = norm_line[len(alias) :].lstrip(" :")
+                    break
+
+        if not name_part or not setting_part:
+            continue
+
+        canon = _AUDITPOL_ALIAS_TO_CANON.get(" ".join(name_part.split()).lower())
+        if canon is None:
+            continue
+
+        setting_low = " ".join(setting_part.replace("’", "'").split()).lower()
+        if "no auditing" in setting_low or "aucun audit" in setting_low:
+            subcategories[canon] = False
+        elif any(tok in setting_low for tok in ("success", "failure", "succès", "échec", "succes", "echec")):
+            subcategories[canon] = True
+
+    disabled = [name for name, enabled in subcategories.items() if not enabled]
+    return {
+        "checked": len(subcategories) >= 1,
+        "subcategories": subcategories,
+        "disabled_count": len(disabled),
+        "disabled": disabled,
+    }
+
+
+def _parse_sshd_hardening(text: str) -> dict:
+    """Parse sshd_config text using OpenSSH first-match semantics for root login and password auth."""
+    permit_root_login: str | None = None
+    password_authentication: str | None = None
+    in_conditional_match = False
+
+    for raw_line in text.splitlines():
+        clean = raw_line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        parts = re.split(r"[\s=]+", clean, maxsplit=1)
+        if len(parts) < 2:
+            continue
+        key = parts[0].strip().lower()
+        val_raw = parts[1].strip().strip("\"'").strip()
+        if not val_raw:
+            continue
+        if key == "match":
+            in_conditional_match = val_raw.lower() != "all"
+            continue
+        if in_conditional_match:
+            continue
+        val_tok = val_raw.split()[0].strip("\"'").lower()
+        if key == "permitrootlogin" and permit_root_login is None and val_tok:
+            permit_root_login = val_tok
+        elif key == "passwordauthentication" and password_authentication is None and val_tok:
+            password_authentication = val_tok
+
+    return {
+        "permit_root_login": permit_root_login,
+        "password_authentication": password_authentication,
+    }
+
+
+def _parse_linux_mount_hardening(mounts_text: str) -> list[dict]:
+    """Parse /proc/mounts for /tmp and /dev/shm and report missing noexec/nosuid/nodev options."""
+    required_opts = ("noexec", "nosuid", "nodev")
+    target_mounts = {"/tmp", "/dev/shm"}
+    by_mount: dict[str, dict] = {}
+
+    for raw_line in mounts_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        mountpoint = parts[1]
+        if mountpoint not in target_mounts:
+            continue
+        options = [opt.strip() for opt in parts[3].split(",") if opt.strip()]
+        opt_set = {opt.lower() for opt in options}
+        missing = [req for req in required_opts if req not in opt_set]
+        by_mount[mountpoint] = {
+            "mount": mountpoint,
+            "options": options,
+            "missing": missing,
+        }
+
+    return list(by_mount.values())
+
+
+def _parse_linux_ad_audit(tool_name: str, returncode: int, stdout: str) -> dict:
+    """Parse ipa-healthcheck JSON/text or samba-tool dbcheck output into normalized health status."""
+    text = (stdout or "").strip()
+    tool_low = (tool_name or "").lower()
+
+    if "ipa" in tool_low:
+        if text.startswith(("[", "{")):
+            try:
+                parsed = json.loads(text)
+                items: list[dict] | None = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("checks"), list):
+                    items = [x for x in parsed["checks"] if isinstance(x, dict)]
+                elif isinstance(parsed, dict):
+                    items = [parsed]
+                elif isinstance(parsed, list):
+                    items = [x for x in parsed if isinstance(x, dict)]
+
+                if items is not None:
+                    errors = sum(
+                        1 for it in items if str(it.get("result") or "").upper() in {"ERROR", "CRITICAL"}
+                    )
+                    warnings = sum(1 for it in items if str(it.get("result") or "").upper() == "WARNING")
+                    total = len(items)
+                    if total == 0 and returncode != 0:
+                        errors = 1
+                    healthy = errors == 0 and (returncode == 0 or total > 0)
+                    summary = f"{total} check(s), {errors} error(s), {warnings} warning(s)"
+                    return {"tool": tool_name, "healthy": healthy, "errors": errors, "summary": summary}
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
+
+        errors = sum(1 for ln in text.splitlines() if re.search(r"\b(ERROR|CRITICAL)\b", ln))
+        if returncode != 0 and errors == 0:
+            errors = 1
+        healthy = returncode == 0 and errors == 0
+        first_line = text.splitlines()[0][:160] if text else f"exit code {returncode} (no output)"
+        summary = f"{errors} error(s); {first_line}" if errors else first_line
+        return {"tool": tool_name, "healthy": healthy, "errors": errors, "summary": summary}
+
+    # samba-tool dbcheck (or generic Linux AD audit text)
+    m_checked = re.search(r"Checked\s+\d+\s+objects?\s*\((\d+)\s+errors?\)", text, re.IGNORECASE)
+    if m_checked:
+        errors = int(m_checked.group(1))
+        summary = m_checked.group(0)
+    else:
+        errors = sum(1 for ln in text.splitlines() if re.search(r"^\s*ERROR\b|\bERROR:", ln))
+        summary = text.splitlines()[-1][:160] if text else f"exit code {returncode} (no output)"
+
+    if returncode != 0 and errors == 0:
+        errors = 1
+    healthy = returncode == 0 and errors == 0
+    return {"tool": tool_name, "healthy": healthy, "errors": errors, "summary": summary}
 
 
 _SENSITIVE_DLP_EXTS = frozenset({".kdbx", ".pfx", ".p12", ".ovpn", ".sql", ".sqlite", ".sqlite3"})
@@ -1605,6 +1845,141 @@ def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
             )
         )
 
+    # SSH daemon hardening (/etc/ssh/sshd_config + /etc/ssh/sshd_config.d/*.conf)
+    sshd_d_chunks: list[str] = []
+    sshd_d_dir = Path("/etc/ssh/sshd_config.d")
+    if sshd_d_dir.is_dir():
+        try:
+            for conf in sorted(sshd_d_dir.glob("*.conf")):
+                if conf.is_file():
+                    try:
+                        sshd_d_chunks.append(conf.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    sshd_text_parts: list[str] = []
+    included_d = False
+    sshd_main = Path("/etc/ssh/sshd_config")
+    if sshd_main.is_file():
+        try:
+            main_txt = sshd_main.read_text(encoding="utf-8", errors="replace")
+            for ln in main_txt.splitlines():
+                clean_ln = ln.split("#", 1)[0].strip()
+                if re.match(r"^Include\s+.*sshd_config\.d", clean_ln, re.IGNORECASE) and not included_d:
+                    sshd_text_parts.extend(sshd_d_chunks)
+                    included_d = True
+                else:
+                    sshd_text_parts.append(ln)
+        except OSError:
+            pass
+    if not included_d and sshd_d_chunks:
+        sshd_text_parts.extend(sshd_d_chunks)
+
+    if sshd_text_parts:
+        sshd_res = _parse_sshd_hardening("\n".join(sshd_text_parts))
+        meta["sshd_hardening"] = sshd_res
+        if sshd_res.get("permit_root_login") == "yes":
+            findings.append(
+                Finding(
+                    id="hardening:linux:sshd-root-login",
+                    category="hardening",
+                    severity=Severity.MEDIUM,
+                    title="SSH root login is enabled (PermitRootLogin yes)",
+                    detail="sshd configuration sets PermitRootLogin yes.",
+                    remediation="Set 'PermitRootLogin prohibit-password' or 'no' in /etc/ssh/sshd_config and reload sshd.",
+                    source="/etc/ssh/sshd_config",
+                )
+            )
+        if sshd_res.get("password_authentication") == "yes":
+            findings.append(
+                Finding(
+                    id="hardening:linux:sshd-password-auth",
+                    category="hardening",
+                    severity=Severity.LOW,
+                    title="SSH password authentication is enabled (PasswordAuthentication yes)",
+                    detail="sshd configuration sets PasswordAuthentication yes.",
+                    remediation="Set 'PasswordAuthentication no' in /etc/ssh/sshd_config after configuring SSH keys.",
+                    source="/etc/ssh/sshd_config",
+                )
+            )
+
+    # Mount hardening (/tmp & /dev/shm in /proc/mounts)
+    proc_mounts = Path("/proc/mounts")
+    if proc_mounts.is_file():
+        try:
+            mounts_txt = proc_mounts.read_text(encoding="utf-8", errors="replace")
+            mount_res = _parse_linux_mount_hardening(mounts_txt)
+            meta["mount_hardening"] = mount_res
+            for m in mount_res:
+                if m["missing"]:
+                    slug = m["mount"].strip("/").replace("/", "-")
+                    findings.append(
+                        Finding(
+                            id=f"hardening:linux:mount-opts:{slug}",
+                            category="hardening",
+                            severity=Severity.LOW,
+                            title=f"Mount {m['mount']} is missing hardening options: {', '.join(m['missing'])}",
+                            detail=f"Current mount options on {m['mount']}: {','.join(m['options']) or '(none)'}.",
+                            remediation=f"Add {', '.join(m['missing'])} to {m['mount']} mount options in /etc/fstab and remount.",
+                            source="/proc/mounts",
+                        )
+                    )
+        except OSError:
+            pass
+
+    # Optional Linux AD / FreeIPA health audit
+    if cfg.get("run_linux_ad_audit", False):
+        ipa_bin = which("ipa-healthcheck")
+        samba_bin = which("samba-tool")
+        if not ipa_bin and not samba_bin:
+            findings.append(
+                Finding(
+                    id="hardening:linux:ad-audit-missing",
+                    category="hardening",
+                    severity=Severity.NOT_INSTALLED,
+                    title="Linux AD/FreeIPA healthcheck tool is not installed",
+                    detail="Neither ipa-healthcheck nor samba-tool was found on PATH.",
+                    remediation="Install freeipa-healthcheck or samba-tool on Linux domain controllers to audit AD/FreeIPA health.",
+                    source="ipa-healthcheck / samba-tool",
+                )
+            )
+        else:
+            if ipa_bin:
+                ad_tool = "ipa-healthcheck"
+                ad_cmd = [ipa_bin, "--output-type", "json"]
+            else:
+                ad_tool = "samba-tool"
+                ad_cmd = [samba_bin, "dbcheck"]  # type: ignore[list-item]
+            tools.append(ad_tool)
+            ad_res = run_cmd(ad_cmd, timeout=30)
+            combined_out = ad_res.stdout if ad_res.stdout.strip() else ad_res.stderr
+            if ad_res.timed_out and not combined_out.strip():
+                combined_out = "Timed out after 30s"
+            parsed_ad = _parse_linux_ad_audit(ad_tool, ad_res.returncode, combined_out)
+            meta.setdefault("compliance_scanners", {})["linux_ad"] = parsed_ad
+            healthy = bool(parsed_ad["healthy"])
+            findings.append(
+                Finding(
+                    id="hardening:linux:ad-audit-summary",
+                    category="hardening",
+                    severity=Severity.INFO if healthy else Severity.MEDIUM,
+                    title=(
+                        f"Linux AD/FreeIPA healthcheck ({ad_tool}) passed"
+                        if healthy
+                        else f"Linux AD/FreeIPA healthcheck ({ad_tool}) reported {parsed_ad['errors']} error(s)"
+                    ),
+                    detail=parsed_ad["summary"],
+                    remediation=(
+                        "Informational Linux AD/FreeIPA healthcheck baseline."
+                        if healthy
+                        else f"Review and remediate {ad_tool} errors listed in the summary."
+                    ),
+                    source=ad_tool,
+                )
+            )
+
     _collect_dlp_posture("linux", findings, meta, tools)
     return findings, " + ".join(tools), meta
 
@@ -1955,8 +2330,8 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             "$out = @{}; "
             "try { $t = Get-Tpm -ErrorAction Stop; $out.tpm = @{ present = [bool]$t.TpmPresent; ready = [bool]$t.TpmReady } } catch {}; "
             "try { $dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\\Microsoft\\Windows\\DeviceGuard -ErrorAction Stop "
-            "| Select-Object -First 1 VirtualizationBasedSecurityStatus, SecurityServicesRunning; "
-            "if ($dg) { $out.dg = @{ vbs = $dg.VirtualizationBasedSecurityStatus; services = @($dg.SecurityServicesRunning) } } } catch {}; "
+            "| Select-Object -First 1 VirtualizationBasedSecurityStatus, SecurityServicesRunning, CodeIntegrityPolicyEnforcementStatus, UsermodeCodeIntegrityPolicyEnforcementStatus; "
+            "if ($dg) { $out.dg = @{ vbs = $dg.VirtualizationBasedSecurityStatus; services = @($dg.SecurityServicesRunning); ci = $dg.CodeIntegrityPolicyEnforcementStatus; umci = $dg.UsermodeCodeIntegrityPolicyEnforcementStatus } } } catch {}; "
             "try { $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop "
             "| Select-Object -First 1 Name, CurrentClockSpeed, MaxClockSpeed; "
             "if ($cpu) { $out.cpu = @{ name = $cpu.Name; current_mhz = $cpu.CurrentClockSpeed; max_mhz = $cpu.MaxClockSpeed } } } catch {}; "
@@ -1993,6 +2368,10 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
                         if not isinstance(svcs, list):
                             svcs = [svcs]
                         boot_meta["credential_guard"] = 1 in svcs
+                        meta.setdefault("defender_hardening", {})["wdac_status"] = _normalize_wdac_status(
+                            dg_info.get("ci"),
+                            dg_info.get("umci"),
+                        )
                     elif vbs_reg is not None:
                         boot_meta["vbs_status"] = vbs_reg
                         boot_meta["credential_guard"] = None
@@ -2344,7 +2723,8 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             "$out.ExclusionPath = @($p.ExclusionPath | Where-Object { $_ }); "
             "$out.ExclusionProcess = @($p.ExclusionProcess | Where-Object { $_ }); "
             "$out.ExclusionExtension = @($p.ExclusionExtension | Where-Object { $_ }); "
-            "$out.AttackSurfaceReductionRules_Ids = @($p.AttackSurfaceReductionRules_Ids | Where-Object { $_ }) } catch {}; "
+            "$out.AttackSurfaceReductionRules_Ids = @($p.AttackSurfaceReductionRules_Ids | Where-Object { $_ }); "
+            "$out.EnableControlledFolderAccess = $p.EnableControlledFolderAccess } catch {}; "
             "try { $s = Get-MpComputerStatus -ErrorAction Stop; "
             "$out.IsTamperProtected = $s.IsTamperProtected } catch {}; "
             "$out | ConvertTo-Json -Depth 3 -Compress"
@@ -2358,7 +2738,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             if isinstance(raw_def, dict) and raw_def:
                 tools_list.append("Get-MpPreference")
                 def_prefs = _parse_defender_evasion_prefs(raw_def)
-                meta["defender_hardening"] = def_prefs
+                meta.setdefault("defender_hardening", {}).update(def_prefs)
                 exclusions = def_prefs["exclusions"]
                 if exclusions:
                     excl_preview = ", ".join(exclusions[:8])
@@ -2455,6 +2835,27 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
                 source="winreg",
             )
         )
+
+    # 18. Windows Advanced Audit Policy (auditpol) Readiness
+    if which("auditpol"):
+        ap_res = run_cmd(["auditpol", "/get", "/category:*"], timeout=6)
+        if ap_res.returncode == 0 and ap_res.stdout.strip():
+            ap = _parse_auditpol_output(ap_res.stdout)
+            if ap["checked"]:
+                tools_list.append("auditpol")
+                meta["auditpol"] = ap
+                if ap["disabled_count"] >= 2:
+                    findings.append(
+                        Finding(
+                            id="hardening:win:auditpol-gaps",
+                            category="hardening",
+                            severity=Severity.LOW,
+                            title=f"Windows Advanced Audit Policy has {ap['disabled_count']} key SOC subcategory(s) disabled",
+                            detail=f"Disabled subcategories: {', '.join(ap['disabled'])}. Events 4688/5447/5157 stay empty until enabled.",
+                            remediation='Enable advanced auditing via Group Policy or: auditpol /set /subcategory:"Filtering Platform Policy Change" /success:enable /failure:enable',
+                            source="auditpol",
+                        )
+                    )
 
     _collect_dlp_posture("windows", findings, meta, tools_list)
     return findings, " + ".join(tools_list), meta

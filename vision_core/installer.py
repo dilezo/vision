@@ -236,6 +236,18 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
             "macos": ["brew", "install", "restic"],
         },
     },
+    "borg": {
+        "display_name": "BorgBackup CLI",
+        "match_tokens": ("backups:borg", "borgbackup", "borg cli"),
+        "commands": {
+            "windows": None,
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "borgbackup"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "borgbackup"],
+            "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "borg"],
+            "linux_apk": ["sudo", "apk", "add", "borgbackup"],
+            "macos": ["brew", "install", "borgbackup"],
+        },
+    },
 }
 
 

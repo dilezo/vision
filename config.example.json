@@ -26,7 +26,9 @@
     ],
     "ignore_unfixed": true,
     "scan_rootfs": false,
-    "scan_docker_images": true
+    "scan_docker_images": true,
+    "check_kev": false,
+    "kev_cache_path": "state/cisa_kev.json"
   },
   "updates": {
     "windows_hotfix_max_age_days": 45,
@@ -44,7 +46,8 @@
     "run_trivy_config": false,
     "run_hardeningkitty": false,
     "run_openscap": false,
-    "run_pingcastle": false
+    "run_pingcastle": false,
+    "run_linux_ad_audit": false
   },
   "persistence": {
     "enabled": true,
@@ -52,7 +55,8 @@
   },
   "backups": {
     "targets": [],
-    "restic_repos": []
+    "restic_repos": [],
+    "borg_repos": []
   },
   "appsec": {
     "paths": [],
@@ -68,9 +72,11 @@
     "extra_skill_paths": []
   },
   "browsers": {
-    "enabled": true
+    "enabled": true,
+    "threat_intel_file": ""
   },
   "runtime": {
-    "unsigned_allowlist": []
+    "unsigned_allowlist": [],
+    "sigma_rules_path": ""
   }
 }

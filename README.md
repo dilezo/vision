@@ -1,6 +1,6 @@
 # Vision — Lightweight Security & Exposure Supervision (Linux, Windows & macOS)
 
-**Vision** (`v0.3.0`) is a **100% local-first** security posture and exposure aggregator for **Linux**, **Windows**, and **macOS** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
+**Vision** (`v0.4.0`) is a **100% local-first** security posture and exposure aggregator for **Linux**, **Windows**, and **macOS** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
 
 ## Quick Start (Cross-OS, Zero Python Packaging Deps)
 
@@ -37,8 +37,8 @@ Reads `NOT INSTALLED` findings from the scan, prints the native package-manager 
 
 - **What Vision does NOT reinvent**: vulnerability databases and scanning engines (`trivy`, `openssl`, `ssh-audit`, `ss`, `netstat`, `apt`/`dnf`, `CrowdSec`, `Windows Defender`), real-time per-second metrics (Beszel/Prometheus), or heavy SIEM/XDR stacks (Wazuh).
 - **What Vision DOES**:
-  1. Orchestrates 15 local supervision checks (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `browsers`, `hardening`, `persistence`, `backups`, `runtime`) covering OS/boot/firmware & partition baselines, passive VPN tunnel posture (`WireGuard`, `OpenVPN`, `Tailscale`, `ZeroTier`, `IPsec`), Restic repository snapshot freshness, instantaneous reverse-shell / LOLBin cmdline triage, Posture DLP (network shares, metadata-only exposed sensitive/staging files, USB restriction posture), governance/GPO/MDM/parental controls, 24h critical event summaries, passive read-only Sysmon telemetry, browser extensions/policies/proxies, and opt-in compliance scanners (`HardeningKitty`, `OpenSCAP`, `Lynis`, `PingCastle`, Sysinternals `autorunsc`).
-  2. Applies **strict anti-noise filtering** and tracks **configuration/exposure drift** across runs (`--diff` + rotating local history `state/history.jsonl`).
+  1. Orchestrates 15 local supervision checks (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `browsers`, `hardening`, `persistence`, `backups`, `runtime`) covering OS/boot/firmware & partition baselines, passive VPN tunnel posture (`WireGuard`, `OpenVPN`, `Tailscale`, `ZeroTier`, `IPsec`), local Wi-Fi & Bluetooth hygiene, OS crypto policies (Windows Schannel/FIPS, Linux `crypto-policies`/`openssl.cnf`, local GPG secret keys), Restic & BorgBackup snapshot freshness, instantaneous reverse-shell / LOLBin cmdline triage, offline JSON Sigma rules (`sigma.py`), Posture DLP (network shares, metadata-only exposed sensitive/staging files, USB restriction posture), Windows `auditpol`/WDAC/Controlled Folder Access, Linux `sshd_config`/`/proc/mounts` hardening, governance/GPO/MDM/parental controls, 24h critical event summaries, passive read-only Sysmon telemetry, browser extensions/policies/proxies (plus optional offline extension threat-intel), opt-in CISA KEV CVE enrichment, and opt-in compliance/AD scanners (`HardeningKitty`, `OpenSCAP`, `Lynis`, `PingCastle`, `ipa-healthcheck`/`samba-tool dbcheck`, Sysinternals `autorunsc`).
+  2. Applies **strict anti-noise filtering**, enriches findings with **MITRE ATT&CK / ATLAS / D3FEND** tags (`vision_core/mitre.py` -> JSON `mitre` field + HTML badge rendering), and tracks **configuration/exposure drift** across runs (`--diff` + rotating local history `state/history.jsonl`).
   3. Outputs a clean **local terminal dashboard**, structured **JSON** (ready for automation or future central aggregation), or a **self-contained static HTML dashboard** (`reports/vision-report.html`) separating **Action Required** from **Server Visibility**.
 
 ## Per-OS Usage & Scheduled Deployment
@@ -112,13 +112,14 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - `network.exposed_ports_whitelist`: ports allowed on `0.0.0.0` / `::` (e.g., `[22, 80, 443]`).
 - `crypto.local_cert_paths`: local certificate directories on Linux (default `["/etc/letsencrypt/live"]`); on Windows `Cert:\LocalMachine\My` is inspected locally.
 - `crypto.tls_targets`: explicit TLS endpoints `{"host": "example.com", "port": 443, "expect_pqc": true, "starttls": ""}` (empty by default so runs stay 100% offline).
-- `backups.targets` / `backups.restic_repos`: local directory paths `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}` and local Restic repositories `{"name": "restic-local", "repo": "/var/backups/restic", "password_file": "/etc/vision/restic.pass", "max_age_hours": 48}`.
+- `cve.check_kev` / `cve.kev_cache_path`: opt-in CISA Known Exploited Vulnerabilities (KEV) correlation against Trivy CVE findings (`false` by default; caches locally at `"state/cisa_kev.json"`).
+- `backups.targets` / `backups.restic_repos` / `backups.borg_repos`: local directory paths `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}`, local Restic repositories `{"name": "restic-local", "repo": "/var/backups/restic", "password_file": "/etc/vision/restic.pass", "max_age_hours": 48}`, and local BorgBackup repositories `{"name": "borg-local", "repo": "/var/backups/borg", "passphrase_file": "/etc/vision/borg.pass", "max_age_hours": 48}` (`borg list --json --last 1`; `borg` is also supported by `--install-missing`).
 - `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks`), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
 - `ai.enabled` / `run_external_scanners` / `extra_mcp_configs` / `extra_skill_paths`: audit installed AI runtimes (`ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`), exposed inference ports (`11434`, `1234`, `8188`), MCP configs, and agent skills (`SKILL.md`). Optionally wraps NVIDIA [`skillspector`](https://github.com/NVIDIA/skillspector) (`skillspector scan <dir> --no-llm --format json`, 100% offline) and `snyk-agent-scan` / `mcp-scan` (`pip install snyk-agent-scan`) when installed on `PATH`.
-- `browsers.enabled`: audit Chrome/Chromium/Edge/Brave/Firefox extensions (SHA-256 baseline + high-risk permissions), forced enterprise/adware policies, and active system/PAC proxies (`true` by default).
-- `hardening.run_lynis` / `run_openscap` / `run_hardeningkitty` / `run_pingcastle`: opt-in CLI compliance scanners (`false` by default) — `lynis` and `OpenSCAP` (`oscap`) on Linux; `HardeningKitty` and `PingCastle` (AD domain-joined hosts only) on Windows.
+- `browsers.enabled` / `browsers.threat_intel_file`: audit Chrome/Chromium/Edge/Brave/Firefox extensions (SHA-256 baseline + high-risk permissions), forced enterprise/adware policies, and active system/PAC proxies (`true` by default), plus optional offline malicious extension ID blocklist lookup (`threat_intel_file`).
+- `hardening.run_lynis` / `run_openscap` / `run_hardeningkitty` / `run_pingcastle` / `run_linux_ad_audit`: opt-in CLI compliance and directory scanners (`false` by default) — `lynis`, `OpenSCAP` (`oscap`), and Linux FreeIPA/Samba AD parity (`ipa-healthcheck` / `samba-tool dbcheck` via `run_linux_ad_audit`) on Linux; `HardeningKitty` and `PingCastle` (AD domain-joined hosts only) on Windows.
 - `persistence.run_autorunsc`: opt-in Sysinternals `autorunsc`/`autorunsc64` extended autorun coverage on Windows (`false` by default).
-- `runtime.unsigned_allowlist`: optional list of trusted executable names or path substrings (e.g., `["pet.exe", "pyrefly.exe"]`) to mark `Allowlisted` in Visibility instead of raising `LOW` unsigned process findings.
+- `runtime.unsigned_allowlist` / `runtime.sigma_rules_path`: optional list of trusted executable names or path substrings (e.g., `["pet.exe", "pyrefly.exe"]`) to mark `Allowlisted` in Visibility instead of raising `LOW` unsigned process findings, plus an optional path to custom offline JSON Sigma rules extending built-in rules in `vision_core/sigma.py`.
 - `history.enabled` / `history.max_entries`: local rotating scan history `state/history.jsonl` (default `true`, `90` entries).
 
 ## Documentation
@@ -127,5 +128,5 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - [Market Positioning & Existing Tool Analysis](docs/POSITIONING.md)
 - [Architecture & Module Contract](docs/ARCHITECTURE.md)
 - [Standard OS Services & Inspection Methods](docs/STANDARD_SERVICES.md)
-- [Roadmap: Implemented in v0.3.0 & Future Releases](docs/ROADMAP.md)
+- [Roadmap: Implemented in v0.4.0 & Future Releases](docs/ROADMAP.md)
 - [Security Landscape, Frameworks (MITRE / Kill Chain) & Coverage Gap Analysis](docs/SECURITY_LANDSCAPE.md)

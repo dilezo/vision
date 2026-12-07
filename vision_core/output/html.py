@@ -56,6 +56,9 @@ def _metric_tile(label: str, value: str, accent: str = "#e6edf3") -> str:
 
 def _render_finding_card(f: Finding, extra_class: str) -> str:
     fc = _SEV_COLORS.get(f.severity, "#8c8c8c")
+    tags = getattr(f, "mitre", None) or []
+    mitre_attr = html.escape(" ".join(str(t) for t in tags).lower())
+    mitre_html = "".join(f"<span class='mitre-tag'>{html.escape(str(t))}</span>" for t in tags)
     detail_html = f"<pre class='detail'>{html.escape(f.detail)}</pre>" if f.detail else ""
     rem_html = (
         f"<div class='fix-box'><strong>Fix:</strong> {html.escape(f.remediation)}</div>"
@@ -64,11 +67,12 @@ def _render_finding_card(f: Finding, extra_class: str) -> str:
     )
     return (
         f"<div class='card {extra_class}' style='border-left:4px solid {fc};' "
-        f"data-sev='{html.escape(f.severity)}' data-cat='{html.escape(f.category)}'>"
+        f"data-sev='{html.escape(f.severity)}' data-cat='{html.escape(f.category)}' data-mitre='{mitre_attr}'>"
         f"<div class='f-head'>"
         f"<span class='badge' style='background:{fc}22;color:{fc};border:1px solid {fc}55'>{html.escape(f.severity)}</span>"
         f"<span class='cat-tag'>{html.escape(f.category)}</span>"
         f"<span class='f-title'>{html.escape(f.title)}</span>"
+        f"{mitre_html}"
         f"</div>"
         f"{detail_html}"
         f"{rem_html}"
@@ -155,6 +159,18 @@ def _render_network_inventory(chk: CheckResult) -> str:
     if "outbound_shell_count" in meta:
         sh_cnt = int(meta.get("outbound_shell_count", 0) or 0)
         tiles.append(_metric_tile("Shell Outbound", str(sh_cnt), "#ff4d4f" if sh_cnt > 0 else "#52c41a"))
+    w = meta.get("wireless")
+    if isinstance(w, dict):
+        ins_w = len(w.get("insecure_wifi") or [])
+        bt_st = w.get("bluetooth_state") or "n/a"
+        bt_disc = bool(w.get("bluetooth_discoverable"))
+        tiles.append(
+            _metric_tile(
+                "Wi-Fi / BT",
+                f"{w.get('wifi_profiles_count', 0)} Wi-Fi ({ins_w} open/WEP) | BT: {'Discoverable' if bt_disc else bt_st}",
+                "#ff7a45" if ins_w > 0 else ("#faad14" if bt_disc else "#52c41a"),
+            )
+        )
 
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
     if not exposed:
@@ -426,6 +442,15 @@ def _render_crypto_inventory(chk: CheckResult) -> str:
         unenc = int(meta.get("unencrypted_keys_count", 0) or 0)
         tiles.append(_metric_tile("Local Private Keys", str(len(priv_keys))))
         tiles.append(_metric_tile("Unencrypted Keys", str(unenc), "#faad14" if unenc else "#52c41a"))
+    tls_policy = meta.get("tls_policy")
+    if isinstance(tls_policy, dict):
+        legacy = bool(tls_policy.get("legacy_enabled"))
+        tls_val = "Legacy Enabled" if legacy else str(tls_policy.get("policy_name") or "Hardened")
+        if tls_policy.get("fips_enabled"):
+            tls_val += " (FIPS)"
+        tiles.append(_metric_tile("OS TLS Policy", tls_val, "#ff7a45" if legacy else "#52c41a"))
+    if "gpg_secret_keys_count" in meta and meta["gpg_secret_keys_count"] is not None:
+        tiles.append(_metric_tile("GPG Secret Keys", str(meta["gpg_secret_keys_count"])))
     full_ssh = f"<div class='meta-row'><span><strong>SSH Banner:</strong> <code>{html.escape(str(meta['ssh_version']))}</code></span></div>" if meta.get("ssh_version") else ""
 
     pqc_entries = meta.get("pqc_posture", []) or []
@@ -652,6 +677,23 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
                 "Defender ASR / Excl.",
                 f"Excl: {excl_cnt} | Tamper: {tamper_str}",
                 dh_col,
+            )
+        )
+        if dh.get("wdac_status") or dh.get("controlled_folder_access"):
+            tiles.append(
+                _metric_tile(
+                    "WDAC / CFA",
+                    f"{dh.get('wdac_status') or 'N/A'} / {dh.get('controlled_folder_access') or 'N/A'}",
+                )
+            )
+    auditpol = meta.get("auditpol")
+    if isinstance(auditpol, dict) and auditpol.get("checked"):
+        disabled_count = int(auditpol.get("disabled_count", 0) or 0)
+        tiles.append(
+            _metric_tile(
+                "AuditPol",
+                "Complete" if disabled_count == 0 else f"{disabled_count} Gap(s)",
+                "#52c41a" if disabled_count == 0 else "#faad14",
             )
         )
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
@@ -919,6 +961,9 @@ def _render_simple_inventory(chk: CheckResult) -> str:
     if chk.name == "cve":
         tiles.append(_metric_tile("Trivy Scanner", "Available" if chk.available else "Not installed", "#52c41a" if chk.available else "#69b1ff"))
         tiles.append(_metric_tile("Targets Scanned", str(len(meta.get("scanned_targets", [])))))
+        if "kev_hits" in meta:
+            kev_hits = meta["kev_hits"] or []
+            tiles.append(_metric_tile("CISA KEV Hits", str(len(kev_hits)), "#ff4d4f" if kev_hits else "#52c41a"))
     elif chk.name == "containers":
         tiles.append(_metric_tile("Docker Daemon", "Running" if chk.available else "Not available", "#52c41a" if chk.available else "#69b1ff"))
         if "running_count" in meta:
@@ -928,38 +973,53 @@ def _render_simple_inventory(chk: CheckResult) -> str:
         restic_cnt = int(meta.get("restic_count", 0) or 0)
         restic_repos = meta.get("restic_repos", []) or []
         tiles.append(_metric_tile("Restic Repos", str(restic_cnt)))
+        borg_cnt = int(meta.get("borg_count", 0) or 0)
+        borg_repos = meta.get("borg_repos", []) or []
+        tiles.append(_metric_tile("Borg Repos", str(borg_cnt)))
         out = f"<div class='m-grid'>{''.join(tiles)}</div>"
-        if restic_repos:
-            r_rows = []
-            status_colors = {
-                "fresh": "#52c41a",
-                "stale": "#ff7a45",
-                "empty": "#ff7a45",
-                "missing": "#ff7a45",
-                "error": "#faad14",
-                "skipped_remote": "#69b1ff",
-                "not_installed": "#a371f7",
-            }
-            for rr in restic_repos:
-                st = str(rr.get("status", "unknown"))
+        status_colors = {
+            "fresh": "#52c41a",
+            "stale": "#ff7a45",
+            "empty": "#ff7a45",
+            "missing": "#ff7a45",
+            "error": "#faad14",
+            "skipped_remote": "#69b1ff",
+            "not_installed": "#a371f7",
+        }
+
+        def _render_repo_table(title: str, snap_col: str, repos: list[dict[str, Any]]) -> str:
+            rows = []
+            for repo in repos:
+                st = str(repo.get("status", "unknown"))
                 sc = status_colors.get(st, "#8b949e")
-                age_val = rr.get("age_hours")
+                age_val = repo.get("age_hours")
                 age_txt = f"{age_val}h" if age_val is not None else "n/a"
-                snap_txt = str(rr.get("snapshot_id") or "") or "n/a"
-                r_rows.append(
+                snap_txt = str(
+                    repo.get("archive_name")
+                    or repo.get("archive")
+                    or repo.get("snapshot_id")
+                    or repo.get("short_id")
+                    or ""
+                ) or "n/a"
+                rows.append(
                     f"<tr>"
-                    f"<td><strong>{html.escape(str(rr.get('name', '')))}</strong></td>"
+                    f"<td><strong>{html.escape(str(repo.get('name', '')))}</strong></td>"
                     f"<td><code>{html.escape(snap_txt)}</code></td>"
                     f"<td>{html.escape(age_txt)}</td>"
                     f"<td><span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(st)}</span></td>"
                     f"</tr>"
                 )
-            out += (
-                "<div class='svc-head'><strong>Restic Repositories</strong></div>"
+            return (
+                f"<div class='svc-head'><strong>{html.escape(title)}</strong></div>"
                 "<div class='tbl-scroll'>"
-                "<table><thead><tr><th>Repo</th><th>Snapshot</th><th>Age (h)</th><th>Status</th></tr></thead>"
-                f"<tbody>{rows_html(r_rows)}</tbody></table></div>"
+                f"<table><thead><tr><th>Repo</th><th>{html.escape(snap_col)}</th><th>Age (h)</th><th>Status</th></tr></thead>"
+                f"<tbody>{rows_html(rows)}</tbody></table></div>"
             )
+
+        if restic_repos:
+            out += _render_repo_table("Restic Repositories", "Snapshot", restic_repos)
+        if borg_repos:
+            out += _render_repo_table("Borg Repositories", "Snapshot / Archive", borg_repos)
         return out
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
 
@@ -1177,6 +1237,7 @@ def render_html(
   .f-head {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; }}
   .f-title {{ font-size:0.98rem; font-weight:600; color:var(--text); }}
   .cat-tag {{ font-size:0.72rem; color:var(--muted); background:var(--panel2); padding:2px 7px; border-radius:4px; text-transform:uppercase; font-weight:600; }}
+  .mitre-tag {{ font-size:11px; padding:2px 6px; border-radius:4px; background:#38bdf818; color:#38bdf8; border:1px solid #38bdf844; font-family:monospace; }}
   pre.detail {{ margin:8px 0; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:6px; overflow-x:auto; font-size:0.84rem; color:#c9d1d9; white-space:pre-wrap; }}
   .fix-box {{ margin-top:8px; padding:9px 12px; background:#1f6feb16; border:1px solid #2f81f744; border-radius:6px; font-size:0.88rem; color:#a5d6ff; }}
 

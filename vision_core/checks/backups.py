@@ -1,17 +1,19 @@
-"""Local backup freshness check (zero network by default; inspects local targets and Restic repos)."""
+"""Local backup freshness check (zero network by default; inspects local targets, Restic, and Borg repos)."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
-from vision_core.runner import run_cmd, which
+from vision_core.runner import CmdResult, _decode_bytes, run_cmd, which
 
 _REMOTE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
+_BORG_SCP_REMOTE_RE = re.compile(r"^[a-zA-Z0-9._-]+@[^:\\/]+:")
 _FRACTIONAL_TRUNC_RE = re.compile(r"(\.\d{6})\d+")
 _EMPTY_RESTIC_SNAPSHOT_INFO: dict = {
     "count": 0,
@@ -21,11 +23,27 @@ _EMPTY_RESTIC_SNAPSHOT_INFO: dict = {
     "hostname": "",
     "paths": [],
 }
+_EMPTY_BORG_ARCHIVE_INFO: dict = {
+    "count": 0,
+    "archive_name": "",
+    "short_id": "",
+    "age_hours": None,
+}
 
 
 def _is_remote_restic_repo(repo_str: str) -> bool:
     """Return True if repo_str uses a multi-char URI scheme (excluding Windows drive letters)."""
     return bool(_REMOTE_SCHEME_RE.match(repo_str.strip()))
+
+
+def _is_remote_borg_repo(repo_str: str) -> bool:
+    """Return True if repo_str targets a remote Borg repository (ssh:// or user@host:)."""
+    cleaned = repo_str.strip()
+    return (
+        cleaned.lower().startswith("ssh://")
+        or bool(_REMOTE_SCHEME_RE.match(cleaned))
+        or bool(_BORG_SCP_REMOTE_RE.match(cleaned))
+    )
 
 
 def _parse_iso8601_timestamp(value: str) -> float | None:
@@ -104,6 +122,100 @@ def _sanitize_restic_stderr(stderr: str, password_file: str = "", timed_out: boo
     if len(msg) > 140:
         msg = msg[:137] + "..."
     return msg
+
+
+def _parse_borg_list(stdout: str, now_ts: float | None = None) -> dict:
+    """Parse JSON output from `borg list --json --last 1` and summarize the latest archive."""
+    if not stdout or not stdout.strip():
+        return dict(_EMPTY_BORG_ARCHIVE_INFO)
+    try:
+        data = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return dict(_EMPTY_BORG_ARCHIVE_INFO)
+
+    if not isinstance(data, dict):
+        return dict(_EMPTY_BORG_ARCHIVE_INFO)
+
+    raw_archives = data.get("archives")
+    if not isinstance(raw_archives, list) or not raw_archives:
+        return dict(_EMPTY_BORG_ARCHIVE_INFO)
+
+    archives = [item for item in raw_archives if isinstance(item, dict)]
+    if not archives:
+        return dict(_EMPTY_BORG_ARCHIVE_INFO)
+
+    now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+
+    best_arch: dict | None = None
+    best_ts: float | None = None
+    for arch in archives:
+        arch_ts = _parse_iso8601_timestamp(str(arch.get("time") or ""))
+        if arch_ts is not None and (best_ts is None or arch_ts > best_ts):
+            best_ts = arch_ts
+            best_arch = arch
+
+    if best_arch is None:
+        best_arch = archives[-1]
+
+    archive_name = str(best_arch.get("name") or "")
+    short_id = str(best_arch.get("short_id") or str(best_arch.get("id") or "")[:8])
+    age_hours = round((now - best_ts) / 3600.0, 1) if best_ts is not None else None
+
+    return {
+        "count": len(archives),
+        "archive_name": archive_name,
+        "short_id": short_id,
+        "age_hours": age_hours,
+    }
+
+
+def _sanitize_borg_stderr(
+    stderr: str,
+    passphrase_file: str = "",
+    passphrase: str = "",
+    timed_out: bool = False,
+) -> str:
+    """Return a single-line redacted Borg stderr summary truncated to 140 characters."""
+    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    msg = lines[0] if lines else ("Command timed out after 15s" if timed_out else "")
+    if passphrase:
+        msg = msg.replace(passphrase, "[REDACTED]")
+    if passphrase_file:
+        msg = msg.replace(passphrase_file, "[REDACTED]")
+    msg = re.sub(r"(BORG_PASSPHRASE\w*=)(\S+)", r"\1[REDACTED]", msg)
+    if len(msg) > 140:
+        msg = msg[:137] + "..."
+    return msg
+
+
+def _run_borg_cmd(args: list[str], env: dict[str, str], timeout: int = 15) -> CmdResult:
+    """Execute Borg CLI safely with explicit environment and non-interactive stdio."""
+    try:
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=False,
+            timeout=timeout,
+            shell=False,
+            env=env,
+        )
+        return CmdResult(
+            returncode=proc.returncode,
+            stdout=_decode_bytes(proc.stdout),
+            stderr=_decode_bytes(proc.stderr),
+        )
+    except FileNotFoundError:
+        return CmdResult(returncode=127, stdout="", stderr=f"Command not found: {args[0]}", not_found=True)
+    except OSError as exc:
+        return CmdResult(returncode=126, stdout="", stderr=str(exc), not_found=True)
+    except subprocess.TimeoutExpired as exc:
+        return CmdResult(
+            returncode=124,
+            stdout=_decode_bytes(exc.stdout),
+            stderr=_decode_bytes(exc.stderr),
+            timed_out=True,
+        )
 
 
 def _find_latest_non_empty(path: Path, max_depth: int = 2) -> tuple[Path | None, float]:
@@ -382,13 +494,251 @@ def _audit_restic_repos(restic_repos: list, findings: list[Finding], now_ts: flo
     return restic_meta
 
 
+def _audit_borg_repos(borg_repos: list, findings: list[Finding], now_ts: float) -> list[dict]:
+    """Audit configured Borg repositories locally without unsolicited network calls."""
+    borg_meta: list[dict] = []
+    borg_bin = which("borg")
+
+    if not borg_bin:
+        findings.append(
+            Finding(
+                id="backups:borg-missing",
+                category="backups",
+                severity=Severity.NOT_INSTALLED,
+                title="BorgBackup CLI is not installed",
+                detail=f"{len(borg_repos)} Borg repository target(s) configured, but borg binary was not found on PATH.",
+                remediation="Install borgbackup (apt install borgbackup, dnf install borgbackup, or brew install borgbackup) to audit local Borg repositories.",
+                source="borg",
+            )
+        )
+        for entry in borg_repos:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("repo") or "borg")
+            repo = str(entry.get("repo") or "").strip()
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "not_installed",
+                    "age_hours": None,
+                    "archive_name": "",
+                    "short_id": "",
+                }
+            )
+        return borg_meta
+
+    for entry in borg_repos:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or entry.get("repo") or "borg")
+        repo = str(entry.get("repo") or "").strip()
+        passphrase_file = str(entry.get("passphrase_file") or "").strip()
+        max_age_h = float(entry.get("max_age_hours", 48))
+        allow_remote = bool(entry.get("allow_remote", False))
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", name)
+
+        if not repo:
+            continue
+
+        is_remote = _is_remote_borg_repo(repo)
+        if is_remote and not allow_remote:
+            findings.append(
+                Finding(
+                    id=f"backups:borg:remote-skipped:{safe_id}",
+                    category="backups",
+                    severity=Severity.INFO,
+                    title=f"Remote Borg repo '{name}' skipped (100% local-first default)",
+                    detail=f"Remote repository '{repo}' was skipped because allow_remote is false.",
+                    remediation="Set allow_remote: true in backups.borg_repos entry to enable remote Borg queries.",
+                    source="borg",
+                )
+            )
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "skipped_remote",
+                    "age_hours": None,
+                    "archive_name": "",
+                    "short_id": "",
+                }
+            )
+            continue
+
+        if not is_remote and not Path(repo).exists():
+            findings.append(
+                Finding(
+                    id=f"backups:borg:missing:{safe_id}",
+                    category="backups",
+                    severity=Severity.HIGH,
+                    title=f"Borg repository path not found: {name}",
+                    detail=f"Configured local Borg repository path does not exist: {repo}",
+                    remediation="Check disk mount or Borg repository path.",
+                    source="borg",
+                )
+            )
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "missing",
+                    "age_hours": None,
+                    "archive_name": "",
+                    "short_id": "",
+                }
+            )
+            continue
+
+        env = os.environ.copy()
+        env["BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK"] = "no"
+        passphrase_secret = ""
+        if passphrase_file:
+            pf_path = Path(passphrase_file)
+            if pf_path.is_file():
+                try:
+                    passphrase_secret = pf_path.read_text(encoding="utf-8", errors="replace").rstrip("\r\n")
+                    env["BORG_PASSPHRASE"] = passphrase_secret
+                except OSError as exc:
+                    findings.append(
+                        Finding(
+                            id=f"backups:borg:error:{safe_id}",
+                            category="backups",
+                            severity=Severity.MEDIUM,
+                            title=f"Unable to read Borg passphrase file for '{name}'",
+                            detail=_sanitize_borg_stderr(str(exc), passphrase_file=passphrase_file),
+                            remediation="Verify permissions and path of backups.borg_repos passphrase_file.",
+                            source="borg",
+                        )
+                    )
+                    borg_meta.append(
+                        {
+                            "name": name,
+                            "repo": repo,
+                            "status": "error",
+                            "age_hours": None,
+                            "archive_name": "",
+                            "short_id": "",
+                        }
+                    )
+                    continue
+
+        cmd = [borg_bin, "list", "--json", "--last", "1", repo]
+        res = _run_borg_cmd(cmd, env=env, timeout=15)
+        if res.returncode != 0:
+            err_msg = _sanitize_borg_stderr(
+                res.stderr,
+                passphrase_file=passphrase_file,
+                passphrase=passphrase_secret,
+                timed_out=res.timed_out,
+            )
+            findings.append(
+                Finding(
+                    id=f"backups:borg:error:{safe_id}",
+                    category="backups",
+                    severity=Severity.MEDIUM,
+                    title=f"Unable to read Borg archives for '{name}'",
+                    detail=err_msg or f"borg exited with code {res.returncode}.",
+                    remediation="Verify repository permissions, lock status, or passphrase_file / BORG_PASSPHRASE configuration.",
+                    source="borg",
+                )
+            )
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "error",
+                    "age_hours": None,
+                    "archive_name": "",
+                    "short_id": "",
+                }
+            )
+            continue
+
+        arch_info = _parse_borg_list(res.stdout, now_ts=now_ts)
+        count = arch_info["count"]
+        age_hours = arch_info["age_hours"]
+        archive_name = arch_info["archive_name"]
+        short_id = arch_info["short_id"]
+
+        if count == 0 or age_hours is None:
+            findings.append(
+                Finding(
+                    id=f"backups:borg:empty:{safe_id}",
+                    category="backups",
+                    severity=Severity.HIGH,
+                    title=f"No Borg archives found in '{name}'",
+                    detail=f"Borg repository '{repo}' returned no archives.",
+                    remediation="Check the Borg backup schedule and run a backup job.",
+                    source="borg",
+                )
+            )
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "empty",
+                    "age_hours": None,
+                    "archive_name": "",
+                    "short_id": "",
+                }
+            )
+        elif age_hours > max_age_h:
+            findings.append(
+                Finding(
+                    id=f"backups:borg:stale:{safe_id}",
+                    category="backups",
+                    severity=Severity.HIGH,
+                    title=f"Borg repo '{name}' is stale ({age_hours}h > {max_age_h}h)",
+                    detail=f"Latest archive '{archive_name}' ({short_id}) is {age_hours}h old.",
+                    remediation="Check Borg backup job logs.",
+                    source="borg",
+                )
+            )
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "stale",
+                    "age_hours": age_hours,
+                    "archive_name": archive_name,
+                    "short_id": short_id,
+                }
+            )
+        else:
+            findings.append(
+                Finding(
+                    id=f"backups:borg:ok:{safe_id}",
+                    category="backups",
+                    severity=Severity.INFO,
+                    title=f"Borg repo '{name}' is fresh ({age_hours}h old, archive {archive_name or short_id})",
+                    detail=f"Latest archive '{archive_name}' ({short_id}) is {age_hours}h old.",
+                    remediation="",
+                    source="borg",
+                )
+            )
+            borg_meta.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "status": "fresh",
+                    "age_hours": age_hours,
+                    "archive_name": archive_name,
+                    "short_id": short_id,
+                }
+            )
+
+    return borg_meta
+
+
 def run_check(config: dict) -> CheckResult:
-    """Verify age and presence of local backup files/directories and Restic repos defined in config."""
+    """Verify age and presence of local backup files/directories, Restic repos, and Borg repos defined in config."""
     backups_cfg = config.get("backups", {}) or {}
     targets = backups_cfg.get("targets", []) or []
     restic_repos = backups_cfg.get("restic_repos", []) or []
+    borg_repos = backups_cfg.get("borg_repos", []) or []
 
-    if not targets and not restic_repos:
+    if not targets and not restic_repos and not borg_repos:
         return CheckResult(
             name="backups",
             category="backups",
@@ -407,7 +757,13 @@ def run_check(config: dict) -> CheckResult:
                     source="backups",
                 )
             ],
-            metadata={"targets_count": 0, "restic_count": 0, "restic_repos": []},
+            metadata={
+                "targets_count": 0,
+                "restic_count": 0,
+                "restic_repos": [],
+                "borg_count": 0,
+                "borg_repos": [],
+            },
         )
 
     findings: list[Finding] = []
@@ -420,14 +776,29 @@ def run_check(config: dict) -> CheckResult:
     if restic_repos:
         restic_meta = _audit_restic_repos(restic_repos, findings, now_ts)
 
+    borg_meta: list[dict] = []
+    if borg_repos:
+        borg_meta = _audit_borg_repos(borg_repos, findings, now_ts)
+
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     alert_count = sum(1 for f in findings if f.severity != Severity.INFO)
+
+    tools = ["os.walk/stat"]
+    summary_parts = [f"{len(targets)} target(s)"]
     if restic_repos:
-        summary = f"{len(targets)} target(s) and {len(restic_repos)} Restic repo(s) checked, {alert_count} alert(s)"
-        tool_used = "os.walk/stat + restic"
+        tools.append("restic")
+        summary_parts.append(f"{len(restic_repos)} Restic repo(s)")
+    if borg_repos:
+        tools.append("borg")
+        summary_parts.append(f"{len(borg_repos)} Borg repo(s)")
+
+    tool_used = " + ".join(tools)
+    if len(summary_parts) == 1:
+        summary = f"{summary_parts[0]} checked, {alert_count} alert(s)"
+    elif len(summary_parts) == 2:
+        summary = f"{summary_parts[0]} and {summary_parts[1]} checked, {alert_count} alert(s)"
     else:
-        summary = f"{len(targets)} target(s) checked, {alert_count} alert(s)"
-        tool_used = "os.walk/stat"
+        summary = f"{', '.join(summary_parts[:-1])}, and {summary_parts[-1]} checked, {alert_count} alert(s)"
 
     return CheckResult(
         name="backups",
@@ -441,5 +812,7 @@ def run_check(config: dict) -> CheckResult:
             "targets_count": len(targets),
             "restic_count": len(restic_repos),
             "restic_repos": restic_meta,
+            "borg_count": len(borg_repos),
+            "borg_repos": borg_meta,
         },
     )

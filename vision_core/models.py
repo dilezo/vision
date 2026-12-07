@@ -52,6 +52,7 @@ class Finding:
     detail: str
     remediation: str = ""
     source: str = ""
+    mitre: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize finding to a plain dictionary."""

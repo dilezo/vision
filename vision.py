@@ -20,6 +20,7 @@ from vision_core.config import load_config
 from vision_core.diff import compute_diff, save_state
 from vision_core.history import append_history, load_history
 from vision_core.installer import detect_missing_tools, has_graphical_ui, prompt_and_install_missing
+from vision_core.mitre import enrich_report_mitre
 from vision_core.models import Report, Severity
 from vision_core.output.console import render_console, render_modules_catalog
 from vision_core.output.html import write_html
@@ -99,7 +100,7 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
         "checks_run": len(checks),
     }
 
-    return Report(
+    report = Report(
         version=__version__,
         timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         hostname=config["hostname"],
@@ -109,6 +110,8 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
         checks=checks,
         summary=summary,
     )
+    enrich_report_mitre(report)
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:

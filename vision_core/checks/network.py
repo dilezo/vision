@@ -2000,6 +2000,217 @@ def _build_port_findings(actionable: list[tuple[str, int, dict, dict]], whitelis
     return findings
 
 
+_WIN_WLAN_PROFILE_RE = re.compile(
+    r"^\s*(?:All User Profile|Profil Tous les utilisateurs)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_WIN_WLAN_AUTH_RE = re.compile(r"^\s*(?:Authentication|Authentification)\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_WIN_WLAN_CIPHER_RE = re.compile(r"^\s*(?:Cipher|Chiffrement)\s*:\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def _extract_windows_wlan_profile_names(profiles_out: str) -> list[str]:
+    """Extract unique saved Wi-Fi profile names from `netsh wlan show profiles` output (EN/FR)."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in (profiles_out or "").splitlines():
+        m = _WIN_WLAN_PROFILE_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        if not name or name.lower() in {"<none>", "<aucun>"} or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _is_windows_wlan_profile_insecure(detail_out: str) -> bool:
+    """Return True if `netsh wlan show profile` details indicate Open authentication or WEP/None cipher."""
+    for line in (detail_out or "").splitlines():
+        m_auth = _WIN_WLAN_AUTH_RE.match(line)
+        if m_auth and m_auth.group(1).strip().lower() in {"open", "ouverte", "ouvert"}:
+            return True
+        m_cipher = _WIN_WLAN_CIPHER_RE.match(line)
+        if m_cipher:
+            cipher = m_cipher.group(1).strip().lower()
+            if cipher in {"wep", "none", "aucun", "aucune"} or cipher.startswith("wep"):
+                return True
+    return False
+
+
+def _parse_windows_wlan_profiles(profiles_out: str, details_by_name: dict[str, str]) -> dict:
+    """Parse Windows WLAN profile listing and per-profile details for Open/WEP networks."""
+    profiles = _extract_windows_wlan_profile_names(profiles_out)
+    insecure_profiles: list[str] = []
+    for name in profiles:
+        detail = (details_by_name or {}).get(name, "")
+        if detail and _is_windows_wlan_profile_insecure(detail):
+            insecure_profiles.append(name)
+            if len(insecure_profiles) >= 15:
+                break
+    return {
+        "profiles_count": len(profiles),
+        "insecure_profiles": insecure_profiles[:15],
+    }
+
+
+def _parse_linux_wireless(nmcli_out: str, bt_out: str) -> dict:
+    """Parse Linux `nmcli` saved Wi-Fi profiles and `bluetoothctl show` controller state."""
+    wifi_profiles_count = 0
+    insecure_profiles: list[str] = []
+    seen_insecure: set[str] = set()
+
+    for line in (nmcli_out or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.rsplit(":", 2)
+        if len(parts) != 3:
+            continue
+        raw_name, conn_type, security = parts
+        ctype = conn_type.strip().lower()
+        if ctype not in {"802-11-wireless", "wifi"}:
+            continue
+        wifi_profiles_count += 1
+        name = raw_name.replace("\\:", ":").strip()
+        sec = security.strip().lower()
+        if sec in {"", "--", "none", "wep"}:
+            label = name or "<unnamed>"
+            if label not in seen_insecure:
+                seen_insecure.add(label)
+                insecure_profiles.append(label)
+
+    bt_text = bt_out or ""
+    bluetooth_powered = bool(re.search(r"^\s*Powered:\s*yes\b", bt_text, re.MULTILINE | re.IGNORECASE))
+    bluetooth_discoverable = bool(re.search(r"^\s*Discoverable:\s*yes\b", bt_text, re.MULTILINE | re.IGNORECASE))
+    return {
+        "wifi_profiles_count": wifi_profiles_count,
+        "insecure_profiles": insecure_profiles[:15],
+        "bluetooth_powered": bluetooth_powered,
+        "bluetooth_discoverable": bluetooth_discoverable,
+    }
+
+
+def _collect_wireless_posture() -> dict:
+    """Collect read-only local Wi-Fi profile security and Bluetooth adapter posture across OSes."""
+    wifi_profiles_count = 0
+    insecure_wifi: list[str] = []
+    bluetooth_state = "unavailable"
+    bluetooth_discoverable = False
+
+    if os.name == "nt":
+        profiles_res = run_cmd(["netsh", "wlan", "show", "profiles"], timeout=5)
+        if profiles_res.returncode == 0 and profiles_res.stdout.strip():
+            profile_names = _extract_windows_wlan_profile_names(profiles_res.stdout)
+            details_by_name: dict[str, str] = {}
+            for name in profile_names[:15]:
+                # Never pass key=clear: only inspect authentication/cipher metadata.
+                detail_res = run_cmd(["netsh", "wlan", "show", "profile", f"name={name}"], timeout=3)
+                if detail_res.returncode == 0 and detail_res.stdout:
+                    details_by_name[name] = detail_res.stdout
+            parsed_wlan = _parse_windows_wlan_profiles(profiles_res.stdout, details_by_name)
+            wifi_profiles_count = parsed_wlan["profiles_count"]
+            insecure_wifi = parsed_wlan["insecure_profiles"]
+
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SYSTEM\CurrentControlSet\Services\bthserv",
+                ) as key:
+                    start_val, _ = winreg.QueryValueEx(key, "Start")
+                    if start_val in (2, 3):
+                        bluetooth_state = "enabled"
+                    elif start_val == 4:
+                        bluetooth_state = "disabled"
+                    else:
+                        bluetooth_state = "unknown"
+            except OSError:
+                pass
+
+            if bluetooth_state == "enabled":
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        r"SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters",
+                    ) as bth_key:
+                        for val_name in ("Discoverable", "InquiryEnable"):
+                            try:
+                                val, _ = winreg.QueryValueEx(bth_key, val_name)
+                                if val == 1:
+                                    bluetooth_discoverable = True
+                                    break
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+
+        return {
+            "wifi_profiles_count": wifi_profiles_count,
+            "insecure_wifi": insecure_wifi,
+            "bluetooth_state": bluetooth_state,
+            "bluetooth_discoverable": bluetooth_discoverable,
+        }
+
+    if sys.platform == "darwin":
+        if which("defaults"):
+            res = run_cmd(
+                ["defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "ControllerPowerState"],
+                timeout=4,
+            )
+            if res.returncode == 0:
+                val = res.stdout.strip()
+                if val == "1":
+                    bluetooth_state = "powered"
+                elif val == "0":
+                    bluetooth_state = "off"
+                else:
+                    bluetooth_state = "unknown"
+            if bluetooth_state == "powered":
+                dres = run_cmd(
+                    ["defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "DiscoverableState"],
+                    timeout=4,
+                )
+                if dres.returncode == 0 and dres.stdout.strip() == "1":
+                    bluetooth_discoverable = True
+        return {
+            "wifi_profiles_count": wifi_profiles_count,
+            "insecure_wifi": insecure_wifi,
+            "bluetooth_state": bluetooth_state,
+            "bluetooth_discoverable": bluetooth_discoverable,
+        }
+
+    nmcli_out = ""
+    if which("nmcli"):
+        res = run_cmd(["nmcli", "-t", "-f", "NAME,TYPE,SECURITY", "connection", "show"], timeout=5)
+        if res.returncode == 0 and res.stdout:
+            nmcli_out = res.stdout
+
+    bt_out = ""
+    if which("bluetoothctl"):
+        bt_res = run_cmd(["bluetoothctl", "show"], timeout=4)
+        if bt_res.returncode == 0 and bt_res.stdout:
+            bt_out = bt_res.stdout
+
+    parsed_linux = _parse_linux_wireless(nmcli_out, bt_out)
+    wifi_profiles_count = parsed_linux["wifi_profiles_count"]
+    insecure_wifi = parsed_linux["insecure_profiles"]
+    bluetooth_discoverable = parsed_linux["bluetooth_discoverable"]
+    if bt_out.strip() and "no default controller" not in bt_out.lower():
+        bluetooth_state = "powered" if parsed_linux["bluetooth_powered"] else "off"
+
+    return {
+        "wifi_profiles_count": wifi_profiles_count,
+        "insecure_wifi": insecure_wifi,
+        "bluetooth_state": bluetooth_state,
+        "bluetooth_discoverable": bluetooth_discoverable,
+    }
+
+
 def run_check(config: dict) -> CheckResult:
     """Inspect exposed listening sockets and firewall activation state."""
     whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [80, 443]))
@@ -2083,6 +2294,33 @@ def run_check(config: dict) -> CheckResult:
             )
         )
 
+    wireless_meta = _collect_wireless_posture()
+    insecure_wifi = wireless_meta["insecure_wifi"]
+    if insecure_wifi:
+        findings.append(
+            Finding(
+                id="network:wifi:insecure-profile",
+                category="network",
+                severity=Severity.MEDIUM,
+                title=f"{len(insecure_wifi)} insecure (Open/WEP) saved Wi-Fi profile(s)",
+                detail=f"Insecure SSIDs: {', '.join(insecure_wifi)}",
+                remediation="Remove open or WEP Wi-Fi profiles (netsh wlan delete profile / nmcli connection delete) so devices do not auto-join unencrypted networks.",
+                source="wireless",
+            )
+        )
+    if wireless_meta["bluetooth_discoverable"]:
+        findings.append(
+            Finding(
+                id="network:bluetooth:discoverable",
+                category="network",
+                severity=Severity.LOW,
+                title="Bluetooth adapter is in discoverable mode",
+                detail=f"Bluetooth state: {wireless_meta['bluetooth_state']} (discoverable=True)",
+                remediation="Disable Bluetooth discoverability when not pairing a device.",
+                source="wireless",
+            )
+        )
+
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     summary = (
         f"{len(listeners)} socket(s), {len(exposed_details)} non-loopback, "
@@ -2108,5 +2346,6 @@ def run_check(config: dict) -> CheckResult:
             "vpn_clients_installed": clients_installed,
             "outbound_shell_conns": outbound_shell_conns[:20],
             "outbound_shell_count": len(outbound_shell_conns),
+            "wireless": wireless_meta,
         },
     )

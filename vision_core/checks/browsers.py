@@ -73,6 +73,56 @@ def _is_high_risk_perm(perm: str) -> bool:
     return cleaned in _HIGH_RISK_PERMS
 
 
+def _load_extension_threat_intel(path: Path) -> set[str]:
+    """Load an offline browser extension threat-intel blocklist (JSON list/dict or text/CSV)."""
+    try:
+        intel_path = Path(path)
+        if not intel_path.is_file():
+            return set()
+        raw = intel_path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, TypeError, ValueError):
+        return set()
+
+    if not raw.strip():
+        return set()
+
+    try:
+        parsed = json.loads(raw)
+        ids: set[str] = set()
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, str) and item.strip():
+                    ids.add(item.strip().lower())
+            return ids
+        if isinstance(parsed, dict):
+            mal_ids = parsed.get("malicious_ids")
+            if isinstance(mal_ids, list):
+                for item in mal_ids:
+                    if isinstance(item, str) and item.strip():
+                        ids.add(item.strip().lower())
+                return ids
+            for key, val in parsed.items():
+                if val is False:
+                    continue
+                cleaned = str(key).strip().lower()
+                if cleaned:
+                    ids.add(cleaned)
+            return ids
+    except (json.JSONDecodeError, ValueError):
+        if intel_path.suffix.lower() == ".json":
+            return set()
+
+    ids = set()
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        token = stripped.split(",", 1)[0].split("#", 1)[0].strip().strip('"').strip("'").strip().lower()
+        if token:
+            ids.add(token)
+    return ids
+
+
 def _resolve_locale_name(raw_name: str, ext_id: str, locale_messages: dict | None) -> str:
     if not raw_name:
         return ext_id
@@ -630,6 +680,10 @@ def run_check(config: dict) -> CheckResult:
     all_exts = chromium_exts + ff_exts
     all_exts.sort(key=lambda e: (0 if e["high_risk"] else 1, e["browser"].lower(), e["name"].lower(), e["id"]))
 
+    threat_intel_raw = str(browsers_cfg.get("threat_intel_file") or "").strip()
+    blocklist = _load_extension_threat_intel(Path(threat_intel_raw)) if threat_intel_raw else set()
+    malicious_hits = [e for e in all_exts if e["id"].lower() in blocklist] if blocklist else []
+
     policies_by_browser = _scan_browser_policies()
     critical_policies = _evaluate_forced_policies(policies_by_browser)
     proxy_info = _scan_system_proxy()
@@ -652,6 +706,23 @@ def run_check(config: dict) -> CheckResult:
             source="browser-profiles",
         )
     )
+
+    if malicious_hits:
+        mal_lines = [
+            f"{e['browser']} | {e['name']} ({e['id']}) @{e['version']}"
+            for e in malicious_hits
+        ]
+        findings.append(
+            Finding(
+                id="browsers:malicious-extension",
+                category="browsers",
+                severity=Severity.CRITICAL,
+                title=f"{len(malicious_hits)} extension(s) matched local threat-intelligence blocklist",
+                detail="\n".join(mal_lines),
+                remediation="Immediately remove listed browser extensions and audit browser/account sessions.",
+                source="threat-intel",
+            )
+        )
 
     high_risk = [e for e in all_exts if e["high_risk"]]
     if high_risk:
@@ -728,5 +799,7 @@ def run_check(config: dict) -> CheckResult:
             "forced_policies_count": len(critical_policies),
             "active_proxy": bool(proxy_info["active"]),
             "proxy_summary": proxy_info["summary"],
+            "threat_intel_loaded": bool(blocklist),
+            "malicious_extensions_count": len(malicious_hits),
         },
     )

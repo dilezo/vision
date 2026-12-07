@@ -32,6 +32,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ignore_unfixed": True,
         "scan_rootfs": False,
         "scan_docker_images": True,
+        "check_kev": False,
+        "kev_cache_path": "state/cisa_kev.json",
     },
     "updates": {
         "windows_hotfix_max_age_days": 45,
@@ -50,6 +52,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "run_hardeningkitty": False,
         "run_openscap": False,
         "run_pingcastle": False,
+        "run_linux_ad_audit": False,
     },
     "persistence": {
         "enabled": True,
@@ -58,6 +61,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "backups": {
         "targets": [],
         "restic_repos": [],
+        "borg_repos": [],
     },
     "appsec": {
         "paths": [],
@@ -74,9 +78,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "browsers": {
         "enabled": True,
+        "threat_intel_file": "",
     },
     "runtime": {
         "unsigned_allowlist": [],
+        "sigma_rules_path": "",
     },
 }
 

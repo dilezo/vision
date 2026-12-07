@@ -5,10 +5,94 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections import Counter
+from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
+
+CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+_KEV_CACHE_MAX_AGE_SECONDS = 7 * 86400
+
+
+def _correlate_cisa_kev(cve_ids: list[str], kev_payload: dict) -> list[str]:
+    """Return sorted uppercase CVE IDs present in CISA's KEV catalog payload."""
+    if not cve_ids or not isinstance(kev_payload, dict):
+        return []
+    vulns = kev_payload.get("vulnerabilities")
+    if not isinstance(vulns, list):
+        return []
+
+    kev_set: set[str] = set()
+    for item in vulns:
+        if isinstance(item, dict):
+            cid = str(item.get("cveID") or "").strip().upper()
+            if cid:
+                kev_set.add(cid)
+
+    if not kev_set:
+        return []
+
+    matched = {
+        str(cid).strip().upper()
+        for cid in cve_ids
+        if isinstance(cid, str) and str(cid).strip().upper() in kev_set
+    }
+    return sorted(matched)
+
+
+def _extract_trivy_cves(raw_json: str) -> list[str]:
+    """Extract unique uppercase CVE/vulnerability IDs from Trivy JSON output."""
+    if not raw_json or not raw_json.strip():
+        return []
+    try:
+        data = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    cves: set[str] = set()
+    for res in data.get("Results") or []:
+        if not isinstance(res, dict):
+            continue
+        for vuln in res.get("Vulnerabilities") or []:
+            if isinstance(vuln, dict):
+                vid = str(vuln.get("VulnerabilityID") or "").strip().upper()
+                if vid:
+                    cves.add(vid)
+    return sorted(cves)
+
+
+def _load_or_fetch_cisa_kev(cache_path: Path) -> tuple[dict | None, str | None]:
+    """Load CISA KEV JSON from fresh local cache (< 7 days) or fetch from CISA when opt-in enabled."""
+    try:
+        if cache_path.is_file():
+            age_sec = time.time() - cache_path.stat().st_mtime
+            if age_sec < _KEV_CACHE_MAX_AGE_SECONDS:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict):
+                    return cached, None
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+
+    try:
+        with urllib.request.urlopen(CISA_KEV_URL, timeout=8) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return None, "Unexpected non-object CISA KEV JSON payload"
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError:
+            pass
+        return payload, None
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        return None, str(exc)
 
 
 def _parse_trivy_results(raw_json: str, target_label: str) -> list[Finding]:
@@ -90,14 +174,16 @@ def run_check(config: dict) -> CheckResult:
             metadata={"install_hint": install_hint},
         )
 
-    cve_cfg = config.get("cve", {})
+    cve_cfg = config.get("cve", {}) or {}
     severities = ",".join(cve_cfg.get("severities", ["HIGH", "CRITICAL"]))
     ignore_unfixed = bool(cve_cfg.get("ignore_unfixed", True))
     scan_images = bool(cve_cfg.get("scan_docker_images", True))
     scan_rootfs = bool(cve_cfg.get("scan_rootfs", False))
+    check_kev = bool(cve_cfg.get("check_kev", False))
 
     findings: list[Finding] = []
     scanned_targets: list[str] = []
+    detected_cves: set[str] = set()
 
     if scan_images:
         for image in _list_docker_images():
@@ -109,6 +195,7 @@ def run_check(config: dict) -> CheckResult:
             scanned_targets.append(image)
             if res.returncode == 0:
                 findings.extend(_parse_trivy_results(res.stdout, image))
+                detected_cves.update(_extract_trivy_cves(res.stdout))
 
     if scan_rootfs and sys.platform.startswith("linux"):
         args = ["trivy", "rootfs", "--quiet", "--format", "json", "--severity", severities]
@@ -119,6 +206,7 @@ def run_check(config: dict) -> CheckResult:
         scanned_targets.append("rootfs:/")
         if res.returncode == 0:
             findings.extend(_parse_trivy_results(res.stdout, "rootfs:/"))
+            detected_cves.update(_extract_trivy_cves(res.stdout))
 
     if not scanned_targets:
         return CheckResult(
@@ -129,13 +217,53 @@ def run_check(config: dict) -> CheckResult:
             tool_used="trivy",
             available=True,
             findings=[],
-            metadata={"scanned_targets": []},
+            metadata={"scanned_targets": [], "kev_hits": []},
         )
+
+    vuln_finding_count = len(findings)
+    kev_hits: list[str] = []
+
+    if check_kev:
+        raw_cache = str(cve_cfg.get("kev_cache_path") or "state/cisa_kev.json").strip()
+        cache_path = Path(raw_cache)
+        if not cache_path.is_absolute():
+            cache_path = Path.cwd() / cache_path
+
+        kev_payload, kev_err = _load_or_fetch_cisa_kev(cache_path)
+        if kev_payload is None:
+            findings.append(
+                Finding(
+                    id="cve:cisa-kev-offline",
+                    category="cve",
+                    severity=Severity.INFO,
+                    title="CISA KEV catalog unavailable (offline or unreachable)",
+                    detail=f"Could not load or fetch CISA KEV catalog: {kev_err or 'unknown error'}",
+                    remediation="Verify outbound HTTPS connectivity to cisa.gov or pre-populate cve.kev_cache_path.",
+                    source="cisa-kev",
+                )
+            )
+        else:
+            kev_hits = _correlate_cisa_kev(sorted(detected_cves), kev_payload)
+            if kev_hits:
+                findings.append(
+                    Finding(
+                        id="cve:cisa-kev-exploited",
+                        category="cve",
+                        severity=Severity.CRITICAL,
+                        title=f"{len(kev_hits)} actively exploited CVE(s) found in CISA KEV catalog",
+                        detail=f"Matched CISA KEV CVEs: {', '.join(kev_hits)}",
+                        remediation="Prioritize immediate patching or mitigation for CISA Known Exploited Vulnerabilities.",
+                        source="cisa-kev",
+                    )
+                )
 
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     summary = (
-        f"{len(scanned_targets)} target(s) scanned, {len(findings)} target(s) with fixable {severities} CVEs"
+        f"{len(scanned_targets)} target(s) scanned, {vuln_finding_count} target(s) with fixable {severities} CVEs"
     )
+    if kev_hits:
+        summary += f", {len(kev_hits)} CISA KEV hit(s)"
+
     return CheckResult(
         name="cve",
         category="cve",
@@ -144,5 +272,5 @@ def run_check(config: dict) -> CheckResult:
         tool_used="trivy",
         available=True,
         findings=findings,
-        metadata={"scanned_targets": scanned_targets},
+        metadata={"scanned_targets": scanned_targets, "kev_hits": kev_hits},
     )

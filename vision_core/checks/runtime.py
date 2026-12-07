@@ -13,6 +13,7 @@ from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
+from vision_core.sigma import evaluate_sigma_rules, load_sigma_rules
 from vision_core.win_trust import (
     TRUSTED_SIGNATURES,
     enumerate_windows_processes,
@@ -288,7 +289,7 @@ def _collect_active_cmdlines() -> list[dict]:
     return procs
 
 
-def _audit_active_cmdlines(findings: list[Finding], meta: dict) -> None:
+def _audit_active_cmdlines(findings: list[Finding], meta: dict) -> list[dict]:
     """Collect active process command lines and emit findings for high-confidence suspicious idioms."""
     active_procs = _collect_active_cmdlines()
     hits = _detect_suspicious_cmdlines(active_procs, self_pid=os.getpid())[:10]
@@ -303,6 +304,142 @@ def _audit_active_cmdlines(findings: list[Finding], meta: dict) -> None:
                 detail=hit["cmdline"],
                 remediation="Inspect the running process tree and parent PID immediately; terminate if unauthorized and check persistence baselines.",
                 source="process-cmdline",
+            )
+        )
+    return active_procs
+
+
+_SIGMA_LEVEL_TO_SEVERITY: dict[str, str] = {
+    "critical": Severity.CRITICAL,
+    "high": Severity.HIGH,
+    "medium": Severity.MEDIUM,
+    "low": Severity.LOW,
+}
+
+
+def _build_cmdline_sigma_events(procs: list[dict], self_pid: int | None = None) -> list[dict]:
+    """Build Sigma cmdline events from raw active process records while excluding self_pid."""
+    if not procs:
+        return []
+    self_pid_int = _parse_int_pid(os.getpid() if self_pid is None else self_pid)
+    events: list[dict] = []
+    for proc in procs:
+        if not isinstance(proc, dict):
+            continue
+        pid = _parse_int_pid(proc.get("pid"))
+        if self_pid_int is not None and pid == self_pid_int:
+            continue
+        raw_cmd = proc.get("cmdline")
+        if raw_cmd is None:
+            continue
+        cmdline = str(raw_cmd).strip()
+        if not cmdline:
+            continue
+        raw_name = str(proc.get("name") or "").strip()
+        name = raw_name or _path_basename(cmdline.split(None, 1)[0])
+        source_detail = f"{name} (pid:{pid})" if pid is not None else name
+        events.append(
+            {
+                "logsource": "cmdline",
+                "text": cmdline,
+                "source_detail": source_detail,
+            }
+        )
+    return events
+
+
+def _build_windows_sigma_events(
+    win_ev: dict,
+    ps4104_raw: list[dict],
+    wfp_events: list[dict] | None = None,
+) -> list[dict]:
+    """Build Sigma event24h and ps4104 events from Windows 24h EventLog telemetry."""
+    events: list[dict] = []
+    for svc in win_ev.get("new_services") or []:
+        if not isinstance(svc, dict):
+            continue
+        name = str(svc.get("name") or "").strip()
+        if not name:
+            continue
+        tm = str(svc.get("time") or "").strip()
+        events.append(
+            {
+                "logsource": "event24h",
+                "text": name,
+                "source_detail": f"Event 7045 ({tm})" if tm else "Event 7045",
+            }
+        )
+
+    if _safe_nonneg_int(win_ev.get("defender_alerts_24h")) > 0:
+        events.append(
+            {
+                "logsource": "event24h",
+                "text": f"Windows Defender threat or tamper alert (count={win_ev['defender_alerts_24h']})",
+                "source_detail": "Defender Event 1116/5001",
+            }
+        )
+
+    for wfp_ev in wfp_events or []:
+        if not isinstance(wfp_ev, dict):
+            continue
+        detail = str(wfp_ev.get("Detail") or wfp_ev.get("detail") or wfp_ev.get("Message") or "").strip()
+        if not detail:
+            continue
+        ev_id = wfp_ev.get("Id") if wfp_ev.get("Id") is not None else wfp_ev.get("id")
+        events.append(
+            {
+                "logsource": "event24h",
+                "text": detail,
+                "source_detail": f"Security Event {ev_id}" if ev_id is not None else "Security Event",
+            }
+        )
+
+    for ev in ps4104_raw:
+        if not isinstance(ev, dict):
+            continue
+        text = ""
+        for key in ("ScriptBlockText", "script_block_text", "scriptblocktext", "Detail", "detail", "Message", "message"):
+            val = ev.get(key)
+            if val is not None and str(val).strip():
+                text = str(val)
+                break
+        if not text or "get-winevent -filterhashtable" in text.lower():
+            continue
+        tm = str(ev.get("Time") or ev.get("time") or ev.get("TimeCreated") or "").strip()
+        events.append(
+            {
+                "logsource": "ps4104",
+                "text": text,
+                "source_detail": f"PS4104 ({tm})" if tm else "PS4104",
+            }
+        )
+
+    return events
+
+
+def _apply_sigma_rules(
+    config: dict,
+    events: list[dict],
+    findings: list[Finding],
+    meta: dict,
+) -> None:
+    """Load Sigma rules from defaults/config and emit findings for matching events."""
+    runtime_cfg = config.get("runtime") if isinstance(config, dict) else None
+    custom_path = runtime_cfg.get("sigma_rules_path") if isinstance(runtime_cfg, dict) else None
+    rules = load_sigma_rules(custom_path)
+    sigma_hits = evaluate_sigma_rules(events, rules)
+    meta["sigma_hits_count"] = len(sigma_hits)
+    for hit in sigma_hits:
+        findings.append(
+            Finding(
+                id=f"runtime:sigma:{hit['id']}",
+                category="runtime",
+                severity=_SIGMA_LEVEL_TO_SEVERITY.get(str(hit.get("level") or "").lower(), Severity.MEDIUM),
+                title=f"Sigma rule match: {hit['title']}",
+                detail=hit["matched_text"],
+                remediation="Verify the triggering command/event immediately and inspect parent process & persistence baselines.",
+                source="sigma-offline",
+                mitre=list(hit.get("mitre") or []),
             )
         )
 
@@ -1373,7 +1510,8 @@ def _check_linux_runtime(config: dict) -> tuple[list[Finding], str, dict]:
             )
         )
 
-    _audit_active_cmdlines(findings, meta)
+    active_procs = _audit_active_cmdlines(findings, meta) or []
+    _apply_sigma_rules(config, _build_cmdline_sigma_events(active_procs), findings, meta)
 
     return findings, " + ".join(tools) or "linux-proc", meta
 
@@ -1458,11 +1596,12 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
         meta["running_third_party_procs"] = third_party_procs[:100]
         meta["unsigned_procs_count"] = unsigned_count
 
-    _audit_active_cmdlines(findings, meta)
+    active_procs = _audit_active_cmdlines(findings, meta) or []
 
     ps_exe = which("powershell") or which("pwsh")
     if not ps_exe:
         _collect_windows_sysmon(findings, tools, meta, None)
+        _apply_sigma_rules(config, _build_cmdline_sigma_events(active_procs), findings, meta)
         return findings, " + ".join(tools) or "none", meta
 
     # 1. Windows Defender status
@@ -1620,17 +1759,25 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
     )
     ev24_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_ev24], timeout=12)
     ps_4104_hits: list[dict] = []
+    ps4104_raw: list[dict] = []
+    wfp_raw_events: list[dict] = []
     if ev24_res.returncode == 0 and ev24_res.stdout.strip():
         tools.append("EventLog24h")
         win_ev = _summarize_windows_security_events(ev24_res.stdout)
         try:
             ev24_json = json.loads(ev24_res.stdout.strip())
             if isinstance(ev24_json, dict):
-                ps4104_raw = ev24_json.get("Ps4104Events") or ev24_json.get("ps_4104_events") or []
-                if isinstance(ps4104_raw, dict):
-                    ps4104_raw = [ps4104_raw]
-                if isinstance(ps4104_raw, list):
+                ps4104_cand = ev24_json.get("Ps4104Events") or ev24_json.get("ps_4104_events") or []
+                if isinstance(ps4104_cand, dict):
+                    ps4104_cand = [ps4104_cand]
+                if isinstance(ps4104_cand, list):
+                    ps4104_raw = ps4104_cand
                     ps_4104_hits = _detect_suspicious_ps_scriptblocks(ps4104_raw)
+                wfp_cand = ev24_json.get("WfpEvents") or ev24_json.get("wfp_events") or []
+                if isinstance(wfp_cand, dict):
+                    wfp_cand = [wfp_cand]
+                if isinstance(wfp_cand, list):
+                    wfp_raw_events = wfp_cand
         except json.JSONDecodeError:
             pass
     else:
@@ -1779,6 +1926,11 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
 
     # 5. Passive Microsoft Sysinternals Sysmon telemetry check (24h Event 1/7/10)
     _collect_windows_sysmon(findings, tools, meta, ps_exe)
+
+    sigma_events = _build_cmdline_sigma_events(active_procs) + _build_windows_sigma_events(
+        win_ev, ps4104_raw, wfp_raw_events
+    )
+    _apply_sigma_rules(config, sigma_events, findings, meta)
 
     return findings, " + ".join(tools), meta
 
@@ -2049,7 +2201,8 @@ def _check_macos_runtime(config: dict) -> tuple[list[Finding], str, dict]:
             meta["running_third_party_procs"] = third_party_procs
             meta["unsigned_procs_count"] = unsigned_mac
 
-    _audit_active_cmdlines(findings, meta)
+    active_procs = _audit_active_cmdlines(findings, meta) or []
+    _apply_sigma_rules(config, _build_cmdline_sigma_events(active_procs), findings, meta)
 
     return findings, " + ".join(tools) or "macos-proc", meta
 
