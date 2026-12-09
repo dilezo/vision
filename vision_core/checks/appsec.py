@@ -14,6 +14,17 @@ def _safe_id(path_str: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "_", path_str).strip("_")[:48] or "repo"
 
 
+def _rel_display_path(raw_file: str, project_root: Path) -> str:
+    """Format an affected file path relative to project_root cleanly when possible."""
+    txt = str(raw_file or "").strip()
+    if not txt:
+        return "?"
+    try:
+        return str(Path(txt).resolve().relative_to(project_root.resolve()))
+    except (OSError, ValueError):
+        return txt
+
+
 def _run_sca(path: Path, safe_p: str) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
     if which("osv-scanner"):
@@ -22,19 +33,27 @@ def _run_sca(path: Path, safe_p: str) -> tuple[list[Finding], str]:
             try:
                 data = json.loads(res.stdout)
                 results = data.get("results", []) if isinstance(data, dict) else []
-                vuln_ids: list[str] = []
+                vuln_items: list[str] = []
+                total_vulns = 0
                 for r in results:
+                    src_info = r.get("source") if isinstance(r.get("source"), dict) else {}
+                    src_file = _rel_display_path(str(src_info.get("path") or ""), path)
                     for pkg in r.get("packages", []):
+                        pkg_info = pkg.get("package") if isinstance(pkg.get("package"), dict) else {}
+                        pkg_name = str(pkg_info.get("name") or "").strip()
                         for v in pkg.get("vulnerabilities", []):
-                            vuln_ids.append(str(v.get("id", "?")))
-                if vuln_ids:
+                            total_vulns += 1
+                            vid = str(v.get("id", "?"))
+                            pkg_tag = f" {pkg_name}" if pkg_name else ""
+                            vuln_items.append(f"{src_file} ({vid}{pkg_tag})")
+                if total_vulns:
                     findings.append(
                         Finding(
                             id=f"appsec:sca:{safe_p}",
                             category="appsec",
                             severity=Severity.HIGH,
-                            title=f"SCA ({path.name}): {len(vuln_ids)} vulnerable dependency issue(s)",
-                            detail=f"Examples: {', '.join(vuln_ids[:6])}",
+                            title=f"SCA ({path.name}): {total_vulns} vulnerable dependency issue(s)",
+                            detail=f"Project: {path}\nAffected: {', '.join(vuln_items[:6])}",
                             remediation="Update vulnerable dependencies in your lockfile using osv-scanner output.",
                             source="osv-scanner",
                         )
@@ -51,21 +70,24 @@ def _run_sca(path: Path, safe_p: str) -> tuple[list[Finding], str]:
         if res.returncode == 0 and res.stdout.strip():
             try:
                 data = json.loads(res.stdout)
-                vulns = [
-                    v
-                    for r in (data.get("Results", []) if isinstance(data, dict) else [])
-                    for v in (r.get("Vulnerabilities") or [])
-                ]
-                if vulns:
-                    sev = Severity.CRITICAL if any(v.get("Severity") == "CRITICAL" for v in vulns) else Severity.HIGH
-                    preview = ", ".join(f"{v.get('VulnerabilityID')} ({v.get('PkgName')})" for v in vulns[:5])
+                entries: list[tuple[dict, str]] = []
+                for r in (data.get("Results", []) if isinstance(data, dict) else []):
+                    tgt = str(r.get("Target") or "?")
+                    for v in (r.get("Vulnerabilities") or []):
+                        entries.append((v, tgt))
+                if entries:
+                    sev = Severity.CRITICAL if any(v.get("Severity") == "CRITICAL" for v, _ in entries) else Severity.HIGH
+                    preview = ", ".join(
+                        f"{tgt}: {v.get('VulnerabilityID')} ({v.get('PkgName')} -> {v.get('FixedVersion', '?')})"
+                        for v, tgt in entries[:5]
+                    )
                     findings.append(
                         Finding(
                             id=f"appsec:sca:{safe_p}",
                             category="appsec",
                             severity=sev,
-                            title=f"SCA ({path.name}): {len(vulns)} fixable HIGH/CRITICAL dependency CVE(s)",
-                            detail=f"Examples: {preview}",
+                            title=f"SCA ({path.name}): {len(entries)} fixable HIGH/CRITICAL dependency CVE(s)",
+                            detail=f"Project: {path}\nAffected: {preview}",
                             remediation="Upgrade affected packages to their fixed versions and regenerate lockfiles.",
                             source="trivy fs",
                         )
@@ -110,14 +132,20 @@ def _run_secrets(path: Path, safe_p: str) -> tuple[list[Finding], str]:
         try:
             leaks = json.loads(res.stdout)
             if isinstance(leaks, list) and leaks:
-                rules = ", ".join(sorted({str(x.get("RuleID", "?")) for x in leaks[:6]}))
+                locs: list[str] = []
+                for x in leaks[:6]:
+                    fpath = _rel_display_path(str(x.get("File") or "?"), path)
+                    line = x.get("StartLine")
+                    rule_id = str(x.get("RuleID", "?"))
+                    loc = f"{fpath}:{line}" if line else fpath
+                    locs.append(f"{loc} ({rule_id})")
                 findings.append(
                     Finding(
                         id=f"appsec:secrets:{safe_p}",
                         category="appsec",
                         severity=Severity.CRITICAL,
                         title=f"Secrets ({path.name}): {len(leaks)} potential secret leak(s) detected",
-                        detail=f"Rules matched: {rules}",
+                        detail=f"Project: {path}\nLocations: {', '.join(locs)}",
                         remediation="Rotate exposed credentials immediately and remove them from local files/git history.",
                         source="gitleaks",
                     )
@@ -140,20 +168,23 @@ def _run_iac(path: Path, safe_p: str) -> tuple[list[Finding], str]:
         if res.returncode == 0 and res.stdout.strip():
             try:
                 data = json.loads(res.stdout)
-                misconfs = [
-                    m
-                    for r in (data.get("Results", []) if isinstance(data, dict) else [])
-                    for m in (r.get("Misconfigurations") or [])
-                ]
+                misconfs: list[tuple[dict, str]] = []
+                for r in (data.get("Results", []) if isinstance(data, dict) else []):
+                    tgt = str(r.get("Target") or "?")
+                    for m in (r.get("Misconfigurations") or []):
+                        misconfs.append((m, tgt))
                 if misconfs:
-                    preview = ", ".join(str(m.get("ID", m.get("Title", "?"))) for m in misconfs[:5])
+                    preview = ", ".join(
+                        f"{tgt} ({m.get('ID', m.get('Title', '?'))})"
+                        for m, tgt in misconfs[:5]
+                    )
                     findings.append(
                         Finding(
                             id=f"appsec:iac:{safe_p}",
                             category="appsec",
                             severity=Severity.HIGH,
                             title=f"IaC ({path.name}): {len(misconfs)} HIGH/CRITICAL misconfiguration(s)",
-                            detail=f"Examples: {preview}",
+                            detail=f"Project: {path}\nLocations: {preview}",
                             remediation="Fix Dockerfile/Compose security settings flagged by trivy config.",
                             source="trivy config",
                         )
@@ -163,8 +194,9 @@ def _run_iac(path: Path, safe_p: str) -> tuple[list[Finding], str]:
 
     if which("hadolint"):
         used.append("hadolint")
-        dockerfiles = [p for p in (path / "Dockerfile",) if p.is_file()]
+        dockerfiles = sorted({p for p in path.glob("Dockerfile*") if p.is_file()})
         total_issues = 0
+        hadolint_locs: list[str] = []
         for df in dockerfiles:
             hres = run_cmd(["hadolint", "--format", "json", str(df)], timeout=20)
             if hres.stdout.strip():
@@ -172,16 +204,24 @@ def _run_iac(path: Path, safe_p: str) -> tuple[list[Finding], str]:
                     items = json.loads(hres.stdout)
                     if isinstance(items, list):
                         total_issues += len(items)
+                        for it in items:
+                            if len(hadolint_locs) < 6 and isinstance(it, dict):
+                                fname = _rel_display_path(str(it.get("file") or df.name), path)
+                                line = it.get("line")
+                                code = str(it.get("code") or "?")
+                                loc = f"{fname}:{line}" if line else fname
+                                hadolint_locs.append(f"{loc} ({code})")
                 except json.JSONDecodeError:
                     pass
         if total_issues > 0:
+            loc_txt = f"Locations: {', '.join(hadolint_locs)}" if hadolint_locs else "Run hadolint Dockerfile to inspect rule details."
             findings.append(
                 Finding(
                     id=f"appsec:hadolint:{safe_p}",
                     category="appsec",
                     severity=Severity.MEDIUM,
                     title=f"Hadolint ({path.name}): {total_issues} Dockerfile issue(s)",
-                    detail="Run hadolint Dockerfile to inspect rule details.",
+                    detail=f"Project: {path}\n{loc_txt}",
                     remediation="Follow Dockerfile best practices (non-root USER, pinned versions).",
                     source="hadolint",
                 )
@@ -226,14 +266,20 @@ def _run_sast(path: Path, safe_p: str) -> tuple[list[Finding], str]:
             if results:
                 has_err = any((r.get("extra", {}) or {}).get("severity") == "ERROR" for r in results)
                 sev = Severity.HIGH if has_err else Severity.MEDIUM
-                rules = ", ".join(sorted({str(r.get("check_id", "?")) for r in results[:5]}))
+                locs: list[str] = []
+                for r in results[:5]:
+                    fpath = _rel_display_path(str(r.get("path") or "?"), path)
+                    line = (r.get("start") or {}).get("line") if isinstance(r.get("start"), dict) else None
+                    cid = str(r.get("check_id", "?"))
+                    loc = f"{fpath}:{line}" if line else fpath
+                    locs.append(f"{loc} ({cid})")
                 findings.append(
                     Finding(
                         id=f"appsec:sast:{safe_p}",
                         category="appsec",
                         severity=sev,
                         title=f"SAST ({path.name}): {len(results)} Semgrep finding(s)",
-                        detail=f"Rules: {rules}",
+                        detail=f"Project: {path}\nLocations: {', '.join(locs)}",
                         remediation="Review Semgrep SAST findings in the repository and patch vulnerable code patterns.",
                         source="semgrep",
                     )
@@ -315,6 +361,7 @@ def run_check(config: dict) -> CheckResult:
         findings=findings,
         metadata={
             "paths_count": len(valid_paths),
+            "audited_paths": [str(p) for p in valid_paths],
             "sast_enabled": enable_sast,
             "tools_status": tools_status,
         },

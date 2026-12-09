@@ -95,7 +95,12 @@ def _load_or_fetch_cisa_kev(cache_path: Path) -> tuple[dict | None, str | None]:
         return None, str(exc)
 
 
-def _parse_trivy_results(raw_json: str, target_label: str) -> list[Finding]:
+def _parse_trivy_results(
+    raw_json: str,
+    target_label: str,
+    containers: list[str] | None = None,
+    compose_dirs: list[str] | None = None,
+) -> list[Finding]:
     findings: list[Finding] = []
     if not raw_json.strip():
         return findings
@@ -106,7 +111,7 @@ def _parse_trivy_results(raw_json: str, target_label: str) -> list[Finding]:
 
     results = data.get("Results", []) if isinstance(data, dict) else []
     for res in results:
-        target = res.get("Target", target_label)
+        target = str(res.get("Target") or target_label)
         vulns = res.get("Vulnerabilities") or []
         if not vulns:
             continue
@@ -120,28 +125,90 @@ def _parse_trivy_results(raw_json: str, target_label: str) -> list[Finding]:
             f"{v.get('VulnerabilityID')} ({v.get('PkgName')} -> {v.get('FixedVersion', '?')})"
             for v in vulns[:4]
         )
-        safe_target = target.replace("/", "_").replace(":", "_").replace(" ", "_")
+        full_key = f"{target_label}::{target}" if target != target_label else target
+        safe_target = (
+            full_key.replace("/", "_")
+            .replace("\\", "_")
+            .replace(":", "_")
+            .replace(" ", "_")
+        )
+        title_target = f"{target_label} ({target})" if target != target_label else target
+        if target_label.startswith("rootfs:"):
+            loc_line = f"Target: {target_label} | Component: {target}"
+            remed = (
+                "Update affected OS packages via your package manager "
+                "(e.g. sudo apt update && sudo apt upgrade) and reboot if kernel/core libraries were updated."
+            )
+        else:
+            cont_txt = ", ".join(containers) if containers else "none"
+            loc_line = f"Image: {target_label} | Container(s): {cont_txt} | Component: {target}"
+            if compose_dirs:
+                loc_line += f" | Compose: {compose_dirs[0]}"
+                remed = (
+                    f"Check for newer upstream versions/tags of '{target_label}', then in '{compose_dirs[0]}' "
+                    "run: docker compose pull && docker compose up -d "
+                    "(or 'docker compose build --pull --no-cache && docker compose up -d' for custom images)."
+                )
+            else:
+                remed = (
+                    f"Check for newer upstream versions/tags of '{target_label}', then run: "
+                    f"docker pull {target_label} (or 'docker compose pull && docker compose up -d' if managed by Compose) "
+                    "and recreate container(s)."
+                )
         findings.append(
             Finding(
                 id=f"cve:trivy:{safe_target}",
                 category="cve",
                 severity=sev,
-                title=f"{target}: {crit} CRITICAL, {high} HIGH fixable CVE(s)",
-                detail=f"Examples: {top_cves}",
-                remediation="Update affected packages/images and rebuild/restart containers.",
+                title=f"{title_target}: {crit} CRITICAL, {high} HIGH fixable CVE(s)",
+                detail=f"{loc_line}\nExamples: {top_cves}",
+                remediation=remed,
                 source="trivy",
             )
         )
     return findings
 
 
-def _list_docker_images() -> list[str]:
+def _list_docker_image_info() -> dict[str, dict[str, list[str]]]:
     if not which("docker"):
-        return []
-    res = run_cmd(["docker", "ps", "--format", "{{.Image}}"], timeout=10)
+        return {}
+    res = run_cmd(
+        ["docker", "ps", "--format", '{{.Image}}\t{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}'],
+        timeout=10,
+    )
     if res.returncode != 0:
-        return []
-    return sorted({line.strip() for line in res.stdout.splitlines() if line.strip()})
+        return {}
+    mapping: dict[str, dict[str, list[str]]] = {}
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            continue
+        if "\t" in line:
+            parts = line.split("\t")
+            image = parts[0].strip()
+            name = parts[1].strip() if len(parts) > 1 else ""
+            cdir = parts[2].strip() if len(parts) > 2 else ""
+        else:
+            parts = line.split(None, 1)
+            image, name, cdir = parts[0].strip(), (parts[1].strip() if len(parts) > 1 else ""), ""
+        if not image:
+            continue
+        entry = mapping.setdefault(image, {"containers": [], "compose_dirs": []})
+        if name and name not in entry["containers"]:
+            entry["containers"].append(name)
+        if cdir and cdir not in entry["compose_dirs"]:
+            entry["compose_dirs"].append(cdir)
+    for info in mapping.values():
+        info["containers"].sort()
+        info["compose_dirs"].sort()
+    return dict(sorted(mapping.items()))
+
+
+def _list_docker_image_containers() -> dict[str, list[str]]:
+    return {img: info["containers"] for img, info in _list_docker_image_info().items()}
+
+
+def _list_docker_images() -> list[str]:
+    return sorted(_list_docker_image_info().keys())
 
 
 def run_check(config: dict) -> CheckResult:
@@ -184,9 +251,12 @@ def run_check(config: dict) -> CheckResult:
     findings: list[Finding] = []
     scanned_targets: list[str] = []
     detected_cves: set[str] = set()
+    cve_sources: dict[str, set[str]] = {}
 
     if scan_images:
-        for image in _list_docker_images():
+        for image, info in _list_docker_image_info().items():
+            containers = info["containers"]
+            compose_dirs = info["compose_dirs"]
             args = ["trivy", "image", "--quiet", "--format", "json", "--severity", severities]
             if ignore_unfixed:
                 args.append("--ignore-unfixed")
@@ -194,8 +264,14 @@ def run_check(config: dict) -> CheckResult:
             res = run_cmd(args, timeout=120)
             scanned_targets.append(image)
             if res.returncode == 0:
-                findings.extend(_parse_trivy_results(res.stdout, image))
-                detected_cves.update(_extract_trivy_cves(res.stdout))
+                findings.extend(
+                    _parse_trivy_results(res.stdout, image, containers=containers, compose_dirs=compose_dirs)
+                )
+                img_cves = _extract_trivy_cves(res.stdout)
+                detected_cves.update(img_cves)
+                src_label = f"{image} ({', '.join(containers)})" if containers else image
+                for cid in img_cves:
+                    cve_sources.setdefault(cid, set()).add(src_label)
 
     if scan_rootfs and sys.platform.startswith("linux"):
         args = ["trivy", "rootfs", "--quiet", "--format", "json", "--severity", severities]
@@ -206,7 +282,10 @@ def run_check(config: dict) -> CheckResult:
         scanned_targets.append("rootfs:/")
         if res.returncode == 0:
             findings.extend(_parse_trivy_results(res.stdout, "rootfs:/"))
-            detected_cves.update(_extract_trivy_cves(res.stdout))
+            root_cves = _extract_trivy_cves(res.stdout)
+            detected_cves.update(root_cves)
+            for cid in root_cves:
+                cve_sources.setdefault(cid, set()).add("rootfs:/")
 
     if not scanned_targets:
         return CheckResult(
@@ -245,13 +324,17 @@ def run_check(config: dict) -> CheckResult:
         else:
             kev_hits = _correlate_cisa_kev(sorted(detected_cves), kev_payload)
             if kev_hits:
+                kev_desc = []
+                for cid in kev_hits:
+                    srcs = sorted(cve_sources.get(cid, set()))
+                    kev_desc.append(f"{cid} [{'; '.join(srcs[:3])}]" if srcs else cid)
                 findings.append(
                     Finding(
                         id="cve:cisa-kev-exploited",
                         category="cve",
                         severity=Severity.CRITICAL,
                         title=f"{len(kev_hits)} actively exploited CVE(s) found in CISA KEV catalog",
-                        detail=f"Matched CISA KEV CVEs: {', '.join(kev_hits)}",
+                        detail=f"Matched CISA KEV CVEs: {', '.join(kev_desc)}",
                         remediation="Prioritize immediate patching or mitigation for CISA Known Exploited Vulnerabilities.",
                         source="cisa-kev",
                     )
