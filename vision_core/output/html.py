@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from vision_core.checks import MODULE_DESCRIPTIONS
+from vision_core.installer import get_install_guidance
 from vision_core.models import CheckResult, Finding, Report, Severity
 
 _SEV_COLORS = {
@@ -65,6 +66,20 @@ def _render_finding_card(f: Finding, extra_class: str) -> str:
         if f.remediation
         else ""
     )
+    install_html = ""
+    if f.severity == Severity.NOT_INSTALLED:
+        guide = get_install_guidance(f)
+        if guide:
+            i_parts: list[str] = []
+            if guide.get("install_cmd_str"):
+                i_parts.append(f"<div><strong>Install command:</strong> <code>{html.escape(guide['install_cmd_str'])}</code></div>")
+            if guide.get("official_url"):
+                url = html.escape(guide["official_url"])
+                i_parts.append(f"<div><strong>Official guide:</strong> <a href='{url}' target='_blank' rel='noopener noreferrer'>{url}</a></div>")
+            if guide.get("note"):
+                i_parts.append(f"<div class='muted'>{html.escape(guide['note'])}</div>")
+            i_parts.append(f"<div><strong>Interactive installer:</strong> <code>{html.escape(guide['quick_cmd'])}</code></div>")
+            install_html = f"<div class='install-box'>{''.join(i_parts)}</div>"
     return (
         f"<div class='card {extra_class}' style='border-left:4px solid {fc};' "
         f"data-sev='{html.escape(f.severity)}' data-cat='{html.escape(f.category)}' data-mitre='{mitre_attr}'>"
@@ -76,6 +91,7 @@ def _render_finding_card(f: Finding, extra_class: str) -> str:
         f"</div>"
         f"{detail_html}"
         f"{rem_html}"
+        f"{install_html}"
         f"</div>"
     )
 
@@ -1293,6 +1309,9 @@ def render_html(
   .mitre-tag {{ font-size:11px; padding:2px 6px; border-radius:4px; background:#38bdf818; color:#38bdf8; border:1px solid #38bdf844; font-family:monospace; }}
   pre.detail {{ margin:8px 0; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:6px; overflow-x:auto; font-size:0.84rem; color:#c9d1d9; white-space:pre-wrap; }}
   .fix-box {{ margin-top:8px; padding:9px 12px; background:#1f6feb16; border:1px solid #2f81f744; border-radius:6px; font-size:0.88rem; color:#a5d6ff; }}
+  .install-box {{ margin-top:8px; padding:9px 12px; background:#a371f714; border:1px solid #a371f744; border-radius:6px; font-size:0.86rem; color:#d2a8ff; display:flex; flex-direction:column; gap:4px; }}
+  .install-box a {{ color:#79c0ff; text-decoration:underline; }}
+  .install-box code {{ background:var(--bg); padding:2px 6px; border-radius:4px; border:1px solid var(--border); color:var(--text); }}
 
   .vis-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
   .vis-title {{ display:flex; align-items:center; gap:8px; font-size:1rem; }}

@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from vision_core.models import Report, Severity
+from vision_core.models import Finding, Report, Severity
 
 _TRUTHY = {"1", "true", "yes"}
 
@@ -37,6 +37,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "trivy": {
         "display_name": "Trivy",
         "match_tokens": ("trivy",),
+        "official_url": "https://trivy.dev/latest/getting-started/installation/",
         "commands": {
             "windows": ["winget", "install", "--id", "AquaSecurity.Trivy", "-e"],
             "linux_apt": None,
@@ -50,6 +51,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "lynis": {
         "display_name": "Lynis",
         "match_tokens": ("lynis",),
+        "official_url": "https://cisofy.com/lynis/",
         "commands": {
             "windows": None,
             "linux_apt": ["sudo", "apt-get", "install", "-y", "lynis"],
@@ -62,6 +64,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "gitleaks": {
         "display_name": "Gitleaks",
         "match_tokens": ("gitleaks",),
+        "official_url": "https://github.com/gitleaks/gitleaks#installing",
         "commands": {
             "windows": ["winget", "install", "--id", "Gitleaks.Gitleaks", "-e"],
             "linux_apt": None,
@@ -74,6 +77,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "osv-scanner": {
         "display_name": "OSV-Scanner",
         "match_tokens": ("osv-scanner",),
+        "official_url": "https://google.github.io/osv-scanner/installation/",
         "commands": {
             "windows": ["winget", "install", "--id", "Google.OSVScanner", "-e"],
             "linux_apt": None,
@@ -86,6 +90,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "semgrep": {
         "display_name": "Semgrep",
         "match_tokens": ("semgrep",),
+        "official_url": "https://semgrep.dev/docs/getting-started/quickstart/",
         "commands": {
             "windows": ["pipx", "install", "semgrep"],
             "linux_apt": ["pipx", "install", "semgrep"],
@@ -98,6 +103,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "hadolint": {
         "display_name": "Hadolint",
         "match_tokens": ("hadolint",),
+        "official_url": "https://github.com/hadolint/hadolint#install",
         "commands": {
             "windows": ["winget", "install", "--id", "hadolint.hadolint", "-e"],
             "linux_apt": None,
@@ -110,6 +116,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "ssh-audit": {
         "display_name": "ssh-audit",
         "match_tokens": ("ssh-audit",),
+        "official_url": "https://github.com/jtesta/ssh-audit",
         "commands": {
             "windows": ["pipx", "install", "ssh-audit"],
             "linux_apt": ["sudo", "apt-get", "install", "-y", "ssh-audit"],
@@ -122,6 +129,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "smartmontools": {
         "display_name": "smartmontools",
         "match_tokens": ("smartmontools", "smartctl"),
+        "official_url": "https://www.smartmontools.org/wiki/Download",
         "commands": {
             "windows": ["winget", "install", "--id", "smartmontools.smartmontools", "-e"],
             "linux_apt": ["sudo", "apt-get", "install", "-y", "smartmontools"],
@@ -134,6 +142,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "sysmon": {
         "display_name": "Sysinternals Sysmon",
         "match_tokens": ("sysmon",),
+        "official_url": "https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon",
         "commands": {
             "windows": ["winget", "install", "--id", "Microsoft.Sysinternals.Suite", "-e"],
             "linux_apt": None,
@@ -150,6 +159,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "hardeningkitty": {
         "display_name": "HardeningKitty",
         "match_tokens": ("hardeningkitty",),
+        "official_url": "https://github.com/scipag/HardeningKitty",
         "commands": {
             "windows": [
                 "powershell",
@@ -167,6 +177,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "openscap": {
         "display_name": "OpenSCAP",
         "match_tokens": ("openscap", "oscap"),
+        "official_url": "https://www.open-scap.org/getting-started/",
         "commands": {
             "windows": None,
             "linux_apt": ["sudo", "apt-get", "install", "-y", "libopenscap8", "ssg-base", "ssg-debderived"],
@@ -179,6 +190,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "autorunsc": {
         "display_name": "Sysinternals Autoruns (autorunsc)",
         "match_tokens": ("autorunsc",),
+        "official_url": "https://learn.microsoft.com/en-us/sysinternals/downloads/autoruns",
         "commands": {
             "windows": ["winget", "install", "--id", "Microsoft.Sysinternals.Suite", "-e"],
             "linux_apt": None,
@@ -191,6 +203,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "skillspector": {
         "display_name": "SkillSpector",
         "match_tokens": ("skillspector",),
+        "official_url": "https://github.com/NVIDIA/skillspector",
         "commands": {
             "windows": ["pipx", "install", "skillspector"],
             "linux_apt": ["pipx", "install", "skillspector"],
@@ -203,6 +216,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "snyk-agent-scan": {
         "display_name": "Snyk Agent Scan",
         "match_tokens": ("snyk-agent-scan", "mcp-scan"),
+        "official_url": "https://github.com/snyk/agent-scan",
         "commands": {
             "windows": ["pipx", "install", "snyk-agent-scan"],
             "linux_apt": ["pipx", "install", "snyk-agent-scan"],
@@ -215,6 +229,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "docker": {
         "display_name": "Docker",
         "match_tokens": ("docker",),
+        "official_url": "https://docs.docker.com/get-started/get-docker/",
         "commands": {
             "windows": ["winget", "install", "--id", "Docker.DockerDesktop", "-e"],
             "linux_apt": ["sudo", "apt-get", "install", "-y", "docker.io"],
@@ -227,6 +242,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "restic": {
         "display_name": "Restic Backup CLI",
         "match_tokens": ("backups:restic", "restic cli", "restic"),
+        "official_url": "https://restic.readthedocs.io/en/latest/020_installation.html",
         "commands": {
             "windows": ["winget", "install", "--id", "restic.restic", "-e"],
             "linux_apt": ["sudo", "apt-get", "install", "-y", "restic"],
@@ -239,6 +255,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "borg": {
         "display_name": "BorgBackup CLI",
         "match_tokens": ("backups:borg", "borgbackup", "borg cli"),
+        "official_url": "https://borgbackup.readthedocs.io/en/stable/installation.html",
         "commands": {
             "windows": None,
             "linux_apt": ["sudo", "apt-get", "install", "-y", "borgbackup"],
@@ -246,6 +263,33 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
             "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "borg"],
             "linux_apk": ["sudo", "apk", "add", "borgbackup"],
             "macos": ["brew", "install", "borgbackup"],
+        },
+    },
+    "pingcastle": {
+        "display_name": "PingCastle",
+        "match_tokens": ("pingcastle",),
+        "official_url": "https://www.pingcastle.com/download/",
+        "commands": {
+            "windows": None,
+            "linux_apt": None,
+            "linux_dnf": None,
+            "linux_pacman": None,
+            "linux_apk": None,
+            "macos": None,
+        },
+        "manual_note": "Download PingCastle from the official site and place PingCastle.exe on PATH.",
+    },
+    "linux-ad-audit": {
+        "display_name": "FreeIPA / Samba AD Audit",
+        "match_tokens": ("hardening:linux:ad-audit", "ipa-healthcheck", "samba-tool"),
+        "official_url": "https://github.com/freeipa/freeipa-healthcheck",
+        "commands": {
+            "windows": None,
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "freeipa-healthcheck"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "freeipa-healthcheck"],
+            "linux_pacman": None,
+            "linux_apk": None,
+            "macos": None,
         },
     },
 }
@@ -291,6 +335,33 @@ def _format_cmd(cmd: list[str]) -> str:
         else:
             parts.append("'" + arg.replace("'", "'\"'\"'") + "'")
     return " ".join(parts)
+
+
+def get_install_guidance(finding: Finding, pkg_mgr: str | None = None) -> dict | None:
+    """Return OS-aware install command, official docs URL, and quick CLI hint for a NOT INSTALLED finding."""
+    if finding.severity != Severity.NOT_INSTALLED:
+        return None
+    mgr = pkg_mgr or detect_os_pkg_manager()
+    haystack = f"{finding.id} {finding.title}".lower()
+    py_exe = "python" if os.name == "nt" else "python3"
+    quick_cmd = f"{py_exe} vision.py --install-missing"
+
+    for tool_key, entry in TOOL_INSTALL_CATALOG.items():
+        tokens = entry.get("match_tokens", ())
+        if any(tok.lower() in haystack for tok in tokens):
+            cmd = _resolve_install_cmd(entry, mgr)
+            cmd_str = _format_cmd(cmd) if cmd else ""
+            note = entry.get("note", "") if cmd is not None else (entry.get("manual_note") or entry.get("note", ""))
+            return {
+                "tool": tool_key,
+                "display_name": entry["display_name"],
+                "install_cmd_str": cmd_str,
+                "official_url": entry.get("official_url", ""),
+                "note": note,
+                "quick_cmd": quick_cmd,
+                "pkg_mgr": mgr,
+            }
+    return None
 
 
 def detect_missing_tools(report: Report) -> list[dict]:

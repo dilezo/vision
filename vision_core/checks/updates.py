@@ -207,22 +207,92 @@ def _check_windows_updates(cfg: dict) -> tuple[list[Finding], str, bool, dict]:
     return findings, " + ".join(tools) or "none", bool(tools), meta
 
 
-def _check_linux_reboot() -> tuple[bool, str]:
-    flag = Path("/var/run/reboot-required")
-    if not flag.exists():
+def _parse_kernel_ver_tuple(ver_str: str) -> tuple[tuple[int, ...], str]:
+    """Extract numeric version tuple and flavor suffix (e.g. '-generic') from kernel release."""
+    m = re.match(r"^(\d+(?:\.\d+)*(?:-\d+)?)(.*)$", ver_str.strip())
+    if not m:
+        return (), ""
+    nums = tuple(int(tok) for tok in re.findall(r"\d+", m.group(1)))
+    return nums, m.group(2).strip().lower()
+
+
+def _check_linux_kernel_mismatch(running_release: str, boot_files: list[str]) -> tuple[bool, str]:
+    """Detect whether /boot holds a newer installed kernel than the currently running kernel."""
+    run_nums, run_flavor = _parse_kernel_ver_tuple(running_release)
+    if not run_nums:
         return False, ""
-    pkgs_file = Path("/var/run/reboot-required.pkgs")
-    detail = "File /var/run/reboot-required is present."
-    if pkgs_file.is_file():
-        try:
-            pkgs = [line.strip() for line in pkgs_file.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
-            if pkgs:
-                preview = ", ".join(pkgs[:10])
-                suffix = f" (+{len(pkgs) - 10})" if len(pkgs) > 10 else ""
-                detail = f"Triggering packages: {preview}{suffix}"
-        except OSError:
-            pass
-    return True, detail
+
+    candidates: list[tuple[tuple[int, ...], str]] = []
+    for raw_name in boot_files:
+        base = os.path.basename(raw_name.strip())
+        if not base.startswith("vmlinuz-"):
+            continue
+        kver = base[len("vmlinuz-"):]
+        nums, flavor = _parse_kernel_ver_tuple(kver)
+        if not nums:
+            continue
+        if run_flavor and flavor and flavor != run_flavor:
+            continue
+        candidates.append((nums, kver))
+
+    if not candidates:
+        return False, ""
+    latest_nums, latest_ver = max(candidates, key=lambda x: x[0])
+    if latest_nums > run_nums:
+        return True, f"Running kernel {running_release} is older than installed kernel {latest_ver} in /boot."
+    return False, ""
+
+
+def _check_linux_reboot() -> tuple[bool, str]:
+    for flag_str, pkgs_str in [
+        ("/run/reboot-required", "/run/reboot-required.pkgs"),
+        ("/var/run/reboot-required", "/var/run/reboot-required.pkgs"),
+    ]:
+        if os.path.lexists(flag_str) or Path(flag_str).exists():
+            pkgs_file = Path(pkgs_str)
+            detail = f"File {flag_str} is present."
+            if pkgs_file.is_file():
+                try:
+                    pkgs = [
+                        line.strip()
+                        for line in pkgs_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if line.strip()
+                    ]
+                    if pkgs:
+                        preview = ", ".join(pkgs[:10])
+                        suffix = f" (+{len(pkgs) - 10})" if len(pkgs) > 10 else ""
+                        detail = f"Triggering packages: {preview}{suffix}"
+                except OSError:
+                    pass
+            else:
+                try:
+                    txt = Path(flag_str).read_text(encoding="utf-8", errors="replace").strip()
+                    if txt:
+                        detail = txt.splitlines()[0][:140]
+                except OSError:
+                    pass
+            return True, detail
+
+    # Fallback: check if a newer kernel exists in /boot than currently running (catches systems
+    # without update-notifier-common or after /run/reboot-required is absent/stale).
+    try:
+        running = os.uname().release
+        boot_dir = Path("/boot")
+        if boot_dir.is_dir():
+            boot_names = [p.name for p in boot_dir.iterdir() if p.name.startswith("vmlinuz-")]
+            mismatch, reason = _check_linux_kernel_mismatch(running, boot_names)
+            if mismatch:
+                return True, reason
+    except (OSError, AttributeError):
+        pass
+
+    # RHEL / Fedora fallback
+    if which("needs-restarting"):
+        nres = run_cmd(["needs-restarting", "-r"], timeout=6)
+        if not nres.not_found and nres.returncode == 1:
+            return True, "needs-restarting -r reported core libraries/kernel updated; reboot required."
+
+    return False, ""
 
 
 def _split_pending_file_ops(val) -> tuple[int, int]:

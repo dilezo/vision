@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 from vision_core.checks import MODULE_DESCRIPTIONS
+from vision_core.installer import get_install_guidance
 from vision_core.models import Report, Severity
 
 ANSI = {
@@ -112,6 +113,16 @@ def render_console(
                     lines.append(f"             Detail : {dline}")
             if f.remediation:
                 lines.append(f"             Action : {f.remediation}")
+            if f.severity == Severity.NOT_INSTALLED:
+                guide = get_install_guidance(f)
+                if guide:
+                    if guide.get("install_cmd_str"):
+                        lines.append(f"             Install: {guide['install_cmd_str']}")
+                    if guide.get("official_url"):
+                        lines.append(f"             Docs   : {guide['official_url']}")
+                    if guide.get("note"):
+                        lines.append(f"             Note   : {guide['note']}")
+                    lines.append(f"             Easy   : {guide['quick_cmd']}")
     else:
         lines.append("")
         lines.append(_c("  No anomalies detected.", Severity.OK, color))
