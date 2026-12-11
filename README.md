@@ -1,6 +1,14 @@
-# Vision — Lightweight Security & Exposure Supervision (Linux, Windows & macOS)
+# Vision — Zero-Dependency, Local-First Security Posture & Exposure Supervision (Linux, Windows & macOS)
 
-**Vision** (`v0.4.0`) is a **100% local-first** security posture and exposure aggregator for **Linux**, **Windows**, and **macOS** servers and workstations — built purely on the Python 3 standard library (**zero pip dependencies**, **zero exposed network ports**, **zero unsolicited outbound traffic**).
+**Vision** (`v0.4.0`) gives system administrators, developers, and security auditors instant, agentless visibility into a machine's security posture across **Linux**, **Windows**, and **macOS** servers and workstations.
+
+Built purely on the **Python 3 standard library** (**zero pip dependencies**, **no resident daemon**, **zero exposed network ports**, **zero unsolicited outbound traffic**), Vision runs **15 read-only supervision modules**—covering Zero-Trust inbound/outbound network & firewall posture, OS/boot hardening, post-quantum crypto, persistence, 24h critical events & offline Sigma rules, backups, Docker, browsers, and local AI/MCP configs—and turns raw system signals into a **self-contained static HTML dashboard**, a concise **CLI summary**, and deterministic **`--diff` drift tracking** with copy-paste remediation commands in seconds.
+
+### Demo & Static HTML Dashboard
+
+![Vision Live Demo](docs/demo.gif)
+
+![Vision Static HTML Dashboard](docs/dashboard.png)
 
 ## Quick Start (Cross-OS, Zero Python Packaging Deps)
 
@@ -132,3 +140,4 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - [Standard OS Services & Inspection Methods](docs/STANDARD_SERVICES.md)
 - [Roadmap: Implemented in v0.4.0 & Future Releases](docs/ROADMAP.md)
 - [Security Landscape, Frameworks (MITRE / Kill Chain) & Coverage Gap Analysis](docs/SECURITY_LANDSCAPE.md)
+- [SME / SMB Security Audit Guide (Complementary Visibility Checklist)](docs/SMB_AUDIT_GUIDE.md)
