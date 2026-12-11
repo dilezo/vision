@@ -13,48 +13,184 @@ from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
 
 
+def _parse_apt_kept_back(stdout: str) -> list[str]:
+    """Extract kept-back package names from `apt-get -s upgrade` output (EN & FR)."""
+    kept: list[str] = []
+    in_kept = False
+    for line in stdout.splitlines():
+        low = line.strip().lower()
+        if (
+            "packages have been kept back" in low
+            or "paquets suivants ont été conservés" in low
+            or "paquets suivants ont ete conserves" in low
+        ):
+            in_kept = True
+            continue
+        if in_kept:
+            if line.startswith((" ", "\t")) and line.strip():
+                for tok in line.strip().split():
+                    if tok and tok not in kept:
+                        kept.append(tok)
+            else:
+                in_kept = False
+    return kept
+
+
+def _parse_fwupdmgr_updates(stdout: str) -> list[dict[str, str]]:
+    """Parse pending device firmware updates from `fwupdmgr get-updates` (JSON or text)."""
+    raw = (stdout or "").strip()
+    if not raw:
+        return []
+
+    updates: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            devices = data.get("Devices") or []
+            if isinstance(devices, list):
+                for dev in devices:
+                    if not isinstance(dev, dict):
+                        continue
+                    dname = str(dev.get("Name") or dev.get("DeviceId") or "Device").strip()
+                    current = str(dev.get("Version") or "").strip()
+                    releases = dev.get("Releases") or []
+                    if not isinstance(releases, list) or not releases:
+                        continue
+                    latest_rel = releases[0] if isinstance(releases[0], dict) else {}
+                    new_ver = str(latest_rel.get("Version") or "").strip()
+                    if not new_ver:
+                        continue
+                    key = (dname, new_ver)
+                    if key not in seen:
+                        seen.add(key)
+                        updates.append({"device": dname, "current": current or "?", "new_version": new_ver})
+            return updates[:15]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    current_dev = ""
+    current_ver = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m_dev = re.match(r"^(?:├─|└─|│\s*)*([A-Za-z0-9][^\n:]{2,60}):\s*$", stripped)
+        if m_dev and "version" not in stripped.lower():
+            current_dev = m_dev.group(1).strip()
+            current_ver = ""
+            continue
+        if not line[0].isspace() and not stripped.endswith(":") and "has firmware update" not in stripped.lower():
+            if len(stripped) < 70 and ":" not in stripped:
+                current_dev = stripped
+                current_ver = ""
+        m_cur = re.search(r"Current version:\s*(\S+)", stripped, re.IGNORECASE)
+        if m_cur:
+            current_ver = m_cur.group(1).strip()
+        m_new = re.search(r"(?:New version|Upgrade version):\s*(\S+)", stripped, re.IGNORECASE)
+        if m_new:
+            new_ver = m_new.group(1).strip()
+            dname = current_dev or "Firmware device"
+            key = (dname, new_ver)
+            if key not in seen:
+                seen.add(key)
+                updates.append({"device": dname, "current": current_ver or "?", "new_version": new_ver})
+    return updates[:15]
+
+
+def _check_linux_firmware_updates(findings: list[Finding], meta: dict) -> bool:
+    """Query cached LVFS firmware updates via fwupdmgr (zero unsolicited network calls)."""
+    if not which("fwupdmgr"):
+        return False
+    res = run_cmd(["fwupdmgr", "get-updates", "--no-unreported-check", "--json"], timeout=10)
+    if res.not_found or res.timed_out:
+        return False
+    out = res.stdout or ""
+    if res.returncode not in {0, 2} or not out.strip().startswith("{"):
+        res_txt = run_cmd(["fwupdmgr", "get-updates", "--no-unreported-check"], timeout=10)
+        if res_txt.not_found or res_txt.timed_out:
+            return False
+        out = res_txt.stdout or ""
+    fw_ups = _parse_fwupdmgr_updates(out)
+    meta["firmware_updates_count"] = len(fw_ups)
+    if fw_ups:
+        preview = ", ".join(f"{u['device']} ({u['current']} -> {u['new_version']})" for u in fw_ups[:6])
+        findings.append(
+            Finding(
+                id="updates:linux:firmware",
+                category="updates",
+                severity=Severity.MEDIUM,
+                title=f"{len(fw_ups)} device firmware update(s) available (fwupdmgr)",
+                detail=preview,
+                remediation="Inspect with 'fwupdmgr get-updates' and apply via: sudo fwupdmgr update",
+                source="fwupdmgr",
+            )
+        )
+    return True
+
+
 def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
     findings: list[Finding] = []
     meta: dict = {}
+    tools_used: list[str] = []
+    pkg_checked = False
 
     if which("apt-get"):
         res = run_cmd(["apt-get", "-s", "upgrade"], timeout=25)
-        if res.returncode != 0 and res.not_found:
-            return findings, "apt-get", False, meta
-        inst_lines = [line for line in res.stdout.splitlines() if line.startswith("Inst ")]
-        sec_lines = [line for line in inst_lines if "security" in line.lower()]
-        meta["pending_total"] = len(inst_lines)
-        meta["pending_security"] = len(sec_lines)
-        if sec_lines:
-            pkgs = ", ".join(line.split()[1] for line in sec_lines[:8] if len(line.split()) > 1)
-            findings.append(
-                Finding(
-                    id="updates:apt:security",
-                    category="updates",
-                    severity=Severity.HIGH,
-                    title=f"{len(sec_lines)} pending apt security update(s)",
-                    detail=f"Examples: {pkgs}",
-                    remediation="Run: sudo apt update && sudo apt upgrade",
-                    source="apt-get -s upgrade",
+        if not (res.returncode != 0 and res.not_found):
+            pkg_checked = True
+            tools_used.append("apt-get -s upgrade")
+            inst_lines = [line for line in res.stdout.splitlines() if line.startswith("Inst ")]
+            sec_lines = [line for line in inst_lines if "security" in line.lower()]
+            kept = _parse_apt_kept_back(res.stdout)
+            meta["pending_total"] = len(inst_lines)
+            meta["pending_security"] = len(sec_lines)
+            if kept:
+                meta["apt_kept_back"] = kept
+            if sec_lines:
+                pkgs = ", ".join(line.split()[1] for line in sec_lines[:8] if len(line.split()) > 1)
+                findings.append(
+                    Finding(
+                        id="updates:apt:security",
+                        category="updates",
+                        severity=Severity.HIGH,
+                        title=f"{len(sec_lines)} pending apt security update(s)",
+                        detail=f"Examples: {pkgs}",
+                        remediation="Run: sudo apt update && sudo apt upgrade",
+                        source="apt-get -s upgrade",
+                    )
                 )
-            )
-        elif inst_lines:
-            pkgs = ", ".join(line.split()[1] for line in inst_lines[:8] if len(line.split()) > 1)
-            findings.append(
-                Finding(
-                    id="updates:apt:general",
-                    category="updates",
-                    severity=Severity.LOW,
-                    title=f"{len(inst_lines)} apt package(s) pending upgrade",
-                    detail=f"Examples: {pkgs}",
-                    remediation="Schedule: sudo apt update && sudo apt upgrade",
-                    source="apt-get -s upgrade",
+            elif inst_lines:
+                pkgs = ", ".join(line.split()[1] for line in inst_lines[:8] if len(line.split()) > 1)
+                findings.append(
+                    Finding(
+                        id="updates:apt:general",
+                        category="updates",
+                        severity=Severity.LOW,
+                        title=f"{len(inst_lines)} apt package(s) pending upgrade",
+                        detail=f"Examples: {pkgs}",
+                        remediation="Schedule: sudo apt update && sudo apt upgrade",
+                        source="apt-get -s upgrade",
+                    )
                 )
-            )
-        return findings, "apt-get -s upgrade", True, meta
+            if kept:
+                findings.append(
+                    Finding(
+                        id="updates:apt:kept-back",
+                        category="updates",
+                        severity=Severity.LOW,
+                        title=f"{len(kept)} apt package(s) kept back (may include kernel/security upgrades)",
+                        detail=", ".join(kept[:12]),
+                        remediation="Inspect with 'apt list --upgradable' and apply via: sudo apt full-upgrade",
+                        source="apt-get -s upgrade",
+                    )
+                )
 
-    if which("dnf"):
+    elif which("dnf"):
         res = run_cmd(["dnf", "-q", "check-update"], timeout=30)
+        pkg_checked = True
+        tools_used.append("dnf check-update")
         # dnf check-update exits 100 when updates are available
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip() and not ln.startswith("Last metadata")]
         meta["pending_total"] = len(lines)
@@ -70,10 +206,11 @@ def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
                     source="dnf check-update",
                 )
             )
-        return findings, "dnf check-update", True, meta
 
-    if which("apk"):
+    elif which("apk"):
         res = run_cmd(["apk", "version", "-l", "<"], timeout=20)
+        pkg_checked = True
+        tools_used.append("apk version")
         lines = [ln.strip() for ln in res.stdout.splitlines() if "<" in ln]
         meta["pending_total"] = len(lines)
         if lines:
@@ -88,9 +225,32 @@ def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
                     source="apk version",
                 )
             )
-        return findings, "apk version", True, meta
 
-    return findings, "none", False, meta
+    elif which("pacman"):
+        res = run_cmd(["pacman", "-Qu"], timeout=15)
+        if not res.not_found and not res.timed_out:
+            pkg_checked = True
+            tools_used.append("pacman -Qu")
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            meta["pending_total"] = len(lines)
+            if lines:
+                findings.append(
+                    Finding(
+                        id="updates:pacman:pending",
+                        category="updates",
+                        severity=Severity.MEDIUM,
+                        title=f"{len(lines)} pacman package(s) pending upgrade",
+                        detail="\n".join(lines[:10]),
+                        remediation="Run: sudo pacman -Syu",
+                        source="pacman -Qu",
+                    )
+                )
+
+    if _check_linux_firmware_updates(findings, meta):
+        tools_used.append("fwupdmgr")
+        pkg_checked = True
+
+    return findings, " + ".join(tools_used) or "none", pkg_checked, meta
 
 
 _WINGET_EXPLICIT_TAG = " [explicit]"

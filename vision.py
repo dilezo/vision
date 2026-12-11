@@ -19,10 +19,15 @@ from vision_core.checks import CHECK_REGISTRY
 from vision_core.config import load_config
 from vision_core.diff import compute_diff, save_state
 from vision_core.history import append_history, load_history
-from vision_core.installer import detect_missing_tools, has_graphical_ui, prompt_and_install_missing
+from vision_core.installer import (
+    collect_tool_readiness,
+    detect_missing_tools,
+    has_graphical_ui,
+    prompt_and_install_missing,
+)
 from vision_core.mitre import enrich_report_mitre
 from vision_core.models import Report, Severity
-from vision_core.output.console import render_console, render_modules_catalog
+from vision_core.output.console import render_console, render_modules_catalog, render_tools_catalog
 from vision_core.output.html import write_html
 
 
@@ -98,6 +103,7 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
             Severity.NOT_INSTALLED: counts.get(Severity.NOT_INSTALLED, 0),
         },
         "checks_run": len(checks),
+        "tool_readiness": collect_tool_readiness(),
     }
 
     report = Report(
@@ -150,6 +156,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Print all supervision modules with their scope descriptions and exit",
     )
     parser.add_argument(
+        "--tools",
+        action="store_true",
+        help="Print global tool coverage & readiness for this OS (installed, missing, or N/A) and exit",
+    )
+    parser.add_argument(
         "--launch",
         action="store_true",
         help="Auto-detect OS and UI environment: generate & open HTML report on desktop, or run CLI console in headless/SSH sessions.",
@@ -163,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list_modules:
         print(render_modules_catalog(no_color=args.no_color))
+        return 0
+
+    if args.tools:
+        print(render_tools_catalog(collect_tool_readiness(), no_color=args.no_color))
         return 0
 
     base_dir = Path(__file__).resolve().parent

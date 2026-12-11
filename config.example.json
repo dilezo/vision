@@ -34,7 +34,9 @@
     "scan_rootfs": false,
     "scan_docker_images": true,
     "check_kev": false,
-    "kev_cache_path": "state/cisa_kev.json"
+    "kev_cache_path": "state/cisa_kev.json",
+    "check_certfr": false,
+    "certfr_cache_path": "state/certfr_alerts.json"
   },
   "updates": {
     "windows_hotfix_max_age_days": 45,

@@ -1033,6 +1033,9 @@ def _render_simple_inventory(chk: CheckResult) -> str:
         if "kev_hits" in meta:
             kev_hits = meta["kev_hits"] or []
             tiles.append(_metric_tile("CISA KEV Hits", str(len(kev_hits)), "#ff4d4f" if kev_hits else "#52c41a"))
+        if "certfr_hits" in meta:
+            certfr_hits = meta["certfr_hits"] or []
+            tiles.append(_metric_tile("CERT-FR Hits", str(len(certfr_hits)), "#ff4d4f" if certfr_hits else "#52c41a"))
     elif chk.name == "containers":
         tiles.append(_metric_tile("Docker Daemon", "Running" if chk.available else "Not available", "#52c41a" if chk.available else "#69b1ff"))
         if "running_count" in meta:
@@ -1091,6 +1094,92 @@ def _render_simple_inventory(chk: CheckResult) -> str:
             out += _render_repo_table("Borg Repositories", "Snapshot / Archive", borg_repos)
         return out
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
+
+
+def _render_tool_readiness_card(tools: list[dict[str, Any]]) -> str:
+    installed_cnt = sum(1 for t in tools if t.get("status") == "installed")
+    missing_cnt = sum(1 for t in tools if t.get("status") == "not_installed")
+    na_cnt = sum(1 for t in tools if t.get("status") == "not_applicable")
+
+    tiles = [
+        _metric_tile("Installed", str(installed_cnt), "#52c41a"),
+        _metric_tile("Missing (Compatible)", str(missing_cnt), "#a371f7" if missing_cnt else "#52c41a"),
+        _metric_tile("Other OS / N/A", str(na_cnt), "#8b949e"),
+    ]
+
+    status_meta = {
+        "installed": ("Installed", "#52c41a"),
+        "not_installed": ("Not Installed", "#a371f7"),
+        "not_applicable": ("Other OS / N/A", "#8b949e"),
+    }
+
+    rows: list[str] = []
+    for item in tools:
+        status = str(item.get("status", "not_installed"))
+        status_lbl, sc = status_meta.get(status, ("Other OS / N/A", "#8b949e"))
+        display_name = str(item.get("display_name") or item.get("tool") or "")
+        tool_id = str(item.get("tool") or "")
+        module = str(item.get("module") or "")
+        install_cmd = str(item.get("install_cmd_str") or "")
+        official_url = str(item.get("official_url") or "")
+        note = str(item.get("note") or "")
+        supported_os = [str(s) for s in (item.get("supported_os") or ())]
+
+        tool_cell = f"<strong>{html.escape(display_name)}</strong>"
+        if tool_id and tool_id.lower() != display_name.lower():
+            tool_cell += f"<div class='muted' style='font-size:0.76rem;'><code>{html.escape(tool_id)}</code></div>"
+
+        guide_parts: list[str] = []
+        if install_cmd:
+            guide_parts.append(f"<div><code>{html.escape(install_cmd)}</code></div>")
+        if official_url:
+            esc_url = html.escape(official_url)
+            guide_parts.append(
+                f"<div><a href='{esc_url}' target='_blank' rel='noopener noreferrer' style='color:#79c0ff;'>{esc_url}</a></div>"
+            )
+        if note:
+            guide_parts.append(f"<div class='muted' style='font-size:0.78rem;'>{html.escape(note)}</div>")
+        if status == "not_applicable" and supported_os:
+            guide_parts.append(
+                f"<div class='muted' style='font-size:0.78rem;'>Supports: {html.escape(', '.join(supported_os))}</div>"
+            )
+        guide_cell = "".join(guide_parts) if guide_parts else "<span class='muted'>&mdash;</span>"
+
+        rows.append(
+            "<tr>"
+            f"<td>{tool_cell}</td>"
+            f"<td><span class='cat-tag'>{html.escape(module)}</span></td>"
+            f"<td><span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(status_lbl)}</span></td>"
+            f"<td>{guide_cell}</td>"
+            "</tr>"
+        )
+
+    quick_note = ""
+    if missing_cnt > 0:
+        quick_note = (
+            "<div class='install-box'>"
+            "<div><strong>Quick install:</strong> Run <code>python vision.py --install-missing</code> "
+            "(or <code>python3 vision.py --install-missing</code> on Linux/macOS) to install compatible missing tools interactively.</div>"
+            "</div>"
+        )
+
+    return (
+        "<div class='card vis-card' data-vis-cat='ALL' style='border-top:3px solid #2f81f7;'>"
+        "<div class='vis-head'>"
+        "<div class='vis-title'>"
+        "<strong>TOOL COVERAGE &amp; READINESS</strong>"
+        "<span class='badge' style='background:#2f81f722;color:#69b1ff;border:1px solid #2f81f755'>HOST TOOLS</span>"
+        "</div>"
+        f"<span class='tool-pill'>{len(tools)} tracked</span>"
+        "</div>"
+        "<div class='vis-desc'>OS-aware coverage and readiness of optional third-party security scanners and audit CLIs across Vision modules.</div>"
+        f"<div class='m-grid'>{''.join(tiles)}</div>"
+        "<div class='tbl-scroll'>"
+        "<table><thead><tr><th>Tool</th><th>Module</th><th>Status</th><th>Install Command / Official Guide</th></tr></thead>"
+        f"<tbody>{rows_html(rows)}</tbody></table></div>"
+        f"{quick_note}"
+        "</div>"
+    )
 
 
 def _render_category_visibility_card(chk: CheckResult) -> str:
@@ -1212,7 +1301,11 @@ def render_html(
         )
 
     action_cards_html = "\n".join(_render_finding_card(f, extra_class="action-card") for f in action_findings)
-    vis_cards_html = "\n".join(_render_category_visibility_card(chk) for chk in report.checks)
+    tool_readiness = report.summary.get("tool_readiness") or []
+    vis_cards_list = [_render_category_visibility_card(chk) for chk in report.checks]
+    if tool_readiness:
+        vis_cards_list.insert(0, _render_tool_readiness_card(tool_readiness))
+    vis_cards_html = "\n".join(vis_cards_list)
 
     # History & Diff view
     diff_summary_txt = "First scan"

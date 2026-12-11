@@ -1392,6 +1392,22 @@ def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
         if not dres.not_found:
             meta["auto_updates_enabled"] = (dres.returncode == 0 and dres.stdout.strip().lower() == "enabled")
 
+    if "auto_updates_enabled" not in meta and which("apt-get") and not auto_apt.exists():
+        meta["auto_updates_enabled"] = False
+
+    if meta.get("auto_updates_enabled") is False:
+        findings.append(
+            Finding(
+                id="hardening:linux:auto-updates-disabled",
+                category="hardening",
+                severity=Severity.LOW,
+                title="Automatic security updates are disabled",
+                detail="unattended-upgrades / dnf-automatic automatic security patching is not enabled.",
+                remediation="Enable automatic security updates: sudo apt install unattended-upgrades && sudo dpkg-reconfigure -plow unattended-upgrades (or sudo systemctl enable --now dnf-automatic.timer).",
+                source="auto-upgrades",
+            )
+        )
+
     # Boot, firmware, kernel integrity & partition baseline
     boot_meta: dict = {}
     if Path("/sys/firmware/efi").exists():
@@ -2857,6 +2873,37 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
                         )
                     )
 
+    # 19. Windows Automatic Updates (wuauserv / NoAutoUpdate GPO)
+    wuauserv_start = _read_reg_dword(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\wuauserv",
+        "Start",
+    )
+    no_auto_update = _read_reg_dword(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        "NoAutoUpdate",
+    )
+    auto_updates_enabled = not (wuauserv_start == 4 or no_auto_update == 1)
+    meta["auto_updates_enabled"] = auto_updates_enabled
+    if not auto_updates_enabled:
+        disabled_flags: list[str] = []
+        if wuauserv_start == 4:
+            disabled_flags.append("wuauserv Start=4")
+        if no_auto_update == 1:
+            disabled_flags.append("NoAutoUpdate=1")
+        findings.append(
+            Finding(
+                id="hardening:win:auto-updates-disabled",
+                category="hardening",
+                severity=Severity.LOW,
+                title="Windows automatic updates are disabled",
+                detail=f"Automatic updates disabled by: {', '.join(disabled_flags)}.",
+                remediation="Re-enable the Windows Update service (wuauserv) and remove NoAutoUpdate=1 Group Policy restriction.",
+                source="winreg",
+            )
+        )
+
     _collect_dlp_posture("windows", findings, meta, tools_list)
     return findings, " + ".join(tools_list), meta
 
@@ -2946,7 +2993,7 @@ def _check_macos_hardening() -> tuple[list[Finding], str, dict]:
             except OSError:
                 pass
 
-    # Debloat / Analytics
+    # Debloat / Analytics & Automatic Software Updates
     macos_debloat_items: list[str] = []
     if which("defaults"):
         tools.append("defaults")
@@ -2961,6 +3008,32 @@ def _check_macos_hardening() -> tuple[list[Finding], str, dict]:
         )
         if diag_res.returncode == 0 and diag_res.stdout.strip() == "1":
             macos_debloat_items.append("DiagnosticMessagesHistory AutoSubmit=1")
+
+        upd_res = run_cmd(
+            [
+                "defaults",
+                "read",
+                "/Library/Preferences/com.apple.SoftwareUpdate",
+                "AutomaticCheckEnabled",
+            ],
+            timeout=4,
+        )
+        upd_val = upd_res.stdout.strip()
+        if upd_val == "0":
+            meta["auto_updates_enabled"] = False
+            findings.append(
+                Finding(
+                    id="hardening:macos:auto-updates-disabled",
+                    category="hardening",
+                    severity=Severity.LOW,
+                    title="macOS automatic software update checks are disabled",
+                    detail="AutomaticCheckEnabled = 0 in /Library/Preferences/com.apple.SoftwareUpdate.",
+                    remediation="Enable automatic updates in System Settings -> General -> Software Update.",
+                    source="defaults",
+                )
+            )
+        elif upd_val == "1":
+            meta["auto_updates_enabled"] = True
     meta["debloat"] = {
         "active_items": macos_debloat_items,
         "needs_debloat": bool(macos_debloat_items),

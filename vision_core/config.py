@@ -35,6 +35,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "scan_docker_images": True,
         "check_kev": False,
         "kev_cache_path": "state/cisa_kev.json",
+        "check_certfr": False,
+        "certfr_cache_path": "state/certfr_alerts.json",
     },
     "updates": {
         "windows_hotfix_max_age_days": 45,

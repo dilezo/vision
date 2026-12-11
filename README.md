@@ -103,6 +103,7 @@ chmod +x deploy/macos/install.sh
 | `--check MODULE` | Run a single module (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `browsers`, `hardening`, `persistence`, `backups`, `runtime`). |
 | `--info` | Show module scope descriptions under `[MODULES]` in console output (auto-enabled with `--check`). |
 | `--list-modules` | Print all 15 supervision modules with their scope descriptions and exit. |
+| `--tools` | List all optional security tools supported by Vision with their installation status and native install commands, then exit. |
 | `--sast` | Enable Semgrep SAST scan inside `appsec` (on-demand only, disabled during daily runs). |
 
 ## Configuration (`config.json`)
@@ -113,6 +114,7 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - `crypto.local_cert_paths`: local certificate directories on Linux (default `["/etc/letsencrypt/live"]`); on Windows `Cert:\LocalMachine\My` is inspected locally.
 - `crypto.tls_targets`: explicit TLS endpoints `{"host": "example.com", "port": 443, "expect_pqc": true, "starttls": ""}` (empty by default so runs stay 100% offline).
 - `cve.check_kev` / `cve.kev_cache_path`: opt-in CISA Known Exploited Vulnerabilities (KEV) correlation against Trivy CVE findings (`false` by default; caches locally at `"state/cisa_kev.json"`).
+- `cve.check_certfr` / `cve.certfr_cache_path`: opt-in ANSSI CERT-FR advisories and alerts correlation against Trivy CVE findings (`false` by default; caches locally at `"state/certfr_alerts.json"`).
 - `backups.targets` / `backups.restic_repos` / `backups.borg_repos`: local directory paths `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}`, local Restic repositories `{"name": "restic-local", "repo": "/var/backups/restic", "password_file": "/etc/vision/restic.pass", "max_age_hours": 48}`, and local BorgBackup repositories `{"name": "borg-local", "repo": "/var/backups/borg", "passphrase_file": "/etc/vision/borg.pass", "max_age_hours": 48}` (`borg list --json --last 1`; `borg` is also supported by `--install-missing`).
 - `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks`), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
 - `ai.enabled` / `run_external_scanners` / `extra_mcp_configs` / `extra_skill_paths`: audit installed AI runtimes (`ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`), exposed inference ports (`11434`, `1234`, `8188`), MCP configs, and agent skills (`SKILL.md`). Optionally wraps NVIDIA [`skillspector`](https://github.com/NVIDIA/skillspector) (`skillspector scan <dir> --no-llm --format json`, 100% offline) and `snyk-agent-scan` / `mcp-scan` (`pip install snyk-agent-scan`) when installed on `PATH`.

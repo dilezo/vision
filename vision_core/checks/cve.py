@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
@@ -16,6 +18,10 @@ from vision_core.runner import run_cmd, which
 
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 _KEV_CACHE_MAX_AGE_SECONDS = 7 * 86400
+CERTFR_FEED_URL = "https://www.cert.ssi.gouv.fr/alerte/feed/"
+_CERTFR_CACHE_MAX_AGE_SECONDS = 24 * 3600
+_CERTFR_REF_RE = re.compile(r"CERTFR-\d{4}-(?:ALE|AVI)-\d+", re.IGNORECASE)
+_CVE_ID_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 
 
 def _correlate_cisa_kev(cve_ids: list[str], kev_payload: dict) -> list[str]:
@@ -92,6 +98,194 @@ def _load_or_fetch_cisa_kev(cache_path: Path) -> tuple[dict | None, str | None]:
             pass
         return payload, None
     except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        return None, str(exc)
+
+
+def _normalize_certfr_item(
+    raw_ref: str,
+    title: str,
+    link: str,
+    description: str = "",
+    extra_cves: list | None = None,
+) -> dict:
+    """Normalize a CERT-FR advisory/alert item into a consistent dict structure."""
+    clean_title = " ".join(str(title or "").split())
+    clean_link = str(link or "").strip()
+    clean_desc = str(description or "")
+
+    ref = ""
+    raw_ref_str = str(raw_ref or "").strip()
+    if raw_ref_str:
+        m_ref = _CERTFR_REF_RE.search(raw_ref_str)
+        ref = m_ref.group(0).upper() if m_ref else raw_ref_str
+    if not ref:
+        for candidate in (clean_title, clean_link, clean_desc):
+            m_ref = _CERTFR_REF_RE.search(candidate)
+            if m_ref:
+                ref = m_ref.group(0).upper()
+                break
+    if not ref:
+        slug = clean_link.rstrip("/").rsplit("/", 1)[-1].strip() if "/" in clean_link else ""
+        ref = slug[:48] if slug else (clean_title[:48] or "CERTFR-ITEM")
+
+    cves_set: set[str] = set()
+    if isinstance(extra_cves, list):
+        for entry in extra_cves:
+            for m in _CVE_ID_RE.findall(str(entry or "")):
+                cves_set.add(m.upper())
+    for m in _CVE_ID_RE.findall(f"{clean_title} {clean_desc} {clean_link}"):
+        cves_set.add(m.upper())
+
+    return {
+        "ref": ref,
+        "title": clean_title,
+        "link": clean_link,
+        "cves": sorted(cves_set),
+    }
+
+
+def _parse_certfr_feed(raw_text: str) -> list[dict]:
+    """Parse CERT-FR RSS XML or already-normalized JSON list into normalized alert dicts."""
+    if not raw_text or not isinstance(raw_text, str):
+        return []
+    text = raw_text.strip()
+    if not text:
+        return []
+
+    if text.startswith("["):
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [
+            _normalize_certfr_item(
+                raw_ref=str(item.get("ref") or ""),
+                title=str(item.get("title") or ""),
+                link=str(item.get("link") or ""),
+                description=str(item.get("description") or ""),
+                extra_cves=item.get("cves") if isinstance(item.get("cves"), list) else None,
+            )
+            for item in data
+            if isinstance(item, dict)
+        ]
+
+    try:
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError):
+        return []
+
+    items = root.findall(".//item")
+    if not items:
+        items = root.findall(".//{*}item")
+
+    parsed: list[dict] = []
+    for elem in items:
+        title = ""
+        link = ""
+        guid = ""
+        desc_parts: list[str] = []
+        for child in elem:
+            tag = child.tag.rsplit("}", 1)[-1].lower()
+            val = "".join(child.itertext()).strip()
+            if tag == "title" and not title:
+                title = val
+            elif tag == "link" and not link:
+                link = val
+            elif tag == "guid" and not guid:
+                guid = val
+            elif tag in {"description", "summary", "encoded", "content"} and val:
+                desc_parts.append(val)
+        parsed.append(
+            _normalize_certfr_item(
+                raw_ref="",
+                title=title,
+                link=link or guid,
+                description=" ".join(desc_parts),
+            )
+        )
+    return parsed
+
+
+def _correlate_certfr_alerts(cve_ids: list[str], certfr_items: list[dict]) -> list[dict]:
+    """Return CERT-FR alert dicts whose CVE list intersects the host's detected CVEs."""
+    if not cve_ids or not certfr_items:
+        return []
+    target_set = {
+        str(cid).strip().upper()
+        for cid in cve_ids
+        if isinstance(cid, str) and str(cid).strip()
+    }
+    if not target_set:
+        return []
+
+    matched_alerts: list[dict] = []
+    for item in certfr_items:
+        if not isinstance(item, dict):
+            continue
+        item_cves = {
+            str(cid).strip().upper()
+            for cid in (item.get("cves") or [])
+            if isinstance(cid, str) and str(cid).strip()
+        }
+        matched_cves = sorted(item_cves & target_set)
+        if matched_cves:
+            matched_alerts.append(
+                {
+                    "ref": str(item.get("ref") or ""),
+                    "title": str(item.get("title") or ""),
+                    "link": str(item.get("link") or ""),
+                    "matched_cves": matched_cves,
+                }
+            )
+    return matched_alerts
+
+
+def _load_or_fetch_certfr(cache_path: Path) -> tuple[list[dict] | None, str | None]:
+    """Load CERT-FR alerts from fresh local cache (< 24h) or fetch from CERT-FR when opt-in enabled."""
+    try:
+        if cache_path.is_file():
+            age_sec = time.time() - cache_path.stat().st_mtime
+            if age_sec < _CERTFR_CACHE_MAX_AGE_SECONDS:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, list):
+                    return [
+                        _normalize_certfr_item(
+                            raw_ref=str(item.get("ref") or ""),
+                            title=str(item.get("title") or ""),
+                            link=str(item.get("link") or ""),
+                            description=str(item.get("description") or ""),
+                            extra_cves=item.get("cves") if isinstance(item.get("cves"), list) else None,
+                        )
+                        for item in cached
+                        if isinstance(item, dict)
+                    ], None
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+
+    try:
+        req = urllib.request.Request(
+            CERTFR_FEED_URL,
+            headers={"User-Agent": "Vision-Security-Posture/0.4"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        if not raw.strip():
+            return None, "Empty CERT-FR feed response"
+        items = _parse_certfr_feed(raw)
+        if not items:
+            if raw.lstrip().startswith("["):
+                json.loads(raw)
+            else:
+                ET.fromstring(raw)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(items), encoding="utf-8")
+        except OSError:
+            pass
+        return items, None
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, ValueError, ET.ParseError) as exc:
         return None, str(exc)
 
 
@@ -247,6 +441,7 @@ def run_check(config: dict) -> CheckResult:
     scan_images = bool(cve_cfg.get("scan_docker_images", True))
     scan_rootfs = bool(cve_cfg.get("scan_rootfs", False))
     check_kev = bool(cve_cfg.get("check_kev", False))
+    check_certfr = bool(cve_cfg.get("check_certfr", False))
 
     findings: list[Finding] = []
     scanned_targets: list[str] = []
@@ -296,11 +491,12 @@ def run_check(config: dict) -> CheckResult:
             tool_used="trivy",
             available=True,
             findings=[],
-            metadata={"scanned_targets": [], "kev_hits": []},
+            metadata={"scanned_targets": [], "kev_hits": [], "certfr_hits": []},
         )
 
     vuln_finding_count = len(findings)
     kev_hits: list[str] = []
+    certfr_hits: list[dict] = []
 
     if check_kev:
         raw_cache = str(cve_cfg.get("kev_cache_path") or "state/cisa_kev.json").strip()
@@ -340,12 +536,57 @@ def run_check(config: dict) -> CheckResult:
                     )
                 )
 
+    if check_certfr:
+        raw_certfr_cache = str(cve_cfg.get("certfr_cache_path") or "state/certfr_alerts.json").strip()
+        certfr_cache_path = Path(raw_certfr_cache)
+        if not certfr_cache_path.is_absolute():
+            certfr_cache_path = Path.cwd() / certfr_cache_path
+
+        certfr_items, certfr_err = _load_or_fetch_certfr(certfr_cache_path)
+        if certfr_items is None:
+            findings.append(
+                Finding(
+                    id="cve:certfr-offline",
+                    category="cve",
+                    severity=Severity.INFO,
+                    title="CERT-FR alert feed unavailable (offline or unreachable)",
+                    detail=f"Could not load or fetch CERT-FR alert feed: {certfr_err or 'unknown error'}",
+                    remediation="Verify outbound HTTPS connectivity to cert.ssi.gouv.fr or pre-populate cve.certfr_cache_path.",
+                    source="cert-fr",
+                )
+            )
+        else:
+            certfr_hits = _correlate_certfr_alerts(sorted(detected_cves), certfr_items)
+            if certfr_hits:
+                certfr_lines: list[str] = []
+                for hit in certfr_hits[:6]:
+                    matched_str = ", ".join(hit["matched_cves"])
+                    srcs = sorted({s for cid in hit["matched_cves"] for s in cve_sources.get(cid, set())})
+                    src_txt = f" [{'; '.join(srcs[:3])}]" if srcs else ""
+                    link_txt = f" ({hit['link']})" if hit.get("link") else ""
+                    certfr_lines.append(f"{hit['ref']}: {matched_str}{src_txt}{link_txt}")
+                if len(certfr_hits) > 6:
+                    certfr_lines.append(f"... and {len(certfr_hits) - 6} more alert(s)")
+                findings.append(
+                    Finding(
+                        id="cve:certfr-alert-matched",
+                        category="cve",
+                        severity=Severity.CRITICAL,
+                        title=f"{len(certfr_hits)} active CERT-FR alert(s) match CVEs on this host",
+                        detail="\n".join(certfr_lines),
+                        remediation="Inspect CERT-FR advisories immediately and apply vendor/Docker Compose updates.",
+                        source="cert-fr",
+                    )
+                )
+
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     summary = (
         f"{len(scanned_targets)} target(s) scanned, {vuln_finding_count} target(s) with fixable {severities} CVEs"
     )
     if kev_hits:
         summary += f", {len(kev_hits)} CISA KEV hit(s)"
+    if certfr_hits:
+        summary += f", {len(certfr_hits)} CERT-FR hit(s)"
 
     return CheckResult(
         name="cve",
@@ -355,5 +596,9 @@ def run_check(config: dict) -> CheckResult:
         tool_used="trivy",
         available=True,
         findings=findings,
-        metadata={"scanned_targets": scanned_targets, "kev_hits": kev_hits},
+        metadata={
+            "scanned_targets": scanned_targets,
+            "kev_hits": kev_hits,
+            "certfr_hits": [h["ref"] for h in certfr_hits],
+        },
     )

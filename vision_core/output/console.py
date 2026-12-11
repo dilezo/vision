@@ -143,3 +143,70 @@ def render_modules_catalog(no_color: bool = False) -> str:
         lines.append(f"  {_c(f'{name:<12}', Severity.INFO, color)} | {desc}")
     lines.append(_c(bar, "bold", color))
     return "\n".join(lines)
+
+
+def render_tools_catalog(tools: list[dict], no_color: bool = False) -> str:
+    """Render OS-aware optional security tool coverage and readiness."""
+    color = _supports_color(no_color)
+    lines: list[str] = []
+    bar = "=" * 76
+    installed_tools = [t for t in tools if t.get("status") == "installed"]
+    missing_tools = [t for t in tools if t.get("status") == "not_installed"]
+    other_os_tools = [t for t in tools if t.get("status") == "not_applicable"]
+
+    lines.append(_c(bar, "bold", color))
+    lines.append(_c(" VISION — Global Tool Coverage & Readiness", "bold", color))
+    lines.append(
+        f" Installed: {_c(str(len(installed_tools)), Severity.OK, color)}  |  "
+        f"Missing (compatible): {_c(str(len(missing_tools)), Severity.NOT_INSTALLED, color)}  |  "
+        f"Other OS: {_c(str(len(other_os_tools)), 'dim', color)}"
+    )
+    lines.append(_c(bar, "bold", color))
+
+    sections = [
+        ("Missing (Compatible with this OS)", missing_tools, "[NOT INSTALLED]", Severity.NOT_INSTALLED),
+        ("Installed on this Host", installed_tools, "[INSTALLED]", Severity.OK),
+        ("Other OS / Not Applicable", other_os_tools, "[OTHER OS]", "dim"),
+    ]
+    for title, items, tag, style_key in sections:
+        if not items:
+            continue
+        lines.append("")
+        lines.append(_c(f" [{title}]", "bold", color))
+        pad = " " * max(0, 15 - len(tag))
+        for item in items:
+            mod = str(item.get("module", ""))
+            name = str(item.get("display_name") or item.get("tool", ""))
+            tool_id = str(item.get("tool", ""))
+            label = f"{name} ({tool_id})" if tool_id and tool_id.lower() != name.lower() else name
+            lines.append(f"  {_c(tag, style_key, color)}{pad} {mod:<12} | {label}")
+            if item.get("status") == "not_installed":
+                if item.get("install_cmd_str"):
+                    lines.append(f"                    Install: {item['install_cmd_str']}")
+                if item.get("official_url"):
+                    lines.append(f"                    Docs   : {item['official_url']}")
+                if item.get("note"):
+                    lines.append(f"                    Note   : {item['note']}")
+            elif item.get("status") == "installed":
+                if item.get("official_url"):
+                    lines.append(_c(f"                    Docs   : {item['official_url']}", "dim", color))
+            else:
+                supp = ", ".join(str(s) for s in item.get("supported_os", ()))
+                if supp:
+                    lines.append(_c(f"                    OS     : {supp}", "dim", color))
+                if item.get("official_url"):
+                    lines.append(_c(f"                    Docs   : {item['official_url']}", "dim", color))
+
+    if missing_tools:
+        py_exe = "python" if os.name == "nt" else "python3"
+        lines.append("")
+        lines.append(
+            _c(
+                f" Tip: Run '{py_exe} vision.py --install-missing' to install missing compatible tools interactively.",
+                Severity.INFO,
+                color,
+            )
+        )
+
+    lines.append(_c(bar, "bold", color))
+    return "\n".join(lines)

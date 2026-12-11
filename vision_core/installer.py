@@ -36,6 +36,9 @@ def has_graphical_ui() -> bool:
 TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "trivy": {
         "display_name": "Trivy",
+        "module": "cve",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("trivy",),
         "match_tokens": ("trivy",),
         "official_url": "https://trivy.dev/latest/getting-started/installation/",
         "commands": {
@@ -50,6 +53,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "lynis": {
         "display_name": "Lynis",
+        "module": "hardening",
+        "supported_os": ("linux", "macos"),
+        "binaries": ("lynis",),
         "match_tokens": ("lynis",),
         "official_url": "https://cisofy.com/lynis/",
         "commands": {
@@ -63,6 +69,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "gitleaks": {
         "display_name": "Gitleaks",
+        "module": "appsec",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("gitleaks",),
         "match_tokens": ("gitleaks",),
         "official_url": "https://github.com/gitleaks/gitleaks#installing",
         "commands": {
@@ -76,6 +85,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "osv-scanner": {
         "display_name": "OSV-Scanner",
+        "module": "appsec",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("osv-scanner",),
         "match_tokens": ("osv-scanner",),
         "official_url": "https://google.github.io/osv-scanner/installation/",
         "commands": {
@@ -89,6 +101,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "semgrep": {
         "display_name": "Semgrep",
+        "module": "appsec",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("semgrep",),
         "match_tokens": ("semgrep",),
         "official_url": "https://semgrep.dev/docs/getting-started/quickstart/",
         "commands": {
@@ -102,6 +117,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "hadolint": {
         "display_name": "Hadolint",
+        "module": "appsec",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("hadolint",),
         "match_tokens": ("hadolint",),
         "official_url": "https://github.com/hadolint/hadolint#install",
         "commands": {
@@ -115,6 +133,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "ssh-audit": {
         "display_name": "ssh-audit",
+        "module": "crypto",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("ssh-audit",),
         "match_tokens": ("ssh-audit",),
         "official_url": "https://github.com/jtesta/ssh-audit",
         "commands": {
@@ -128,6 +149,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "smartmontools": {
         "display_name": "smartmontools",
+        "module": "storage",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("smartctl",),
         "match_tokens": ("smartmontools", "smartctl"),
         "official_url": "https://www.smartmontools.org/wiki/Download",
         "commands": {
@@ -141,6 +165,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "sysmon": {
         "display_name": "Sysinternals Sysmon",
+        "module": "runtime",
+        "supported_os": ("windows", "linux"),
+        "binaries": ("sysmon64", "sysmon"),
         "match_tokens": ("sysmon",),
         "official_url": "https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon",
         "commands": {
@@ -158,6 +185,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "hardeningkitty": {
         "display_name": "HardeningKitty",
+        "module": "hardening",
+        "supported_os": ("windows",),
+        "binaries": (),
         "match_tokens": ("hardeningkitty",),
         "official_url": "https://github.com/scipag/HardeningKitty",
         "commands": {
@@ -176,6 +206,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "openscap": {
         "display_name": "OpenSCAP",
+        "module": "hardening",
+        "supported_os": ("linux",),
+        "binaries": ("oscap",),
         "match_tokens": ("openscap", "oscap"),
         "official_url": "https://www.open-scap.org/getting-started/",
         "commands": {
@@ -189,6 +222,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "autorunsc": {
         "display_name": "Sysinternals Autoruns (autorunsc)",
+        "module": "persistence",
+        "supported_os": ("windows",),
+        "binaries": ("autorunsc64", "autorunsc"),
         "match_tokens": ("autorunsc",),
         "official_url": "https://learn.microsoft.com/en-us/sysinternals/downloads/autoruns",
         "commands": {
@@ -202,6 +238,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "skillspector": {
         "display_name": "SkillSpector",
+        "module": "ai",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("skillspector",),
         "match_tokens": ("skillspector",),
         "official_url": "https://github.com/NVIDIA/skillspector",
         "commands": {
@@ -215,6 +254,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "snyk-agent-scan": {
         "display_name": "Snyk Agent Scan",
+        "module": "ai",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("snyk-agent-scan", "mcp-scan"),
         "match_tokens": ("snyk-agent-scan", "mcp-scan"),
         "official_url": "https://github.com/snyk/agent-scan",
         "commands": {
@@ -228,6 +270,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "docker": {
         "display_name": "Docker",
+        "module": "containers",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("docker",),
         "match_tokens": ("docker",),
         "official_url": "https://docs.docker.com/get-started/get-docker/",
         "commands": {
@@ -241,6 +286,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "restic": {
         "display_name": "Restic Backup CLI",
+        "module": "backups",
+        "supported_os": ("windows", "linux", "macos"),
+        "binaries": ("restic",),
         "match_tokens": ("backups:restic", "restic cli", "restic"),
         "official_url": "https://restic.readthedocs.io/en/latest/020_installation.html",
         "commands": {
@@ -254,6 +302,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "borg": {
         "display_name": "BorgBackup CLI",
+        "module": "backups",
+        "supported_os": ("linux", "macos"),
+        "binaries": ("borg",),
         "match_tokens": ("backups:borg", "borgbackup", "borg cli"),
         "official_url": "https://borgbackup.readthedocs.io/en/stable/installation.html",
         "commands": {
@@ -267,6 +318,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "pingcastle": {
         "display_name": "PingCastle",
+        "module": "hardening",
+        "supported_os": ("windows",),
+        "binaries": ("PingCastle", "PingCastle.exe"),
         "match_tokens": ("pingcastle",),
         "official_url": "https://www.pingcastle.com/download/",
         "commands": {
@@ -281,6 +335,9 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
     },
     "linux-ad-audit": {
         "display_name": "FreeIPA / Samba AD Audit",
+        "module": "hardening",
+        "supported_os": ("linux",),
+        "binaries": ("ipa-healthcheck", "samba-tool"),
         "match_tokens": ("hardening:linux:ad-audit", "ipa-healthcheck", "samba-tool"),
         "official_url": "https://github.com/freeipa/freeipa-healthcheck",
         "commands": {
@@ -293,6 +350,106 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         },
     },
 }
+
+
+def _detect_current_os() -> str:
+    """Return normalized current OS identifier: 'windows', 'macos', or 'linux'."""
+    if os.name == "nt":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+def _is_tool_installed(tool_key: str, entry: dict, current_os: str) -> bool:
+    """Detect whether an optional tool is installed without spawning slow shells."""
+    if current_os == "windows":
+        if tool_key == "sysmon":
+            # On Windows, having sysmon.exe on PATH without registering the Sysmon64/Sysmon
+            # service does not provide telemetry, so inspect the registered Windows service.
+            try:
+                import winreg  # type: ignore[import-not-found]
+
+                for svc_name in ("Sysmon64", "Sysmon"):
+                    try:
+                        with winreg.OpenKey(
+                            winreg.HKEY_LOCAL_MACHINE,
+                            rf"SYSTEM\CurrentControlSet\Services\{svc_name}",
+                        ):
+                            return True
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+            return False
+        if tool_key == "hardeningkitty":
+            hk_dirs = (
+                Path.home() / "Documents" / "WindowsPowerShell" / "Modules" / "HardeningKitty",
+                Path.home() / "Documents" / "PowerShell" / "Modules" / "HardeningKitty",
+                Path("C:/Program Files/WindowsPowerShell/Modules/HardeningKitty"),
+                Path("C:/Program Files/PowerShell/Modules/HardeningKitty"),
+            )
+            if any(d.is_dir() for d in hk_dirs):
+                return True
+
+    binaries = entry.get("binaries", ())
+    if any(shutil.which(b) for b in binaries):
+        return True
+
+    return False
+
+
+_READINESS_STATUS_ORDER = {
+    "not_installed": 0,
+    "installed": 1,
+    "not_applicable": 2,
+}
+
+
+def collect_tool_readiness(pkg_mgr: str | None = None, current_os: str | None = None) -> list[dict]:
+    """Collect OS-aware readiness status for all optional tools in TOOL_INSTALL_CATALOG."""
+    mgr = pkg_mgr or detect_os_pkg_manager()
+    os_name = current_os or _detect_current_os()
+    items: list[dict] = []
+
+    for tool_key, entry in TOOL_INSTALL_CATALOG.items():
+        supported_os = tuple(entry.get("supported_os", ()))
+        module = str(entry.get("module", ""))
+        display_name = str(entry["display_name"])
+        official_url = str(entry.get("official_url", ""))
+
+        if os_name not in supported_os:
+            status = "not_applicable"
+            cmd_str = ""
+            note = ""
+        else:
+            installed = _is_tool_installed(tool_key, entry, os_name)
+            status = "installed" if installed else "not_installed"
+            cmd = _resolve_install_cmd(entry, mgr)
+            cmd_str = _format_cmd(cmd) if cmd else ""
+            note = entry.get("note", "") if cmd is not None else (entry.get("manual_note") or entry.get("note", ""))
+
+        items.append(
+            {
+                "tool": tool_key,
+                "display_name": display_name,
+                "module": module,
+                "supported_os": list(supported_os),
+                "status": status,
+                "install_cmd_str": cmd_str,
+                "official_url": official_url,
+                "note": note,
+            }
+        )
+
+    items.sort(
+        key=lambda item: (
+            _READINESS_STATUS_ORDER.get(item["status"], 9),
+            item["module"],
+            item["display_name"].lower(),
+        )
+    )
+    return items
 
 
 def detect_os_pkg_manager() -> str:
