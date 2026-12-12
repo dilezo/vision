@@ -1,6 +1,6 @@
 # SME / SMB Security Audit Guide — What Vision Covers & What Else You Must Audit
 
-This guide defines how **Vision (`v0.4.0`)** fits into a real-world **Small & Medium Business (SME / SMB / PME)** security audit, what **Vision covers natively**, where its **architectural boundaries** lie (such as zero-days and edge appliance bootkits), and the **complete checklist of complementary controls** an auditor or IT team must inspect alongside this script.
+This guide defines how **Vision (`v0.5.0`)** fits into a real-world **Small & Medium Business (SME / SMB / PME)** security audit, what **Vision covers natively**, where its **architectural boundaries** lie (such as zero-days and edge appliance bootkits), and the **complete checklist of complementary controls** an auditor or IT team must inspect alongside this script.
 
 ---
 
@@ -85,7 +85,7 @@ To perform a complete SME/SMB security audit alongside Vision, cover the **9 dom
 | Priority | What Must Be Audited | Why Vision Doesn't Cover It | Recommended Tools / Method |
 | :--- | :--- | :--- | :--- |
 | `P1` | **Complete Asset & Shadow IT Inventory** (servers, laptops, hypervisors ESXi/Proxmox/Hyper-V, NAS, printers, mobile devices, AI tools) | Vision runs per-host; hosts missing from the inventory won't be scanned unless discovered on the network. | Active subnet discovery (`nmap -sn`), DHCP/AD/MDM/Intune reconciliation, hypervisor cluster list. |
-| `P1` | **Consistent Multi-Host Execution & Aggregation** | Vision `v0.4.0` writes per-host JSON/HTML reports (`Fleet Mode` centralization is targeted for `v0.5.0+`). | Deploy/run Vision via GPO, Intune, or Ansible across a representative sample (1 DC, 2–3 key app/file servers, 3–5 workstations across profiles) and aggregate JSON outputs. |
+| `P1` | **Consistent Multi-Host Execution & Aggregation** | Vision `v0.5.0` writes per-host JSON/HTML reports (`Fleet Mode` centralization is targeted for `v0.6.0+`). | Deploy/run Vision via GPO, Intune, or Ansible across a representative sample (1 DC, 2–3 key app/file servers, 3–5 workstations across profiles) and aggregate JSON outputs. |
 
 ### Domain 8 — Governance, People, Vendors & Compliance (ANSSI / CIS v8 / NIS2 / GDPR)
 

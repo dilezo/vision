@@ -9,11 +9,123 @@ from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
 
 
+_DANGEROUS_CAPS = frozenset({"SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "NET_ADMIN", "ALL"})
+_UNCONFINED_SEC_OPTS = ("seccomp=unconfined", "seccomp:unconfined", "apparmor=unconfined", "apparmor:unconfined")
+
+
 def _extract_exposed_host_ports(ports_str: str) -> list[int]:
     exposed: list[int] = []
     for match in re.finditer(r"(0\.0\.0\.0|::|:::):(\d+)->", ports_str):
         exposed.append(int(match.group(2)))
     return sorted(set(exposed))
+
+
+def _audit_container_inspect(items: list[dict]) -> list[Finding]:
+    """Audit docker inspect payloads for privileged mode, docker.sock, dangerous caps, seccomp/apparmor, and root user."""
+    findings: list[Finding] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cname = str(item.get("Name", "")).lstrip("/") or str(item.get("Id", "?"))[:12]
+        host_cfg = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
+        cfg_obj = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+
+        if host_cfg.get("Privileged"):
+            findings.append(
+                Finding(
+                    id=f"containers:privileged:{cname}",
+                    category="containers",
+                    severity=Severity.HIGH,
+                    title=f"Container '{cname}' running in --privileged mode",
+                    detail="The container has broad access to the host kernel.",
+                    remediation="Remove privileged: true and use minimal cap_add capabilities instead.",
+                    source="docker inspect",
+                )
+            )
+
+        # Docker socket mount exposure
+        sock_mounted = False
+        for m in (item.get("Mounts") or []):
+            if isinstance(m, dict) and "docker.sock" in str(m.get("Source") or "").lower():
+                sock_mounted = True
+                break
+        if not sock_mounted:
+            for b in (host_cfg.get("Binds") or []):
+                if "docker.sock" in str(b).lower():
+                    sock_mounted = True
+                    break
+        if sock_mounted:
+            findings.append(
+                Finding(
+                    id=f"containers:docker-sock:{cname}",
+                    category="containers",
+                    severity=Severity.CRITICAL,
+                    title=f"Container '{cname}' mounts the Docker socket (docker.sock)",
+                    detail="Mounting /var/run/docker.sock gives this container effective root access on the host.",
+                    remediation="Remove the docker.sock bind mount or place a read-only Docker socket proxy in front of it.",
+                    source="docker inspect",
+                )
+            )
+
+        # Dangerous CapAdd
+        raw_caps = host_cfg.get("CapAdd") or []
+        bad_caps: list[str] = []
+        for cap in raw_caps:
+            norm = str(cap).strip().upper()
+            if norm.startswith("CAP_"):
+                norm = norm[4:]
+            if norm in _DANGEROUS_CAPS and norm not in bad_caps:
+                bad_caps.append(norm)
+        if bad_caps:
+            findings.append(
+                Finding(
+                    id=f"containers:cap-add:{cname}",
+                    category="containers",
+                    severity=Severity.HIGH,
+                    title=f"Container '{cname}' grants dangerous capabilities: {', '.join(bad_caps)}",
+                    detail=f"HostConfig.CapAdd includes elevated Linux capabilities ({', '.join(bad_caps)}).",
+                    remediation="Drop unnecessary capabilities (cap_drop: [ALL]) and add only the minimum required.",
+                    source="docker inspect",
+                )
+            )
+
+        # Disabled seccomp / AppArmor confinement
+        sec_opts = host_cfg.get("SecurityOpt") or []
+        unconfined = [str(opt) for opt in sec_opts if any(tok in str(opt).lower() for tok in _UNCONFINED_SEC_OPTS)]
+        if unconfined:
+            findings.append(
+                Finding(
+                    id=f"containers:security-opt:{cname}",
+                    category="containers",
+                    severity=Severity.MEDIUM,
+                    title=f"Container '{cname}' disables seccomp/AppArmor confinement",
+                    detail=f"SecurityOpt: {', '.join(unconfined)}",
+                    remediation="Remove seccomp=unconfined / apparmor=unconfined and restore the default container profile.",
+                    source="docker inspect",
+                )
+            )
+
+        # Running as root user
+        user_val = str(cfg_obj.get("User") or "").strip().lower()
+        is_root_user = (
+            user_val in ("", "0", "root")
+            or user_val.startswith("0:")
+            or user_val.startswith("root:")
+        )
+        if is_root_user:
+            findings.append(
+                Finding(
+                    id=f"containers:root-user:{cname}",
+                    category="containers",
+                    severity=Severity.LOW,
+                    title=f"Container '{cname}' runs as root user",
+                    detail=f"Config.User is '{cfg_obj.get('User') or '(default root)'}'.",
+                    remediation="Define a non-root USER in the Dockerfile or set 'user:' in docker-compose.yml.",
+                    source="docker inspect",
+                )
+            )
+
+    return findings
 
 
 def run_check(config: dict) -> CheckResult:
@@ -82,27 +194,14 @@ def run_check(config: dict) -> CheckResult:
                     )
                 )
 
-    # Check privileged flag in a single docker inspect call
+    # Check privileged flag, docker.sock, CapAdd, SecurityOpt, and root user in one docker inspect call
     if containers:
         ins = run_cmd(["docker", "inspect"] + [c["id"] for c in containers], timeout=15)
         if ins.returncode == 0 and ins.stdout.strip():
             try:
                 items = json.loads(ins.stdout)
-                for item in items:
-                    cname = str(item.get("Name", "")).lstrip("/")
-                    host_cfg = item.get("HostConfig", {}) or {}
-                    if host_cfg.get("Privileged"):
-                        findings.append(
-                            Finding(
-                                id=f"containers:privileged:{cname}",
-                                category="containers",
-                                severity=Severity.HIGH,
-                                title=f"Container '{cname}' running in --privileged mode",
-                                detail="The container has broad access to the host kernel.",
-                                remediation="Remove privileged: true and use minimal cap_add capabilities instead.",
-                                source="docker inspect",
-                            )
-                        )
+                if isinstance(items, list):
+                    findings.extend(_audit_container_inspect(items))
             except json.JSONDecodeError:
                 pass
 

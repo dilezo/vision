@@ -1,6 +1,6 @@
 # Security Landscape, Framework Mapping & Prioritized Gap Analysis
 
-This document maps **Vision (`v0.4.0`)** against industry security frameworks, defensive hardening projects, offensive/detection knowledge bases, and SOC event engineering standards. It serves as an architectural reference to keep Vision focused on what it does best while explicitly documenting gaps and permanent scope boundaries.
+This document maps **Vision (`v0.5.0`)** against industry security frameworks, defensive hardening projects, offensive/detection knowledge bases, and SOC event engineering standards. It serves as an architectural reference to keep Vision focused on what it does best while explicitly documenting gaps and permanent scope boundaries.
 
 For Vision's runtime architecture and tool positioning against EDR/SIEM stacks, see [POSITIONING.md](./POSITIONING.md) and [ROADMAP.md](./ROADMAP.md). For the full module registry, see [`vision_core/checks/__init__.py`](../vision_core/checks/__init__.py).
 
@@ -8,11 +8,11 @@ For Vision's runtime architecture and tool positioning against EDR/SIEM stacks, 
 
 ## 1. Purpose & Red / Blue / Purple Team Framing
 
-**Vision (`v0.4.0`) is a Blue / Purple Team daemonless host posture & drift validator — NOT an offensive framework, threat-intel platform, or real-time EDR/SIEM.**
+**Vision (`v0.5.0`) is a Blue / Purple Team daemonless host posture & drift validator — NOT an offensive framework, threat-intel platform, or real-time EDR/SIEM.**
 
 Every run executes 15 read-only check modules (`system`, `storage`, `updates`, `network`, `crypto`, `databases`, `cve`, `containers`, `appsec`, `ai`, `browsers`, `hardening`, `persistence`, `backups`, `runtime`) purely on the Python 3.10+ standard library (with optional opt-in CLI scanners), enriches findings with **MITRE ATT&CK / ATLAS / D3FEND** tags ([`vision_core/mitre.py`](../vision_core/mitre.py) -> JSON `mitre` field + HTML badge rendering), evaluates built-in and custom offline JSON Sigma rules ([`vision_core/sigma.py`](../vision_core/sigma.py)), computes deterministic SHA-256 baselines, surfaces 24-hour critical log summaries, and exits with zero resident daemon overhead and zero open listening ports.
 
-| Team Perspective | How Vision (`v0.4.0`) Fits | Boundary (What Vision Does NOT Do) |
+| Team Perspective | How Vision (`v0.5.0`) Fits | Boundary (What Vision Does NOT Do) |
 | :--- | :--- | :--- |
 | **Red Team** (Offensive Simulation & Attack-Path Discovery) | Serves as an **attack-surface pre-flight & post-exercise audit**: reveals what an attacker would find locally without running exploits (`0.0.0.0` listeners in `network`, exposed DBs in `databases`, weak `crypto`/PQC posture, unquoted Windows service paths or `/etc/ld.so.preload` in `persistence`, exposed `.kdbx`/`.env` metadata in `hardening`, insecure MCP/`SKILL.md` configs in `ai`, and unpatched container CVEs in `cve`). | Does **not** execute exploits, brute-force credentials, pivot across hosts, run phishing campaigns, or graph domain-wide AD attack paths (use `BloodHound`, `The Hacker Recipes`, or `iRed.team` playbooks separately). |
 | **Blue Team** (Preventive Hardening & Passive 24h Triage) | Acts as a **lightweight preventive posture aggregator & 24h triage lens**: validates OS hardening (`hardening`), patch/reboot hygiene (`updates`, `system`), backup freshness (`backups`), AV/XProtect/Defender/Sysmon/CrowdSec/Fail2ban health (`runtime`), browser extension & proxy hygiene (`browsers`), and instantaneous reverse-shell/LOLBin process anomalies (`network`, `runtime`). | Does **not** replace real-time EDR/EPP/SIEM agents (`Windows Defender`, `CrowdSec`, `Fail2ban`, `Wazuh`), intercept syscalls in milliseconds, auto-quarantine files, or stream raw telemetry continuously. |
@@ -24,7 +24,7 @@ Every run executes 15 read-only check modules (`system`, `storage`, `updates`, `
 
 ### 2.1 MITRE ATT&CK (Enterprise)
 
-| ATT&CK Tactic | Vision (`v0.4.0`) Current Coverage | Identified Gaps |
+| ATT&CK Tactic | Vision (`v0.5.0`) Current Coverage | Identified Gaps |
 | :--- | :--- | :--- |
 | **Initial Access** | Audits non-loopback `0.0.0.0`/`::` listeners, host firewall inbound `Allow` rules across all profiles (`network`), local Wi-Fi & Bluetooth hygiene (`netsh wlan show profiles` without `key=clear` + `bthserv`, `nmcli` + `bluetoothctl show`, macOS Bluetooth power state in `network`), unauthenticated/exposed DB ports (`databases`), pending OS/container patches (`updates`, `cve`) + opt-in CISA KEV (`cve.check_kev`), Linux `sshd_config` (`PermitRootLogin`/`PasswordAuthentication`) & SSH/RDP/NLA/SMBv1 posture, Windows SMB signing, LLMNR/NetBIOS/WPAD disablement & NTLM `LmCompatibilityLevel` (`hardening`), Windows Schannel & Linux `crypto-policies`/`openssl.cnf` `MinProtocol` (`crypto`), static repo secrets/SCA/IaC/SAST via `--sast` (`appsec`), forced browser extensions/policies + offline `browsers.threat_intel_file` blocklist (`browsers`), and AI `SKILL.md`/MCP exposure (`ai`). | External bastion `nmap` probing and public DNS/RBL/HSTS checks (`v0.5.0+`). *(Local Wi-Fi/Bluetooth hygiene, Linux `sshd_config`, Schannel/`crypto-policies`, `browsers.threat_intel_file`, and opt-in CISA KEV implemented in `v0.4.0`).* |
 | **Execution** | Detects active LOLBin/reverse-shell command lines (`powershell -enc`, `mshta`, `certutil -urlcache`, `curl \| sh`, `/dev/tcp`) and unsigned non-OS processes via `WinVerifyTrust`/`codesign`/`dpkg`/`rpm` (`runtime`), built-in & custom offline JSON Sigma rules (`vision_core/sigma.py`, `runtime.sigma_rules_path`), passive Sysmon Event `1` (Temp exec) / `7` (unsigned DLL) & `sysmonforlinux` (`runtime`), PowerShell Script Block Logging (`Event 4104`), `Event 4688` / `auditpol /get /category:*` readiness, Windows `WDAC` (`Win32_DeviceGuard`), `Controlled Folder Access`, ASR rules, Linux `/proc/mounts` `noexec`/`nosuid`/`nodev` on `/tmp` & `/dev/shm` (`hardening`, `runtime`), and `SKILL.md` pipe-to-shell RCE patterns (`ai`). | None critical in local snapshot scope. *(Offline JSON Sigma rules, `auditpol`, `WDAC`, `Controlled Folder Access`, and `/proc/mounts` hardening implemented in `v0.4.0`).* |
@@ -82,7 +82,7 @@ Vision's [`ai.py`](../vision_core/checks/ai.py) module directly addresses **MITR
 
 ### 3.1 Ecosystem Comparison
 
-| Platform | Project / Reference | Core Purpose | Vision (`v0.4.0`) Integration & Relationship |
+| Platform | Project / Reference | Core Purpose | Vision (`v0.5.0`) Integration & Relationship |
 | :--- | :--- | :--- | :--- |
 | **Windows** | **`Win11Debloat`** (Raphire) | PowerShell script removing Windows 11/10 bloatware, telemetry, Copilot/AI clutter, and Explorer/UI noise. | **Implemented (`v0.3.x`) — Advisory Reference (Not Bundled)**: Vision audits Windows telemetry/bloat posture read-only in [`hardening.py`](../vision_core/checks/hardening.py) (`DiagTrack`, `AllowTelemetry`, `AdvertisingInfo`, `DisableWindowsConsumerFeatures`) and points admins here in `LOW` advisories. |
 | **Windows** | **`WinUtil`** (Chris Titus Tech) | Interactive Windows utility for debloating, service tuning, telemetry reduction, and package/update tweaks. | **Implemented (`v0.3.x`) — Advisory Reference (Not Bundled)**: Referenced in `LOW` advisory guidance when Windows telemetry/debloat posture is unhardened. |
@@ -103,7 +103,7 @@ Vision's [`ai.py`](../vision_core/checks/ai.py) module directly addresses **MITR
 
 > **Architectural Rule**: Vision must **NEVER** blindly modify, disable, or delete OS telemetry services, consumer features, or system packages. Modifying Windows services/registry keys or uninstalling OS packages can break Windows Update, Microsoft Store dependencies, enterprise MDM telemetry, or developer workflows.
 
-Instead, Vision (`v0.4.0`) follows an implemented **read-only audit + actionable `LOW` advisory** pattern:
+Instead, Vision (`v0.5.0`) follows an implemented **read-only audit + actionable `LOW` advisory** pattern:
 - **Windows**: Inspect telemetry and consumer-bloat posture read-only (`DiagTrack` service state, `AllowTelemetry` policy, `AdvertisingInfo` / `AdvertisingId`, `DisableWindowsConsumerFeatures`), and emit `LOW` (`Action Required` or `Visibility` per configuration) guidance pointing admins to vetted, user-controlled projects (`Win11Debloat`, `WinUtil`, `privacy.sexy`).
 - **Linux**: Inspect non-essential telemetry/crash-upload services read-only (`apport`, `whoopsie`, `popularity-contest`) and suggest native package/service disablement commands or `privacy.sexy` / `DevSec` playbooks.
 - **macOS**: Inspect diagnostic/analytics sharing settings read-only (`DiagnosticMessagesHistory.plist` `AutoSubmit`) and emit `LOW` remediation notes referencing `System Settings`, `mSCP`, or `privacy.sexy`.
@@ -116,7 +116,7 @@ Vision cross-references practitioner knowledge bases — **`The Hacker Recipes`*
 
 ### 4.1 Topic-by-Topic Coverage & Gap Matrix
 
-| Domain / Reference Source | Current Vision (`v0.4.0`) Coverage | Status / Scope Decision |
+| Domain / Reference Source | Current Vision (`v0.5.0`) Coverage | Status / Scope Decision |
 | :--- | :--- | :--- |
 | **Active Directory** (`The Hacker Recipes` / `iRed.team`: Recon, Movement, Persistence) | `dsregcmd /status` domain/Entra/MDM visibility, opt-in `PingCastle` (`--healthcheck --no-enum-limit`, strictly on AD domain-joined Windows hosts), opt-in Linux FreeIPA / Samba AD healthchecks (`hardening.run_linux_ad_audit`: `ipa-healthcheck` / `samba-tool dbcheck`), and Windows LAN/AD lateral-movement hygiene (SMB signing `RequireSecuritySignature`, LLMNR `EnableMulticast` / NetBIOS / WPAD disablement, NTLM `LmCompatibilityLevel`) in `hardening.py`; 24h Windows Security `Event 4720` (user created) and `Event 4732` (local admin/security group member added) in `runtime.py`. | **Implemented (`v0.4.0`)**: Opt-in Linux FreeIPA / Samba AD parity (`hardening.run_linux_ad_audit`) alongside `v0.3.x` Windows LAN/AD lateral-movement hygiene. *(Multi-host AD graphing like BloodHound remains Out-of-Scope).* |
 | **Systems & Services / PrivEsc** (`GTFOBins`, `/etc/passwd`, services) | Unquoted Windows service paths, `AppInit_DLLs`, `Winlogon`, `IFEO`, `ld.so.preload`/`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `sudo`/`wheel` membership, non-root UID `0`, system-account interactive login shells (`/etc/passwd`), world-writable unit/executable checks (`persistence.py`), empty `/etc/shadow` hashes, `/tmp` sticky bit, `/proc/mounts` (`noexec`/`nosuid`/`nodev` on `/tmp` & `/dev/shm`), Linux **SUID/SGID `GTFOBins`** binary scan (`find ... -perm /6000`), and **`sudoers` `NOPASSWD`** rule audit (`hardening.py`). | **Implemented (`v0.4.0`)**: `/proc/mounts` hardening (`noexec`/`nosuid`/`nodev` on `/tmp`, `/dev/shm`) complementing `v0.3.x` `GTFOBins` & `sudoers` checks. |
@@ -169,7 +169,15 @@ To preserve Vision's daemonless, local-first, single-host posture identity, the 
 
 ## 6. Prioritized Gap Action Plan (Now vs. Later vs. Excluded)
 
-### Priority 1 — Implemented (`v0.4.0` & `v0.3.x`, 100% Local-First)
+### Priority 1 — Implemented (`v0.5.0`, `v0.4.0` & `v0.3.x`, 100% Local-First)
+
+#### Implemented in `v0.5.0`
+1. **Fileless Persistence, Trust Store, Container Bench, Plaintext `.env` & Opt-In Rootkits**:
+   - **Windows WMI Subscriptions (`persistence.py`)**: queries `root\subscription` for custom `__EventConsumer` persistence (`HIGH`) + deterministic baseline (`--diff`).
+   - **Windows Root CA Store (`crypto.py`)**: audits `Cert:\LocalMachine\Root` for MITM/dev CAs (`LOW`) + SHA-256 baseline (`--diff`).
+   - **Container Inspect Hardening (`containers.py`)**: audits `docker.sock` mounts (`CRITICAL`), dangerous `CapAdd` (`HIGH`), unconfined `seccomp`/`apparmor` (`MEDIUM`), and `root` container users (`LOW`).
+   - **Native Plaintext `.env` Hygiene (`appsec.py`, `hardening.py`)**: pure-stdlib `.env` audit (plaintext vs `SOPS`/`dotenvx`/Vault, POSIX `> 0600`, Git tracking, zero secret logging).
+   - **Opt-In Linux Rootkit Scanners (`runtime.py`, `installer.py`)**: `runtime.run_rootkit_checks` (`false` by default) supporting `rkhunter` and `chkrootkit`.
 
 #### Implemented in `v0.4.0`
 1. **MITRE ATT&CK / ATLAS / D3FEND Tags (`vision_core/mitre.py`, `html.py`)**:
@@ -185,7 +193,7 @@ To preserve Vision's daemonless, local-first, single-host posture identity, the 
    - `backups.borg_repos` (`borg list --json --last 1`) + `borg` in `--install-missing` (`backups.py`, `installer.py`).
    - `browsers.threat_intel_file` offline malicious extension ID blocklist (`browsers.py`).
    - Opt-in CISA KEV enrichment (`cve.check_kev: false` default, `cve.kev_cache_path: "state/cisa_kev.json"` in `cve.py`).
-   - Built-in + custom offline JSON Sigma rules (`vision_core/sigma.py`, `runtime.sigma_rules_path` in `runtime.py`).
+   - **Offline JSON Sigma Rules (`vision_core/sigma.py`, `runtime.sigma_rules_path` in `runtime.py`)** + **Opt-In CISA KEV & CERT-FR** (`cve.py`).
 
 #### Implemented in `v0.3.x` (100% Local)
 
@@ -203,9 +211,9 @@ To preserve Vision's daemonless, local-first, single-host posture identity, the 
 5. **Windows LAN/AD Lateral-Movement Hygiene (`hardening`, `network`)**:
    - Verifies SMB signing requirement (`RequireSecuritySignature`), LLMNR (`EnableMulticast`)/NetBIOS/WPAD disablement, and NTLM `LmCompatibilityLevel` posture.
 
-### Priority 2 — Deferred (`v0.5.0+`)
+### Priority 2 — Deferred (`v0.6.0+`)
 
-> **Scope Decision**: **Fleet Mode** and **Native Notifications (Matrix, Telegram, SMTP, Webhooks)** were intentionally kept out of `v0.4.0` to keep single-host execution 100% local-first and daemonless, and remain deferred to `v0.5.0+`.
+> **Scope Decision**: **Fleet Mode** and **Native Notifications (Matrix, Telegram, SMTP, Webhooks)** were intentionally kept out of `v0.5.0` to keep single-host execution 100% local-first and daemonless, and remain deferred to `v0.6.0+`.
 
 - **Fleet Mode (Hourly JSON Push/Pull & Central Dashboard)**: Central aggregation of `vision.py --format json` snapshots across Linux, Windows, and macOS hosts.
 - **Native Notifications (Matrix, Telegram, SMTP, Webhooks)**: Outbound alert connectors (`smtplib`, Matrix client API, Telegram Bot API, webhooks).

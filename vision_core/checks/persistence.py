@@ -35,6 +35,67 @@ def _short_hash(items: list[str]) -> str:
     return hashlib.sha256(payload).hexdigest()[:8]
 
 
+_BUILTIN_WMI_FILTERS = frozenset({"scm event log filter", "bvtfilter"})
+_BUILTIN_WMI_CONSUMERS = frozenset({"scm event log consumer", "bvtconsumer"})
+
+
+def _parse_wmi_subscriptions(raw_json: str) -> dict:
+    """Parse root\\subscription CIM JSON (filters, consumers, bindings), excluding built-in Windows SCM/BVT entries."""
+    if not raw_json or not raw_json.strip():
+        return {"total_consumers": 0, "custom_consumers": [], "baseline_hash": _short_hash([])}
+
+    try:
+        data = json.loads(raw_json.strip())
+    except json.JSONDecodeError:
+        return {"total_consumers": 0, "custom_consumers": [], "baseline_hash": _short_hash([])}
+
+    if not isinstance(data, dict):
+        return {"total_consumers": 0, "custom_consumers": [], "baseline_hash": _short_hash([])}
+
+    def _as_list(val: object) -> list[dict]:
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+        if isinstance(val, dict):
+            return [val]
+        return []
+
+    filters = _as_list(data.get("filters"))
+    consumers = _as_list(data.get("consumers"))
+    bindings = _as_list(data.get("bindings"))
+
+    hash_inputs: list[str] = []
+    custom_consumers: list[dict] = []
+
+    for f in filters:
+        fname = str(f.get("Name") or "").strip()
+        fquery = str(f.get("Query") or "").strip()
+        hash_inputs.append(f"filter:{fname}:{fquery[:80]}")
+
+    for c in consumers:
+        cname = str(c.get("Name") or "").strip()
+        cclass = str(c.get("CimClassName") or c.get("Class") or "").strip()
+        cmd = str(c.get("CommandLineTemplate") or c.get("ExecutablePath") or c.get("ScriptText") or c.get("ScriptFileName") or "").strip()
+        hash_inputs.append(f"consumer:{cname}:{cclass}:{cmd[:120]}")
+        is_builtin_scm = cname.lower() in _BUILTIN_WMI_CONSUMERS or "nteventlogeventconsumer" in cclass.lower()
+        if not is_builtin_scm and (cname or cmd):
+            custom_consumers.append(
+                {
+                    "name": cname or "(unnamed)",
+                    "class": cclass or "EventConsumer",
+                    "target": cmd[:140],
+                }
+            )
+
+    for b in bindings:
+        hash_inputs.append(f"binding:{str(b.get('Filter') or '')}:{str(b.get('Consumer') or '')}")
+
+    return {
+        "total_consumers": len(consumers),
+        "custom_consumers": custom_consumers,
+        "baseline_hash": _short_hash(hash_inputs),
+    }
+
+
 def _parse_autorunsc_csv(csv_text: str) -> dict:
     """Parse Sysinternals autorunsc -a * -c -s -nobanner CSV output for enabled and unsigned entries."""
     if not csv_text or not csv_text.strip():
@@ -1023,6 +1084,69 @@ def _check_windows_persistence(cfg: dict | None = None) -> tuple[list[Finding], 
                             source="autorunsc",
                         )
                     )
+
+    # 6. WMI Permanent Event Subscriptions (root\subscription)
+    ps_exe = which("powershell") or which("pwsh")
+    if ps_exe:
+        wmi_cmd = (
+            "try { "
+            "$f = @(Get-CimInstance -Namespace root\\subscription -ClassName __EventFilter -ErrorAction Stop | Select-Object Name, Query); "
+            "$c = @(Get-CimInstance -Namespace root\\subscription -ClassName __EventConsumer -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Name=$_.Name; CimClassName=$_.CimClass.CimClassName; CommandLineTemplate=$_.CommandLineTemplate; ExecutablePath=$_.ExecutablePath; ScriptFileName=$_.ScriptFileName } }); "
+            "$b = @(Get-CimInstance -Namespace root\\subscription -ClassName __FilterToConsumerBinding -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Filter=\"$($_.Filter)\"; Consumer=\"$($_.Consumer)\" } }); "
+            "[pscustomobject]@{ filters=$f; consumers=$c; bindings=$b } | ConvertTo-Json -Compress -Depth 3 "
+            "} catch { [pscustomobject]@{ error=$_.Exception.Message } | ConvertTo-Json -Compress }"
+        )
+        wres = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", wmi_cmd], timeout=10)
+        if wres.returncode == 0 and wres.stdout.strip():
+            try:
+                wmi_raw = json.loads(wres.stdout.strip())
+            except json.JSONDecodeError:
+                wmi_raw = {}
+            if isinstance(wmi_raw, dict) and wmi_raw.get("error"):
+                meta["wmi_subscriptions"] = {"status": "unreadable_unprivileged", "error": str(wmi_raw["error"])[:160]}
+                findings.append(
+                    Finding(
+                        id="persistence:win:wmi-unprivileged",
+                        category="persistence",
+                        severity=Severity.INFO,
+                        title="WMI Permanent Event Subscriptions unreadable without Administrator rights",
+                        detail="Querying root\\subscription requires elevated Administrator privileges.",
+                        remediation="Re-run Vision in an elevated Administrator terminal or scheduled SYSTEM task to inspect WMI subscriptions.",
+                        source="root\\subscription",
+                    )
+                )
+            else:
+                wmi_info = _parse_wmi_subscriptions(wres.stdout)
+                meta["wmi_subscriptions"] = wmi_info
+                tools_used = f"{tools_used} + CIM root\\subscription"
+                custom = wmi_info["custom_consumers"]
+                if custom:
+                    preview_wmi = "; ".join(
+                        f"{item['name']} [{item['class']}]: {item['target'] or '(no target)'}"
+                        for item in custom[:5]
+                    )
+                    findings.append(
+                        Finding(
+                            id="persistence:win:wmi-subscriptions",
+                            category="persistence",
+                            severity=Severity.HIGH,
+                            title=f"{len(custom)} custom WMI Permanent Event Subscription(s) detected",
+                            detail=preview_wmi,
+                            remediation="Inspect with: Get-CimInstance -Namespace root\\subscription -ClassName __EventConsumer and remove unauthorized subscriptions with Remove-CimInstance.",
+                            source="root\\subscription",
+                        )
+                    )
+                findings.append(
+                    Finding(
+                        id=f"persistence:win:wmi-baseline:{wmi_info['baseline_hash']}",
+                        category="persistence",
+                        severity=Severity.INFO,
+                        title=f"Windows WMI subscriptions baseline ({wmi_info['total_consumers']} consumer(s), hash {wmi_info['baseline_hash']})",
+                        detail=f"Custom consumers: {len(custom)} | Hash: {wmi_info['baseline_hash']}",
+                        remediation="Inspect unexpected WMI persistence changes reported by --diff.",
+                        source="root\\subscription",
+                    )
+                )
 
     return findings, tools_used, meta
 

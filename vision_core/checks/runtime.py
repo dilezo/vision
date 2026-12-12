@@ -1512,8 +1512,135 @@ def _check_linux_runtime(config: dict) -> tuple[list[Finding], str, dict]:
 
     active_procs = _audit_active_cmdlines(findings, meta) or []
     _apply_sigma_rules(config, _build_cmdline_sigma_events(active_procs), findings, meta)
+    _run_linux_rootkit_checks(config, findings, tools, meta)
 
     return findings, " + ".join(tools) or "linux-proc", meta
+
+
+def _parse_rkhunter_output(stdout: str) -> dict:
+    """Parse `rkhunter --check --sk --rwo --nocolors` warning output."""
+    warnings: list[str] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("warning:") or "warning:" in line.lower():
+            warnings.append(line[:180])
+    return {"warning_count": len(warnings), "warnings": warnings[:10]}
+
+
+def _parse_chkrootkit_output(stdout: str) -> dict:
+    """Parse `chkrootkit -q` output for INFECTED indicators."""
+    infected: list[str] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "INFECTED" in line:
+            infected.append(line[:180])
+    return {"infected_count": len(infected), "infected": infected[:10]}
+
+
+def _run_linux_rootkit_checks(config: dict, findings: list[Finding], tools: list[str], meta: dict) -> None:
+    """Run opt-in rkhunter / chkrootkit rootkit scans on Linux when runtime.run_rootkit_checks is True."""
+    if not bool((config.get("runtime", {}) or {}).get("run_rootkit_checks", False)):
+        return
+
+    rk_meta: dict = {"enabled": True, "tools_run": []}
+    ran_any = False
+
+    if which("rkhunter"):
+        ran_any = True
+        rk_meta["tools_run"].append("rkhunter")
+        tools.append("rkhunter")
+        rres = run_cmd(["rkhunter", "--check", "--sk", "--rwo", "--nocolors"], timeout=90)
+        if rres.timed_out:
+            findings.append(
+                Finding(
+                    id="runtime:linux:rkhunter-timeout",
+                    category="runtime",
+                    severity=Severity.INFO,
+                    title="rkhunter rootkit scan timed out",
+                    detail="rkhunter exceeded the 90s scan timeout.",
+                    remediation="Run `sudo rkhunter --check --sk --rwo` directly to inspect warnings.",
+                    source="rkhunter",
+                )
+            )
+        else:
+            parsed = _parse_rkhunter_output((rres.stdout or "") + "\n" + (rres.stderr or ""))
+            rk_meta["rkhunter_warnings"] = parsed["warning_count"]
+            if parsed["warning_count"] > 0:
+                findings.append(
+                    Finding(
+                        id="runtime:linux:rkhunter-warnings",
+                        category="runtime",
+                        severity=Severity.HIGH,
+                        title=f"rkhunter reported {parsed['warning_count']} warning(s)",
+                        detail=" | ".join(parsed["warnings"][:5]),
+                        remediation="Inspect rkhunter log (/var/log/rkhunter.log) to distinguish benign package updates from rootkit tampering.",
+                        source="rkhunter",
+                    )
+                )
+            elif rres.returncode == 0:
+                findings.append(
+                    Finding(
+                        id="runtime:linux:rkhunter-clean",
+                        category="runtime",
+                        severity=Severity.INFO,
+                        title="rkhunter check completed cleanly (0 warnings)",
+                        detail="Opt-in rkhunter rootkit verification reported zero warnings.",
+                        remediation="Keep rkhunter definitions updated with `sudo rkhunter --propupd` after legitimate upgrades.",
+                        source="rkhunter",
+                    )
+                )
+
+    if which("chkrootkit"):
+        ran_any = True
+        rk_meta["tools_run"].append("chkrootkit")
+        tools.append("chkrootkit")
+        cres = run_cmd(["chkrootkit", "-q"], timeout=90)
+        if not cres.timed_out:
+            parsed_chk = _parse_chkrootkit_output((cres.stdout or "") + "\n" + (cres.stderr or ""))
+            rk_meta["chkrootkit_infected"] = parsed_chk["infected_count"]
+            if parsed_chk["infected_count"] > 0:
+                findings.append(
+                    Finding(
+                        id="runtime:linux:chkrootkit-infected",
+                        category="runtime",
+                        severity=Severity.HIGH,
+                        title=f"chkrootkit flagged {parsed_chk['infected_count']} INFECTED indicator(s)",
+                        detail=" | ".join(parsed_chk["infected"][:5]),
+                        remediation="Investigate immediately with `sudo chkrootkit` and offline forensic imaging before trusting this host.",
+                        source="chkrootkit",
+                    )
+                )
+            elif cres.returncode == 0:
+                findings.append(
+                    Finding(
+                        id="runtime:linux:chkrootkit-clean",
+                        category="runtime",
+                        severity=Severity.INFO,
+                        title="chkrootkit check completed cleanly (0 INFECTED)",
+                        detail="Opt-in chkrootkit rootkit check found no INFECTED indicators.",
+                        remediation="Informational baseline from chkrootkit.",
+                        source="chkrootkit",
+                    )
+                )
+
+    if not ran_any:
+        findings.append(
+            Finding(
+                id="runtime:linux:rootkit-missing",
+                category="runtime",
+                severity=Severity.NOT_INSTALLED,
+                title="No Linux rootkit scanner installed (rkhunter / chkrootkit)",
+                detail="runtime.run_rootkit_checks is enabled, but neither rkhunter nor chkrootkit was found on PATH.",
+                remediation="Install rkhunter or chkrootkit using your distribution package manager.",
+                source="runtime",
+            )
+        )
+
+    meta["rootkit_checks"] = rk_meta
 
 
 def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:

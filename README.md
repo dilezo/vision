@@ -1,6 +1,6 @@
 # Vision — Zero-Dependency, Local-First Security Posture & Exposure Supervision (Linux, Windows & macOS)
 
-**Vision** (`v0.4.0`) gives system administrators, developers, and security auditors instant, agentless visibility into a machine's security posture across **Linux**, **Windows**, and **macOS** servers and workstations.
+**Vision** (`v0.5.0`) gives system administrators, developers, and security auditors instant, agentless visibility into a machine's security posture across **Linux**, **Windows**, and **macOS** servers and workstations.
 
 Built purely on the **Python 3 standard library** (**zero pip dependencies**, **no resident daemon**, **zero exposed network ports**, **zero unsolicited outbound traffic**), Vision runs **15 read-only supervision modules**—covering Zero-Trust inbound/outbound network & firewall posture, OS/boot hardening, post-quantum crypto, persistence, 24h critical events & offline Sigma rules, backups, Docker, browsers, and local AI/MCP configs—and turns raw system signals into a **self-contained static HTML dashboard**, a concise **CLI summary**, and deterministic **`--diff` drift tracking** with copy-paste remediation commands in seconds.
 
@@ -124,12 +124,12 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - `cve.check_kev` / `cve.kev_cache_path`: opt-in CISA Known Exploited Vulnerabilities (KEV) correlation against Trivy CVE findings (`false` by default; caches locally at `"state/cisa_kev.json"`).
 - `cve.check_certfr` / `cve.certfr_cache_path`: opt-in ANSSI CERT-FR advisories and alerts correlation against Trivy CVE findings (`false` by default; caches locally at `"state/certfr_alerts.json"`).
 - `backups.targets` / `backups.restic_repos` / `backups.borg_repos`: local directory paths `{"name": "db", "path": "/var/backups/db", "max_age_hours": 48}`, local Restic repositories `{"name": "restic-local", "repo": "/var/backups/restic", "password_file": "/etc/vision/restic.pass", "max_age_hours": 48}`, and local BorgBackup repositories `{"name": "borg-local", "repo": "/var/backups/borg", "passphrase_file": "/etc/vision/borg.pass", "max_age_hours": 48}` (`borg list --json --last 1`; `borg` is also supported by `--install-missing`).
-- `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks`), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
+- `appsec.paths`: local repository directories for opt-in SCA (`osv-scanner`/`trivy fs`), Secrets (`gitleaks` + native zero-dependency plaintext `.env` audit for `SOPS`/`dotenvx`/Git-tracked/`.env` hygiene), IaC (`trivy config`/`hadolint`), and on-demand SAST (`semgrep` via `--sast`).
 - `ai.enabled` / `run_external_scanners` / `extra_mcp_configs` / `extra_skill_paths`: audit installed AI runtimes (`ollama`, `claude`, `codex`, `gemini`, `agy`, `lms`, `vllm`), exposed inference ports (`11434`, `1234`, `8188`), MCP configs, and agent skills (`SKILL.md`). Optionally wraps NVIDIA [`skillspector`](https://github.com/NVIDIA/skillspector) (`skillspector scan <dir> --no-llm --format json`, 100% offline) and `snyk-agent-scan` / `mcp-scan` (`pip install snyk-agent-scan`) when installed on `PATH`.
 - `browsers.enabled` / `browsers.threat_intel_file`: audit Chrome/Chromium/Edge/Brave/Firefox extensions (SHA-256 baseline + high-risk permissions), forced enterprise/adware policies, and active system/PAC proxies (`true` by default), plus optional offline malicious extension ID blocklist lookup (`threat_intel_file`).
 - `hardening.run_lynis` / `run_openscap` / `run_hardeningkitty` / `run_pingcastle` / `run_linux_ad_audit`: opt-in CLI compliance and directory scanners (`false` by default) — `lynis`, `OpenSCAP` (`oscap`), and Linux FreeIPA/Samba AD parity (`ipa-healthcheck` / `samba-tool dbcheck` via `run_linux_ad_audit`) on Linux; `HardeningKitty` and `PingCastle` (AD domain-joined hosts only) on Windows.
-- `persistence.run_autorunsc`: opt-in Sysinternals `autorunsc`/`autorunsc64` extended autorun coverage on Windows (`false` by default).
-- `runtime.unsigned_allowlist` / `runtime.sigma_rules_path`: optional list of trusted executable names or path substrings (e.g., `["pet.exe", "pyrefly.exe"]`) to mark `Allowlisted` in Visibility instead of raising `LOW` unsigned process findings, plus an optional path to custom offline JSON Sigma rules extending built-in rules in `vision_core/sigma.py`.
+- `persistence.run_autorunsc`: opt-in Sysinternals `autorunsc`/`autorunsc64` extended autorun coverage on Windows (`false` by default), alongside native WMI `root\subscription` persistence auditing.
+- `runtime.unsigned_allowlist` / `runtime.sigma_rules_path` / `runtime.run_rootkit_checks`: optional list of trusted executable names or path substrings (e.g., `["pet.exe", "pyrefly.exe"]`) to mark `Allowlisted` in Visibility instead of raising `LOW` unsigned process findings, an optional path to custom offline JSON Sigma rules extending built-in rules in `vision_core/sigma.py`, and opt-in Linux `rkhunter`/`chkrootkit` verification (`false` by default).
 - `history.enabled` / `history.max_entries`: local rotating scan history `state/history.jsonl` (default `true`, `90` entries).
 
 ## Documentation
@@ -138,6 +138,6 @@ Copy `config.example.json` to `config.json` and customize for your host:
 - [Market Positioning & Existing Tool Analysis](docs/POSITIONING.md)
 - [Architecture & Module Contract](docs/ARCHITECTURE.md)
 - [Standard OS Services & Inspection Methods](docs/STANDARD_SERVICES.md)
-- [Roadmap: Implemented in v0.4.0 & Future Releases](docs/ROADMAP.md)
+- [Roadmap: Implemented in v0.5.0 & Future Releases](docs/ROADMAP.md)
 - [Security Landscape, Frameworks (MITRE / Kill Chain) & Coverage Gap Analysis](docs/SECURITY_LANDSCAPE.md)
 - [SME / SMB Security Audit Guide (Complementary Visibility Checklist)](docs/SMB_AUDIT_GUIDE.md)

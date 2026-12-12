@@ -85,6 +85,7 @@
   },
   "runtime": {
     "unsigned_allowlist": [],
-    "sigma_rules_path": ""
+    "sigma_rules_path": "",
+    "run_rootkit_checks": false
   }
 }

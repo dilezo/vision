@@ -6,7 +6,14 @@ This document tracks **Vision** capabilities, strictly separating:
 
 ---
 
-## 1. Implemented in v0.4.0 (100% Local-First, Linux, Windows & macOS)
+## 1. Implemented in v0.5.0 (100% Local-First, Linux, Windows & macOS)
+
+### Added in v0.5.0
+- **Windows WMI Permanent Event Subscriptions** ([persistence.py](../vision_core/checks/persistence.py)): queries `root\subscription` (`__EventFilter`, `__EventConsumer`, `__FilterToConsumerBinding`), flags non-builtin consumers (`HIGH`), and maintains a SHA-256 baseline for `--diff`.
+- **Windows Root CA Store Audit** ([crypto.py](../vision_core/checks/crypto.py)): audits `Cert:\LocalMachine\Root` for dev/MITM root CAs (`LOW`) and tracks CA store drift (`--diff`).
+- **Expanded Container Hardening** ([containers.py](../vision_core/checks/containers.py)): checks `docker inspect` for `docker.sock` mounts (`CRITICAL`), dangerous `CapAdd` (`HIGH`), `seccomp`/`apparmor=unconfined` (`MEDIUM`), and `root` user containers (`LOW`).
+- **Native Plaintext `.env` Scanner** ([appsec.py](../vision_core/checks/appsec.py), [hardening.py](../vision_core/checks/hardening.py)): zero-dependency Python stdlib detection distinguishing plaintext `.env` files from encrypted `SOPS`/`dotenvx`/`Ansible Vault` files, checking POSIX `0600` permissions and Git tracking without logging secrets, and recommending `SOPS + age`, `dotenvx`, OS Keychain/DPAPI, and Docker `secrets:`.
+- **Opt-In Linux Rootkit Scanners** ([runtime.py](../vision_core/checks/runtime.py), [installer.py](../vision_core/installer.py)): optional `runtime.run_rootkit_checks` (`false` by default) wrapping `rkhunter` and `chkrootkit` read-only on Linux.
 
 ### Added in v0.4.0
 1. **MITRE ATT&CK / ATLAS / D3FEND Tags** ([mitre.py](../vision_core/mitre.py), [html.py](../vision_core/output/html.py)): enriches findings with structured MITRE ATT&CK, ATLAS, and D3FEND taxonomy identifiers exported in the JSON `mitre` field and rendered as badges in the static HTML dashboard.
@@ -18,7 +25,7 @@ This document tracks **Vision** capabilities, strictly separating:
 5. **BorgBackup Snapshot Freshness** ([backups.py](../vision_core/checks/backups.py), [installer.py](../vision_core/installer.py)): read-only `borg list --json --last 1` checks under `backups.borg_repos` (with optional `passphrase_file`, zero raw passphrases logged, remote URIs skipped unless `allow_remote: true`), plus `borg` in `--install-missing`.
 6. **Offline Browser Threat-Intel, Opt-In CISA KEV & Offline JSON Sigma Rules**:
    - **Offline Browser Threat-Intel** ([browsers.py](../vision_core/checks/browsers.py)): optional `browsers.threat_intel_file` offline malicious extension ID blocklist lookup enriching browser extension alerts.
-   - **Opt-In CISA KEV** ([cve.py](../vision_core/checks/cve.py)): optional `cve.check_kev` (`false` by default) and `cve.kev_cache_path` (`"state/cisa_kev.json"`) to flag actively exploited CVEs among Trivy findings.
+   - **Opt-In CISA KEV & CERT-FR** ([cve.py](../vision_core/checks/cve.py)): optional `cve.check_kev` / `cve.check_certfr` (`false` by default) to flag actively exploited CVEs and ANSSI CERT-FR advisories among Trivy findings.
    - **Offline JSON Sigma Rules** ([sigma.py](../vision_core/sigma.py), [runtime.py](../vision_core/checks/runtime.py)): built-in pure-stdlib JSON Sigma rules plus optional custom `runtime.sigma_rules_path` evaluated over 24h process command lines and event logs.
 
 ### Added in v0.3.x (Debloat Hygiene, Evasion Defense & Priority Host Gaps)
@@ -54,16 +61,16 @@ This document tracks **Vision** capabilities, strictly separating:
 
 ---
 
-## 2. Deferred / Kept for Later (v0.5.0+)
+## 2. Deferred / Kept for Later (v0.6.0+)
 
-> **Note**: **Fleet Mode** and **Native Notifications** were intentionally kept out of `v0.4.0` to preserve Vision's zero-daemon, zero-outbound-noise, single-host posture architecture, and remain scheduled for `v0.5.0+`.
+> **Note**: **Fleet Mode** and **Native Notifications** were intentionally kept out of `v0.5.0` to preserve Vision's zero-daemon, zero-outbound-noise, single-host posture architecture, and remain scheduled for `v0.6.0+`.
 
 ### A. Multi-Host / Network — Fleet Mode, Notifications & External Probes
-- **Fleet Mode (Hourly JSON Export & Central Dashboard)** *(intentionally excluded from `v0.4.0`)*: reuse the exact JSON output of `vision.py --format json` and push it **hourly** (authenticated HTTPS POST) to a lightweight central collector, or pull it over SSH/WinRM from an admin workstation, delivering a unified multi-host dashboard (Linux + Windows + macOS) highlighting `CRITICAL`/`HIGH` findings, PQC readiness, pending reboots, and certificate expirations while keeping every host 100% autonomous locally.
-- **Native Notifications (Matrix, Telegram, SMTP, Webhooks)** *(intentionally excluded from `v0.4.0`)*: Matrix client API, Telegram Bot API, and SMTP (`smtplib`) connectors alongside generic webhooks.
+- **Fleet Mode (Hourly JSON Export & Central Dashboard)** *(intentionally excluded from `v0.5.0`)*: reuse the exact JSON output of `vision.py --format json` and push it **hourly** (authenticated HTTPS POST) to a lightweight central collector, or pull it over SSH/WinRM from an admin workstation, delivering a unified multi-host dashboard (Linux + Windows + macOS) highlighting `CRITICAL`/`HIGH` findings, PQC readiness, pending reboots, and certificate expirations while keeping every host 100% autonomous locally.
+- **Native Notifications (Matrix, Telegram, SMTP, Webhooks)** *(intentionally excluded from `v0.5.0`)*: Matrix client API, Telegram Bot API, and SMTP (`smtplib`) connectors alongside generic webhooks.
 - **External `nmap` Probe**: verify real Internet/NAT exposure from a bastion host outside the machine.
 - **Remote Registry Image Updates (`Diun`) & `apt` ↔ CVE Correlation**: detect newer upstream container digests and map pending OS packages directly to fixed CVEs.
 - **Public DNS / RBL & HTTP Security Headers**: DNSBL checks, SPF/DMARC/DKIM, and HSTS validation for public endpoints.
 
-### B. Host Posture Enhancements Deferred to v0.5.0+
+### B. Host Posture Enhancements Deferred to v0.6.0+
 - **Vendor-Specific WMI BIOS Password & Tamper Checks**: Dell CCTK / Command Monitor, Lenovo ThinkVantage WMI, and HP BIOS WMI providers (deferred because no universal OS interface exists for consumer BIOS passwords).

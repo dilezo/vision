@@ -86,6 +86,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "runtime": {
         "unsigned_allowlist": [],
         "sigma_rules_path": "",
+        "run_rootkit_checks": False,
     },
 }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -761,6 +762,94 @@ def _collect_gpg_secret_keys_count() -> int | None:
     return sum(1 for line in res.stdout.splitlines() if line.startswith("sec:"))
 
 
+_MITM_ROOT_CA_RE = re.compile(
+    r"(fiddler|portswigger|burp|charles\s*proxy|mitmproxy|owasp\s*zap|mkcert|superfish|edellroot|privdog)",
+    re.IGNORECASE,
+)
+
+
+def _audit_windows_root_ca_items(items: list[dict]) -> dict:
+    """Compute a deterministic hash over LocalMachine Root CA thumbprints and flag dev/MITM CAs."""
+    thumbprints: list[str] = []
+    mitm_subjects: list[str] = []
+    seen_subjects: set[str] = set()
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        thumb = str(item.get("Thumbprint") or "").strip().upper()
+        subj = str(item.get("Subject") or "").strip()
+        issuer = str(item.get("Issuer") or "").strip()
+        if thumb:
+            thumbprints.append(thumb)
+        combined = f"{subj} {issuer}".strip()
+        if combined and _MITM_ROOT_CA_RE.search(combined):
+            label = subj or issuer
+            if label and label not in seen_subjects:
+                seen_subjects.add(label)
+                mitm_subjects.append(label[:90])
+
+    payload = "\n".join(sorted(set(thumbprints))).encode("utf-8", errors="replace")
+    digest = hashlib.sha256(payload).hexdigest()[:8]
+    return {
+        "total_count": len(items),
+        "baseline_hash": digest,
+        "mitm_subjects": mitm_subjects,
+    }
+
+
+def _check_windows_root_ca() -> tuple[list[Finding], dict]:
+    """Audit Cert:\\LocalMachine\\Root on Windows for MITM proxy CAs and baseline drift."""
+    findings: list[Finding] = []
+    meta: dict = {"total_count": 0, "baseline_hash": "", "mitm_subjects": []}
+    if os.name != "nt":
+        return findings, meta
+
+    ps_exe = which("powershell") or which("pwsh")
+    if not ps_exe:
+        return findings, meta
+
+    ps_cmd = (
+        "Get-ChildItem Cert:\\LocalMachine\\Root -ErrorAction SilentlyContinue | "
+        "Select-Object Subject, Issuer, Thumbprint | ConvertTo-Json -Compress"
+    )
+    res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], timeout=12)
+    if res.returncode != 0 or not res.stdout.strip():
+        return findings, meta
+
+    try:
+        raw = json.loads(res.stdout.strip())
+    except json.JSONDecodeError:
+        return findings, meta
+
+    items = raw if isinstance(raw, list) else [raw]
+    meta = _audit_windows_root_ca_items(items)
+    if meta["mitm_subjects"]:
+        findings.append(
+            Finding(
+                id="crypto:win:root-ca-mitm",
+                category="crypto",
+                severity=Severity.LOW,
+                title=f"Local interception/dev Root CA(s) installed ({len(meta['mitm_subjects'])})",
+                detail="Matching Cert:\\LocalMachine\\Root subjects: " + "; ".join(meta["mitm_subjects"][:6]),
+                remediation="Verify these proxy/debugging Root CAs are intentional; remove unused or untrusted ones in certlm.msc.",
+                source="Cert:\\LocalMachine\\Root",
+            )
+        )
+    findings.append(
+        Finding(
+            id=f"crypto:win:root-ca-baseline:{meta['baseline_hash']}",
+            category="crypto",
+            severity=Severity.INFO,
+            title=f"Windows Root CA store baseline ({meta['total_count']} cert(s), hash {meta['baseline_hash']})",
+            detail=f"LocalMachine\\Root trusted CA store ({meta['total_count']} entries, hash {meta['baseline_hash']}).",
+            remediation="Inspect unexpected root CA additions reported by --diff.",
+            source="Cert:\\LocalMachine\\Root",
+        )
+    )
+    return findings, meta
+
+
 def run_check(config: dict) -> CheckResult:
     """Audit configured TLS targets (TLS 1.3, PQC, cert expiry) and local SSH posture."""
     crypto_cfg = config.get("crypto", {})
@@ -869,6 +958,11 @@ def run_check(config: dict) -> CheckResult:
     if gpg_secret_keys_count is not None:
         tools.append("gpg")
 
+    root_ca_findings, root_ca_meta = _check_windows_root_ca()
+    findings.extend(root_ca_findings)
+    if root_ca_meta.get("total_count", 0) > 0:
+        tools.append("Cert:\\LocalMachine\\Root")
+
     fips_txt = "enabled" if tls_policy.get("fips_enabled") else "disabled"
     gpg_txt = (
         f"{gpg_secret_keys_count} GPG secret key(s)"
@@ -908,6 +1002,7 @@ def run_check(config: dict) -> CheckResult:
                 "pqc_posture": pqc_posture,
                 "tls_policy": tls_policy,
                 "gpg_secret_keys_count": gpg_secret_keys_count,
+                "windows_root_ca": root_ca_meta,
                 **ssh_ver_meta,
             },
         )
@@ -944,6 +1039,7 @@ def run_check(config: dict) -> CheckResult:
             "pqc_posture": pqc_posture,
             "tls_policy": tls_policy,
             "gpg_secret_keys_count": gpg_secret_keys_count,
+            "windows_root_ca": root_ca_meta,
             **ssh_ver_meta,
         },
     )

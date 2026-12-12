@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections import deque
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -23,6 +25,150 @@ def _rel_display_path(raw_file: str, project_root: Path) -> str:
         return str(Path(txt).resolve().relative_to(project_root.resolve()))
     except (OSError, ValueError):
         return txt
+
+
+_DOTENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.test"})
+_DOTENV_SKIP_DIRS = frozenset(
+    {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".tox", ".mypy_cache", ".pytest_cache"}
+)
+_DOTENV_SECRET_KEY_RE = re.compile(
+    r"(PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH|DATABASE_URL|DSN|JWT|STRIPE|AWS_|OPENAI_|ANTHROPIC_|GEMINI_|DB_PASS)",
+    re.IGNORECASE,
+)
+_DOTENV_PLACEHOLDERS = frozenset({"changeme", "example", "replace_me", "your_key_here", "xxx", "todo", "none", "null"})
+_DOTENV_REMEDIATION = (
+    "Avoid plaintext .env files on disk: encrypt values with SOPS + age (`sops exec-env .env.enc \"<cmd>\"`) "
+    "or dotenvx (`dotenvx encrypt && dotenvx run -- <cmd>`), inject secrets from OS Keychain / Windows DPAPI / "
+    "systemd-creds / `op run`, or mount Docker Compose `secrets:` (/run/secrets). Ensure .env* is in .gitignore and `chmod 600`."
+)
+
+
+def _classify_dotenv_content(text: str) -> tuple[bool, int]:
+    """Inspect .env lines safely without storing or returning any secret value.
+
+    Returns (is_encrypted, secret_key_count).
+    """
+    if "$ANSIBLE_VAULT;" in text or "ENC[AES256_GCM," in text or "sops_version=" in text:
+        return True, 0
+    if "DOTENV_PUBLIC_KEY" in text and "encrypted:" in text:
+        return True, 0
+
+    secret_keys = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val_clean = val.strip().strip("\"'").strip()
+        if not val_clean or val_clean.lower() in _DOTENV_PLACEHOLDERS:
+            continue
+        if val_clean.startswith(("your_", "<", "${")):
+            continue
+        if _DOTENV_SECRET_KEY_RE.search(key):
+            secret_keys += 1
+    return False, secret_keys
+
+
+def _audit_dotenv_files(path: Path, safe_p: str, max_depth: int = 3, max_files: int = 400) -> list[Finding]:
+    """Scan a project directory natively for plaintext, loose-permission, or git-tracked .env files."""
+    dotenv_files: list[Path] = []
+    examined = 0
+    queue: deque[tuple[Path, int]] = deque([(path, 0)])
+
+    while queue and examined < max_files:
+        cur_dir, depth = queue.popleft()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+
+        for entry in entries:
+            if examined >= max_files:
+                break
+            examined += 1
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if depth < max_depth and entry.name not in _DOTENV_SKIP_DIRS:
+                        queue.append((Path(entry.path), depth + 1))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+
+            name_low = entry.name.lower()
+            if (name_low == ".env" or name_low.startswith(".env.")) and name_low not in _DOTENV_SAFE_NAMES:
+                dotenv_files.append(Path(entry.path))
+
+    if not dotenv_files:
+        return []
+
+    has_git = (path / ".git").exists() and bool(which("git"))
+    git_tracked: list[str] = []
+    loose_perms: list[str] = []
+    plaintext_items: list[str] = []
+
+    for fpath in dotenv_files[:25]:
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")[:65536]
+        except OSError:
+            continue
+        is_enc, secret_cnt = _classify_dotenv_content(text)
+        if is_enc or secret_cnt == 0:
+            continue
+
+        rel = _rel_display_path(str(fpath), path)
+        plaintext_items.append(f"{rel} ({secret_cnt} secret key(s))")
+
+        if os.name != "nt":
+            try:
+                mode = os.stat(fpath).st_mode
+                if (mode & 0o077) != 0:
+                    loose_perms.append(f"{rel} (mode {oct(mode & 0o777)[-3:]})")
+            except OSError:
+                pass
+
+        if has_git:
+            gres = run_cmd(["git", "-C", str(path), "ls-files", "--error-unmatch", rel], timeout=5)
+            if gres.returncode == 0:
+                git_tracked.append(rel)
+
+    findings: list[Finding] = []
+    if git_tracked:
+        findings.append(
+            Finding(
+                id=f"appsec:dotenv:git-tracked:{safe_p}",
+                category="appsec",
+                severity=Severity.CRITICAL,
+                title=f"Secrets ({path.name}): {len(git_tracked)} plaintext .env file(s) tracked in Git",
+                detail=f"Project: {path}\nTracked files: {', '.join(git_tracked[:6])}",
+                remediation="Remove tracked .env files from Git (`git rm --cached`), rotate exposed secrets, add `.env*` to .gitignore. " + _DOTENV_REMEDIATION,
+                source="dotenv-audit",
+            )
+        )
+    if plaintext_items:
+        sev = Severity.HIGH if loose_perms else Severity.MEDIUM
+        detail_lines = [f"Project: {path}", f"Plaintext .env: {', '.join(plaintext_items[:6])}"]
+        if loose_perms:
+            detail_lines.append(f"Loose POSIX permissions (>0600): {', '.join(loose_perms[:6])}")
+        findings.append(
+            Finding(
+                id=f"appsec:dotenv:plaintext:{safe_p}",
+                category="appsec",
+                severity=sev,
+                title=f"Secrets ({path.name}): {len(plaintext_items)} unencrypted .env file(s) on disk",
+                detail="\n".join(detail_lines),
+                remediation=_DOTENV_REMEDIATION,
+                source="dotenv-audit",
+            )
+        )
+    return findings
 
 
 def _run_sca(path: Path, safe_p: str) -> tuple[list[Finding], str]:
@@ -300,7 +446,7 @@ def run_check(config: dict) -> CheckResult:
 
     tools_status = {
         "sca": "osv-scanner" if which("osv-scanner") else ("trivy fs" if which("trivy") else "not installed"),
-        "secrets": "gitleaks" if which("gitleaks") else "not installed",
+        "secrets": "gitleaks + native dotenv-audit" if which("gitleaks") else "native dotenv-audit (gitleaks missing)",
         "iac": " + ".join(t for t, cmd in [("trivy config", "trivy"), ("hadolint", "hadolint")] if which(cmd)) or "not installed",
         "sast": ("semgrep (enabled)" if which("semgrep") else "not installed") if enable_sast else "on-demand (--sast)",
     }
@@ -337,6 +483,11 @@ def run_check(config: dict) -> CheckResult:
             tools_used.add(t)
             for f in f_list:
                 findings_by_id[f.id] = f
+            dotenv_findings = _audit_dotenv_files(p, sp)
+            if dotenv_findings:
+                tools_used.add("dotenv-audit")
+                for df_item in dotenv_findings:
+                    findings_by_id[df_item.id] = df_item
         if enable_iac:
             f_list, t = _run_iac(p, sp)
             tools_used.add(t)

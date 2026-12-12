@@ -1199,7 +1199,7 @@ def _collect_dlp_posture(
                 severity=Severity.LOW,
                 title=f"{len(sensitive_files)} sensitive credential/DB/env file(s) in user exposure folders",
                 detail=", ".join(sensitive_files[:8]),
-                remediation="Move credential databases, private bundles, .env files, or DB dumps out of Desktop/Downloads/Public/Temp into encrypted or restricted storage.",
+                remediation="Move credential databases, private bundles, .env files, or DB dumps out of Desktop/Downloads/Public/Temp into encrypted/restricted storage (chmod 600). Prefer SOPS + age (`sops exec-env`), dotenvx (`dotenvx encrypt`), or OS Keychain/DPAPI instead of plaintext .env files.",
                 source="filesystem metadata",
             )
         )
