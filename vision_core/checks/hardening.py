@@ -454,6 +454,111 @@ def _parse_linux_mac_status(
     return {"engine": "None", "mode": "Disabled", "enforcing": False}
 
 
+_CONFINED_SERVICE_CANDIDATES = frozenset(
+    {
+        "nginx",
+        "apache2",
+        "httpd",
+        "sshd",
+        "postgres",
+        "mysqld",
+        "mariadbd",
+        "redis-server",
+        "mongod",
+        "caddy",
+        "haproxy",
+        "smbd",
+        "named",
+        "dovecot",
+        "postfix",
+        "vsftpd",
+        "dockerd",
+        "containerd",
+    }
+)
+_RISKY_SELINUX_BOOLEANS = frozenset(
+    {
+        "httpd_execmem",
+        "allow_execstack",
+        "selinuxuser_execmod",
+        "domain_can_mmap_files",
+        "httpd_can_network_connect_db",
+    }
+)
+
+
+def _parse_apparmor_coverage(aa_status_out: str, proc_confinement: list[tuple[str, str]]) -> dict:
+    """Parse aa-status profile mode counts and /proc/<pid>/attr/current daemon confinement."""
+    aa_low = (aa_status_out or "").lower()
+    m_loaded = re.search(r"(\d+)\s+profiles?\s+are\s+loaded", aa_low)
+    m_enf = re.search(r"(\d+)\s+profiles?\s+are\s+in\s+enforce\s+mode", aa_low)
+    m_comp = re.search(r"(\d+)\s+profiles?\s+are\s+in\s+complain\s+mode", aa_low)
+    m_unconf_prof = re.search(
+        r"(\d+)\s+processes?\s+are\s+unconfined\s+but\s+have\s+a\s+profile\s+defined",
+        aa_low,
+    )
+
+    confined: set[str] = set()
+    unconfined: set[str] = set()
+    for comm, attr_cur in proc_confinement:
+        svc = (comm or "").strip().lower()
+        if svc not in _CONFINED_SERVICE_CANDIDATES:
+            continue
+        label = (attr_cur or "").strip().lower()
+        if not label:
+            continue
+        if label == "unconfined":
+            unconfined.add(svc)
+        else:
+            confined.add(svc)
+
+    return {
+        "engine": "AppArmor",
+        "profiles_loaded": int(m_loaded.group(1)) if m_loaded else 0,
+        "profiles_enforce": int(m_enf.group(1)) if m_enf else 0,
+        "profiles_complain": int(m_comp.group(1)) if m_comp else 0,
+        "unconfined_with_profile": int(m_unconf_prof.group(1)) if m_unconf_prof else 0,
+        "confined_services": sorted(confined),
+        "unconfined_services": sorted(unconfined - confined),
+    }
+
+
+def _parse_selinux_coverage(ps_ez_out: str, permissive_out: str, sebool_out: str) -> dict:
+    """Parse SELinux ps -eZ daemon contexts, permissive domains, and risky booleans."""
+    unconfined: set[str] = set()
+    for raw_line in (ps_ez_out or "").splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) < 5 or parts[0].upper() == "LABEL":
+            continue
+        label = parts[0].lower()
+        comm = Path(parts[-1]).name.lower()
+        if comm in _CONFINED_SERVICE_CANDIDATES and ("unconfined_service_t" in label or "unconfined_t" in label):
+            unconfined.add(comm)
+
+    permissive_domains: list[str] = []
+    for raw_line in (permissive_out or "").splitlines():
+        line = raw_line.strip()
+        low = line.lower()
+        if not line or low.startswith(("built-in", "customized", "selinux", "no ")):
+            continue
+        tok = line.split()[0]
+        if tok.endswith("_t") or tok.endswith("_u"):
+            permissive_domains.append(tok)
+
+    risky_booleans: list[str] = []
+    for raw_line in (sebool_out or "").splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*-->\s*on\b", raw_line.strip(), re.IGNORECASE)
+        if m and m.group(1).lower() in _RISKY_SELINUX_BOOLEANS:
+            risky_booleans.append(m.group(1))
+
+    return {
+        "engine": "SELinux",
+        "unconfined_services": sorted(unconfined),
+        "permissive_domains": sorted(set(permissive_domains)),
+        "risky_booleans": sorted(set(risky_booleans)),
+    }
+
+
 def _find_gtfobins_suid(suid_paths: list[str]) -> list[str]:
     """Filter SUID/SGID binary paths matching known GTFOBins privilege-escalation binaries."""
     matches: set[str] = set()
@@ -546,12 +651,45 @@ def _normalize_cfa_status(cfa_value: object) -> str | None:
     return None
 
 
+_CRITICAL_ASR_RULES: dict[str, str] = {
+    "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2": "Block LSASS credential stealing",
+    "d1e49aac-8f56-4280-b9ba-993a6d77406c": "Block PsExec/WMI process creations",
+    "d4f940ab-401b-4efc-aadc-ad5f3c50688a": "Block Office child processes",
+    "5beb7efe-fd9a-4556-801d-275e5ffc04cc": "Block obfuscated scripts",
+    "be9ba2d9-53ea-4cdc-84e5-9b1eeee46550": "Block executable content from email/webmail",
+    "3b576869-a4ec-4529-8536-b80a7769e899": "Block Office creating executable content",
+    "01443614-cd74-433a-b99e-2ecdc07bfc25": "Block untrusted/unsigned executables",
+    "e6db77e5-3df2-4cf1-b95a-636979351e5b": "Block WMI event subscription persistence",
+}
+
+
+def _normalize_asr_action(raw_action: object) -> str:
+    """Normalize Microsoft ASR rule action codes/names to block, audit, warn, or disabled."""
+    if raw_action is None:
+        return "unknown"
+    txt = str(raw_action).strip().lower()
+    if txt in ("1", "enabled", "block"):
+        return "block"
+    if txt in ("2", "auditmode", "audit"):
+        return "audit"
+    if txt in ("6", "warn"):
+        return "warn"
+    if txt in ("0", "disabled", "off"):
+        return "disabled"
+    return "unknown"
+
+
 def _parse_defender_evasion_prefs(payload: str | dict) -> dict:
     """Parse Defender Get-MpPreference + Get-MpComputerStatus JSON payload."""
     default = {
         "exclusions": [],
         "tamper_protected": None,
         "asr_rules_count": 0,
+        "asr_block_count": 0,
+        "asr_audit_count": 0,
+        "asr_disabled_count": 0,
+        "asr_missing_critical": [],
+        "asr_audit_critical": [],
         "controlled_folder_access": None,
     }
     data: dict | None = None
@@ -616,14 +754,79 @@ def _parse_defender_evasion_prefs(payload: str | dict) -> dict:
     else:
         tamper_protected = None
 
-    asr_ids = _as_str_list(data.get("AttackSurfaceReductionRules_Ids"))
+    asr_ids = [x.lower() for x in _as_str_list(data.get("AttackSurfaceReductionRules_Ids"))]
+    asr_actions = _as_str_list(data.get("AttackSurfaceReductionRules_Actions"))
+    asr_modes: dict[str, str] = {}
+    asr_block_count = 0
+    asr_audit_count = 0
+    asr_disabled_count = 0
+
+    for idx, guid in enumerate(asr_ids):
+        act = _normalize_asr_action(asr_actions[idx] if idx < len(asr_actions) else None)
+        asr_modes[guid] = act
+        if act == "block":
+            asr_block_count += 1
+        elif act == "audit":
+            asr_audit_count += 1
+        elif act == "disabled":
+            asr_disabled_count += 1
+
+    asr_missing_critical: list[str] = []
+    asr_audit_critical: list[str] = []
+    for guid, label in _CRITICAL_ASR_RULES.items():
+        mode = asr_modes.get(guid)
+        if mode is None or mode == "disabled":
+            asr_missing_critical.append(f"{label} ({guid})")
+        elif mode == "audit":
+            asr_audit_critical.append(f"{label} ({guid})")
+
     cfa_status = _normalize_cfa_status(data.get("EnableControlledFolderAccess"))
     return {
         "exclusions": exclusions,
         "tamper_protected": tamper_protected,
         "asr_rules_count": len(asr_ids),
+        "asr_block_count": asr_block_count,
+        "asr_audit_count": asr_audit_count,
+        "asr_disabled_count": asr_disabled_count,
+        "asr_missing_critical": asr_missing_critical,
+        "asr_audit_critical": asr_audit_critical,
         "controlled_folder_access": cfa_status,
     }
+
+
+def _parse_win_exploit_protection(raw_json: str) -> dict:
+    """Parse Get-ProcessMitigation -System JSON (0=NOTSET, 1=ON, 2=OFF)."""
+    if not raw_json or not raw_json.strip():
+        return {"checked": False, "disabled_controls": []}
+    try:
+        data = json.loads(raw_json.strip())
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {"checked": False, "disabled_controls": []}
+    if not isinstance(data, dict):
+        return {"checked": False, "disabled_controls": []}
+
+    def _is_off(section: str, key: str) -> bool:
+        sec_obj = data.get(section)
+        if not isinstance(sec_obj, dict):
+            return False
+        val = sec_obj.get(key)
+        if val is None:
+            return False
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val == 2
+        if isinstance(val, bool):
+            return not val
+        return str(val).strip().upper() in {"OFF", "FALSE", "DISABLED", "2"}
+
+    checks = [
+        ("Dep", "Enable", "DEP"),
+        ("Cfg", "Enable", "CFG"),
+        ("Sehop", "Enable", "SEHOP"),
+        ("Aslr", "BottomUp", "BottomUpASLR"),
+        ("Aslr", "ForceRelocateImages", "ForceRelocateImages"),
+    ]
+    disabled = [label for sec, key, label in checks if _is_off(sec, key)]
+    return {"checked": True, "disabled_controls": disabled}
 
 
 def _evaluate_win_lan_hardening(reg_state: dict) -> list[dict]:
@@ -1769,6 +1972,100 @@ def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
                 source="MAC",
             )
         )
+    elif mac_res["engine"] == "AppArmor":
+        proc_confinement: list[tuple[str, str]] = []
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            try:
+                for pdir in proc_root.iterdir():
+                    if not pdir.name.isdigit():
+                        continue
+                    try:
+                        comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                        attr_cur = (pdir / "attr" / "current").read_text(encoding="utf-8", errors="replace").strip()
+                        proc_confinement.append((comm, attr_cur))
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+        aa_cov = _parse_apparmor_coverage(aa_status_out, proc_confinement)
+        meta["mac_coverage"] = aa_cov
+        if aa_cov["unconfined_services"]:
+            findings.append(
+                Finding(
+                    id="hardening:linux:apparmor-unconfined-services",
+                    category="hardening",
+                    severity=Severity.LOW,
+                    title=f"AppArmor active, but {len(aa_cov['unconfined_services'])} running daemon(s) are unconfined",
+                    detail=(
+                        f"Unconfined services: {', '.join(aa_cov['unconfined_services'][:10])} "
+                        f"(profiles enforce={aa_cov['profiles_enforce']}, complain={aa_cov['profiles_complain']})."
+                    ),
+                    remediation=(
+                        "Install extra community profiles (`sudo apt install apparmor-profiles apparmor-profiles-extra`) "
+                        "or create profiles for exposed services, then enforce via `sudo aa-enforce /etc/apparmor.d/<profile>`."
+                    ),
+                    source="AppArmor",
+                )
+            )
+        if aa_cov["profiles_complain"] > 0 or aa_cov["unconfined_with_profile"] > 0:
+            findings.append(
+                Finding(
+                    id="hardening:linux:apparmor-complain-profiles",
+                    category="hardening",
+                    severity=Severity.LOW,
+                    title=(
+                        f"AppArmor has {aa_cov['profiles_complain']} complain profile(s) / "
+                        f"{aa_cov['unconfined_with_profile']} unconfined daemon(s) with profile"
+                    ),
+                    detail=(
+                        f"Loaded={aa_cov['profiles_loaded']}, Enforce={aa_cov['profiles_enforce']}, "
+                        f"Complain={aa_cov['profiles_complain']}, UnconfinedWithProfile={aa_cov['unconfined_with_profile']}."
+                    ),
+                    remediation="Switch complain-mode profiles to enforce (`sudo aa-enforce /etc/apparmor.d/<profile>`) and restart unconfined services.",
+                    source="AppArmor",
+                )
+            )
+    elif mac_res["engine"] == "SELinux":
+        ps_ez_out = ""
+        permissive_out = ""
+        sebool_out = ""
+        if which("ps"):
+            pz = run_cmd(["ps", "-eZ"], timeout=5)
+            if pz.returncode == 0:
+                ps_ez_out = pz.stdout
+        if which("semanage"):
+            sm = run_cmd(["semanage", "permissive", "-l"], timeout=5)
+            if sm.returncode == 0:
+                permissive_out = sm.stdout
+        if which("getsebool"):
+            gb = run_cmd(["getsebool", "-a"], timeout=5)
+            if gb.returncode == 0:
+                sebool_out = gb.stdout
+        se_cov = _parse_selinux_coverage(ps_ez_out, permissive_out, sebool_out)
+        meta["mac_coverage"] = se_cov
+        gap_parts: list[str] = []
+        if se_cov["unconfined_services"]:
+            gap_parts.append(f"unconfined_service_t daemons: {', '.join(se_cov['unconfined_services'][:8])}")
+        if se_cov["permissive_domains"]:
+            gap_parts.append(f"permissive domains: {', '.join(se_cov['permissive_domains'][:8])}")
+        if se_cov["risky_booleans"]:
+            gap_parts.append(f"risky booleans ON: {', '.join(se_cov['risky_booleans'][:8])}")
+        if gap_parts:
+            findings.append(
+                Finding(
+                    id="hardening:linux:selinux-coverage-gaps",
+                    category="hardening",
+                    severity=Severity.LOW,
+                    title="SELinux is Enforcing, but service confinement gaps were detected",
+                    detail=" | ".join(gap_parts),
+                    remediation=(
+                        "Assign proper SELinux types/labels (`restorecon -Rv`) to unconfined daemons, "
+                        "re-enforce permissive domains (`semanage permissive -d <domain>`), and disable risky booleans (`setsebool -P <bool> off`)."
+                    ),
+                    source="SELinux",
+                )
+            )
 
     # GTFOBins SUID/SGID binary audit
     if which("find"):
@@ -2740,6 +3037,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             "$out.ExclusionProcess = @($p.ExclusionProcess | Where-Object { $_ }); "
             "$out.ExclusionExtension = @($p.ExclusionExtension | Where-Object { $_ }); "
             "$out.AttackSurfaceReductionRules_Ids = @($p.AttackSurfaceReductionRules_Ids | Where-Object { $_ }); "
+            "$out.AttackSurfaceReductionRules_Actions = @($p.AttackSurfaceReductionRules_Actions | ForEach-Object { [string]$_ }); "
             "$out.EnableControlledFolderAccess = $p.EnableControlledFolderAccess } catch {}; "
             "try { $s = Get-MpComputerStatus -ErrorAction Stop; "
             "$out.IsTamperProtected = $s.IsTamperProtected } catch {}; "
@@ -2790,9 +3088,69 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
                             category="hardening",
                             severity=Severity.LOW,
                             title="No Microsoft Defender Attack Surface Reduction (ASR) rules configured",
-                            detail="AttackSurfaceReductionRules_Ids is empty.",
-                            remediation="Configure Microsoft Defender Attack Surface Reduction (ASR) rules via Group Policy, Intune, or Add-MpPreference.",
+                            detail="AttackSurfaceReductionRules_Ids is empty (0 of 8 critical ASR rules active).",
+                            remediation=(
+                                "Enable key ASR rules in Block mode via PowerShell (Admin), e.g.: "
+                                "Add-MpPreference -AttackSurfaceReductionRules_Ids "
+                                "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2,5beb7efe-fd9a-4556-801d-275e5ffc04cc,e6db77e5-3df2-4cf1-b95a-636979351e5b "
+                                "-AttackSurfaceReductionRules_Actions Enabled,Enabled,Enabled"
+                            ),
                             source="Get-MpPreference",
+                        )
+                    )
+                elif def_prefs["asr_block_count"] == 0 or def_prefs["asr_missing_critical"] or def_prefs["asr_audit_critical"]:
+                    missing_c = def_prefs["asr_missing_critical"]
+                    audit_c = def_prefs["asr_audit_critical"]
+                    summary_parts = [
+                        f"Configured={def_prefs['asr_rules_count']} (Block={def_prefs['asr_block_count']}, Audit={def_prefs['asr_audit_count']}, Disabled={def_prefs['asr_disabled_count']})"
+                    ]
+                    if missing_c:
+                        summary_parts.append(f"Missing critical ({len(missing_c)}): {', '.join(missing_c[:4])}")
+                    if audit_c:
+                        summary_parts.append(f"Audit-only critical ({len(audit_c)}): {', '.join(audit_c[:4])}")
+                    findings.append(
+                        Finding(
+                            id="hardening:win:defender-asr-partial",
+                            category="hardening",
+                            severity=Severity.LOW,
+                            title=f"Microsoft Defender ASR coverage is partial (Block={def_prefs['asr_block_count']}, Audit={def_prefs['asr_audit_count']})",
+                            detail=" | ".join(summary_parts),
+                            remediation="Promote Audit rules and add missing critical ASR rules in Block mode using `Add-MpPreference -AttackSurfaceReductionRules_Ids <GUID> -AttackSurfaceReductionRules_Actions Enabled`.",
+                            source="Get-MpPreference",
+                        )
+                    )
+                if def_prefs["controlled_folder_access"] == "Audit":
+                    findings.append(
+                        Finding(
+                            id="hardening:win:defender-cfa-audit",
+                            category="hardening",
+                            severity=Severity.LOW,
+                            title="Defender Controlled Folder Access is in Audit mode (not blocking)",
+                            detail="EnableControlledFolderAccess is set to AuditMode (2) rather than Enabled (1).",
+                            remediation="Switch to blocking mode via `Set-MpPreference -EnableControlledFolderAccess Enabled` once legitimate apps are allowlisted.",
+                            source="Get-MpPreference",
+                        )
+                    )
+
+        ep_res = run_cmd(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", "Get-ProcessMitigation -System | ConvertTo-Json -Depth 3 -Compress"],
+            timeout=10,
+        )
+        if ep_res.returncode == 0 and ep_res.stdout.strip():
+            ep_info = _parse_win_exploit_protection(ep_res.stdout)
+            if ep_info["checked"]:
+                tools_list.append("Get-ProcessMitigation")
+                meta["exploit_protection"] = ep_info
+                if ep_info["disabled_controls"]:
+                    findings.append(
+                        Finding(
+                            id="hardening:win:exploit-protection-gaps",
+                            category="hardening",
+                            severity=Severity.LOW,
+                            title=f"Windows System Exploit Protection explicitly disables: {', '.join(ep_info['disabled_controls'])}",
+                            detail="Get-ProcessMitigation -System reports disabled memory/control-flow mitigations.",
+                            remediation="Re-enable system mitigations via Windows Security -> Exploit protection or `Set-ProcessMitigation -System -Enable DEP,CFG,SEHOP`.",
+                            source="Get-ProcessMitigation",
                         )
                     )
 
