@@ -24,6 +24,7 @@ from vision_core.installer import (
     detect_missing_tools,
     has_graphical_ui,
     prompt_and_install_missing,
+    prompt_missing_prelaunch,
 )
 from vision_core.mitre import enrich_report_mitre
 from vision_core.models import Report, Severity
@@ -180,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         print(render_tools_catalog(collect_tool_readiness(), no_color=args.no_color))
         return 0
 
+    prelaunch_offered = False
+    if args.launch and not args.install_missing and sys.stdin.isatty():
+        prompt_missing_prelaunch()
+        prelaunch_offered = True
+
     base_dir = Path(__file__).resolve().parent
     config = load_config(args.config, base_dir=base_dir)
     if args.sast:
@@ -242,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     missing = detect_missing_tools(report)
     if args.install_missing:
         return prompt_and_install_missing(report)
-    if args.launch and missing and sys.stdin.isatty():
+    if args.launch and missing and sys.stdin.isatty() and not prelaunch_offered:
         print(
             f"[Tip] {len(missing)} optional tool(s) are not installed. "
             "Run 'python vision.py --install-missing' to install them interactively."

@@ -10,36 +10,23 @@ Built purely on the **Python 3 standard library** (**zero pip dependencies**, **
 
 ![Vision Static HTML Dashboard](docs/dashboard.png)
 
-## Quick Start (Cross-OS, Zero Python Packaging Deps)
+## Quick Start (One Command per OS, Zero Dependencies)
 
-- **Prerequisite**: **Python 3.10+** only (zero `pip install` needed).
-- **Universal Python entry point**:
+One command handles everything: verifies or offers to install Python 3 (`[y/N]`), prompts to install any missing optional security scanners (`[y/N]`), runs all 15 modules with `--diff`, and opens the static HTML dashboard on desktop (or falls back to clean CLI output over SSH/headless).
 
-```bash
-python vision.py --launch      # Windows (or python3 vision.py --launch on Linux/macOS)
-```
+- **Windows (PowerShell)**:
+  ```powershell
+  git clone https://github.com/dilezo/vision.git; cd vision; .\launch.ps1
+  ```
+- **Linux / macOS**:
+  ```bash
+  git clone https://github.com/dilezo/vision.git && cd vision && chmod +x launch.sh && ./launch.sh
+  ```
 
-`--launch` auto-detects the OS and whether a desktop GUI or headless/SSH session is active: on **Windows, macOS, and Linux desktops** it generates and opens the static HTML dashboard (`reports/vision-report.html`) alongside console output; in **SSH/headless sessions** it falls back cleanly to the CLI console. It always computes `--diff` against `state/last_report.json` and displays a tip if optional tools are missing.
-
-- **Zero-prerequisite bootstrap scripts (repo root)**:
-  - **Windows PowerShell**:
-    ```powershell
-    .\launch.ps1
-    ```
-  - **Linux / macOS**:
-    ```bash
-    chmod +x launch.sh
-    ./launch.sh
-    ```
-  These scripts verify that Python 3 is available, offer a `[y/N]` installation via `winget` (Windows) or `apt-get` / `dnf` / `pacman` / `apk` / `brew` (Linux/macOS) if Python is missing, and then launch `vision.py --launch`.
-
-- **Interactive missing-tool installer**:
-
-```bash
-python vision.py --install-missing
-```
-
-Reads `NOT INSTALLED` findings from the scan, prints the native package-manager commands for your OS, and prompts `[y/N]` before running anything.
+- **Power-User & CI CLI Flags** *(for custom scans or headless automation)*:
+  - `python vision.py --launch` (or `python3` on Linux/macOS): universal entry point if Python 3.10+ is already installed.
+  - `python vision.py --format all --diff`: generates CLI + JSON + HTML (`reports/vision-report.html`) non-interactively.
+  - `python vision.py --check <module>` / `--list-modules` / `--tools` / `--install-missing`: run a single module, inspect supported optional scanners, or trigger tool installation directly.
 
 ## Philosophy: "Posture Snapshot + Diff"
 

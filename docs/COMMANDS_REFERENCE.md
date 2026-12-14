@@ -38,7 +38,7 @@ python3 vision.py --tools
 
 | Flag | Description |
 | :--- | :--- |
-| `--launch` | Auto-detect OS and UI environment: generate & open the static HTML report on Windows/macOS/Linux desktops, or fall back to CLI console in SSH/headless sessions; always computes `--diff` and shows a tip if optional tools are missing. |
+| `--launch` | One-command launcher: offers `[y/N]` installation of missing optional tools on interactive TTYs before scanning, detects desktop UI vs SSH/headless, generates & opens the HTML report (or CLI console on SSH), and computes `--diff`. |
 | `--install-missing` | Inspect `NOT INSTALLED` findings, print native install commands for the current OS, and prompt `[y/N]` before installing any optional security tool. |
 | `--config PATH` | Path to a custom `config.json`. |
 | `--format console\|json\|html\|all` | Output format (default: `console`). |

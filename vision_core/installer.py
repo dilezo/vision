@@ -586,35 +586,8 @@ def detect_missing_tools(report: Report) -> list[dict]:
     return missing
 
 
-def prompt_and_install_missing(report: Report, auto_yes: bool = False) -> int:
-    """List missing optional tools and install them only after explicit user confirmation."""
-    missing = detect_missing_tools(report)
-    if not missing:
-        print("[Installer] No installable missing tools detected.")
-        return 0
-
-    print("\n[Installer] Detected missing optional tools:")
-    for idx, item in enumerate(missing, start=1):
-        cmd = item["install_cmd"]
-        print(f"  {idx}. {item['display_name']} ({item['tool']}) — {item['finding_title']}")
-        if cmd:
-            print(f"     Command: {_format_cmd(cmd)}")
-        else:
-            remed = item["remediation"] or "No automated package command for this platform."
-            print(f"     Manual : {remed}")
-        if item.get("note"):
-            print(f"     Note   : {item['note']}")
-
-    installable = [item for item in missing if item["install_cmd"]]
-    if not installable:
-        print("\n[Installer] No automated install commands are available for the detected tools on this platform.")
-        return 0
-
-    if not sys.stdin.isatty() and not auto_yes:
-        print("\nNon-interactive terminal: re-run interactively with --install-missing or run the commands above manually.")
-        return 0
-
-    print("")
+def _run_interactive_install_loop(installable: list[dict], auto_yes: bool = False) -> int:
+    """Prompt per tool ([y]es / [n]o / [a]ll / [q]uit) and execute native install commands."""
     install_all = auto_yes
     overall_rc = 0
     for item in installable:
@@ -656,3 +629,80 @@ def prompt_and_install_missing(report: Report, auto_yes: bool = False) -> int:
             overall_rc = 1
 
     return overall_rc
+
+
+def prompt_missing_prelaunch() -> int:
+    """Offer interactive installation of missing optional tools before running --launch scan."""
+    if not sys.stdin.isatty():
+        return 0
+
+    pkg_mgr = detect_os_pkg_manager()
+    readiness = collect_tool_readiness()
+    installable: list[dict] = []
+    for item in readiness:
+        if item["status"] != "not_installed":
+            continue
+        entry = TOOL_INSTALL_CATALOG.get(item["tool"], {})
+        cmd = _resolve_install_cmd(entry, pkg_mgr)
+        if not cmd:
+            continue
+        installable.append(
+            {
+                "tool": item["tool"],
+                "display_name": item["display_name"],
+                "install_cmd": cmd,
+            }
+        )
+
+    if not installable:
+        return 0
+
+    names_preview = ", ".join(item["display_name"] for item in installable[:6])
+    if len(installable) > 6:
+        names_preview += f", +{len(installable) - 6} more"
+    print(f"[Setup] {len(installable)} optional scanner(s) not installed ({names_preview}).")
+    try:
+        review = input("Review and install missing optional tools before scanning? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("")
+        return 0
+
+    if review not in {"y", "yes"}:
+        return 0
+
+    print("")
+    rc = _run_interactive_install_loop(installable, auto_yes=False)
+    print("")
+    return rc
+
+
+def prompt_and_install_missing(report: Report, auto_yes: bool = False) -> int:
+    """List missing optional tools and install them only after explicit user confirmation."""
+    missing = detect_missing_tools(report)
+    if not missing:
+        print("[Installer] No installable missing tools detected.")
+        return 0
+
+    print("\n[Installer] Detected missing optional tools:")
+    for idx, item in enumerate(missing, start=1):
+        cmd = item["install_cmd"]
+        print(f"  {idx}. {item['display_name']} ({item['tool']}) — {item['finding_title']}")
+        if cmd:
+            print(f"     Command: {_format_cmd(cmd)}")
+        else:
+            remed = item["remediation"] or "No automated package command for this platform."
+            print(f"     Manual : {remed}")
+        if item.get("note"):
+            print(f"     Note   : {item['note']}")
+
+    installable = [item for item in missing if item["install_cmd"]]
+    if not installable:
+        print("\n[Installer] No automated install commands are available for the detected tools on this platform.")
+        return 0
+
+    if not sys.stdin.isatty() and not auto_yes:
+        print("\nNon-interactive terminal: re-run interactively with --install-missing or run the commands above manually.")
+        return 0
+
+    print("")
+    return _run_interactive_install_loop(installable, auto_yes=auto_yes)
