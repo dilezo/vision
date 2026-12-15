@@ -39,7 +39,7 @@ python3 vision.py --tools
 
 | Flag | Description |
 | :--- | :--- |
-| `--launch` | One-command launcher: offers `[a]ll / [y]es (one by one) / [N]o` installation of missing optional tools (and bootstraps `pipx` automatically if missing) on interactive TTYs before scanning, detects desktop UI vs SSH/headless, generates & opens the HTML report (or CLI console on SSH), and computes `--diff`. |
+| `--launch` | One-command launcher: offers `[a]ll / [y]es (one by one) / [N]o` installation of missing optional tools (and bootstraps `pipx` automatically if missing; on Windows `pipx` runs with `PIPX_HOME=~/.local/pipx`, created upfront, to avoid Microsoft Store Python's `AppData` redirection and uv's missing-project-directory error) on interactive TTYs before scanning, detects desktop UI vs SSH/headless, generates & opens the HTML report (or CLI console on SSH), and computes `--diff`. |
 | `--install-missing` | Inspect `NOT INSTALLED` findings, print native install commands for the current OS, and prompt `[a]ll / [y]es (one by one) / [N]o` before installing any optional security tool (auto-bootstrapping `pipx` if required). |
 | `-y`, `--yes` | Auto-confirm installing all missing optional tools without per-tool prompts (use with `--install-missing` or `--launch`). |
 | `--config PATH` | Path to a custom `config.json`. |
@@ -59,7 +59,7 @@ python3 vision.py --tools
 | Script | Platform | Behavior |
 | :--- | :--- | :--- |
 | `./launch.sh` | Linux / macOS | Verifies `python3` (`3.10+`); if missing, prints the native install command (`apt-get`, `dnf`, `pacman`, `apk`, or `brew`), prompts `[y/N]` before installing, and executes `python3 vision.py --launch`. |
-| `.\launch.ps1` | Windows (PowerShell 5.1+ / 7+) | Verifies `python` / `py -3`; if missing, prints the `winget install --id Python.Python.3.12 -e --source winget` command, prompts `[y/N]` before installing, and executes `vision.py --launch`. |
+| `.\launch.ps1` | Windows (PowerShell 5.1+ / 7+) | Verifies `python` / `py -3`; if missing, prints the `winget install --id Python.Python.3.12 -e --source winget` command, prompts `[y/N]` before installing, and executes `vision.py --launch`. `Ctrl+C` exits cleanly with a single `Interrupted by user` line and exit code `130` (no traceback cascade). |
 
 ### Opt-In & Module Configuration Keys (`config.json`)
 

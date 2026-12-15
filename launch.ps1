@@ -2,6 +2,9 @@
 
 $ErrorActionPreference = "Stop"
 
+# 0xC000013A (STATUS_CONTROL_C_EXIT) as a signed Int32, and the POSIX-style 128 + SIGINT.
+$CtrlCExitCodes = @(130, -1073741510)
+
 function Find-Python3 {
     $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
     if ($pythonCmd) {
@@ -42,44 +45,64 @@ function Find-Python3 {
     return $null
 }
 
-$py = Find-Python3
-if (-not $py) {
+function Install-PythonWithWinget {
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     if (-not $winget) {
-        Write-Error "Python 3 was not found and winget is unavailable. Please install Python 3.12+ from https://www.python.org/downloads/ and re-run launch.ps1."
-        exit 1
+        Write-Host "Python 3 was not found and winget is unavailable. Please install Python 3.12+ from https://www.python.org/downloads/ and re-run launch.ps1." -ForegroundColor Red
+        return $false
     }
 
     Write-Host "Install command: winget install --id Python.Python.3.12 -e --source winget"
     $reply = Read-Host "Python 3 was not found. Install Python 3.12 via winget now? [y/N]"
     if ($reply -notmatch '^[yY]$') {
         Write-Host "Aborted: Python 3 is required to run Vision."
-        exit 1
+        return $false
     }
 
-    & $winget.Source install --id Python.Python.3.12 -e --source winget
+    & $winget.Source install --id Python.Python.3.12 -e --source winget | Out-Host
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "winget exited with code $LASTEXITCODE. Please install Python 3 manually and re-run launch.ps1."
-        exit $LASTEXITCODE
+        Write-Host "winget exited with code $LASTEXITCODE. Please install Python 3 manually and re-run launch.ps1." -ForegroundColor Red
+        return $false
     }
 
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $env:PATH = (@($machinePath, $userPath) | Where-Object { $_ }) -join ";"
+    return $true
+}
 
+$exitCode = 1
+$finished = $false
+try {
     $py = Find-Python3
-    if (-not $py) {
-        Write-Host "Python 3.12 was installed, but PATH has not updated in this session yet."
-        Write-Host "Please open a new terminal window and re-run launch.ps1."
-        exit 1
+    if (-not $py -and (Install-PythonWithWinget)) {
+        $py = Find-Python3
+        if (-not $py) {
+            Write-Host "Python 3.12 was installed, but PATH has not updated in this session yet."
+            Write-Host "Please open a new terminal window and re-run launch.ps1."
+        }
+    }
+
+    if ($py) {
+        $visionScript = Join-Path $PSScriptRoot "vision.py"
+        $prefix = @($py.Prefix)
+        & $py.Exe @prefix $visionScript --launch @args
+        $exitCode = $LASTEXITCODE
+    }
+    $finished = $true
+} catch {
+    $finished = $true
+    Write-Host "[Vision] Launcher error: $($_.Exception.Message)" -ForegroundColor Red
+    $exitCode = 1
+} finally {
+    # Ctrl+C stops the script without reaching catch: only finally runs, with $finished still false.
+    if (-not $finished) {
+        Write-Host "`n[Vision] Interrupted by user." -ForegroundColor Yellow
     }
 }
 
-$visionScript = Join-Path $PSScriptRoot "vision.py"
-if ($py.Prefix.Count -gt 0) {
-    $prefix = $py.Prefix
-    & $py.Exe @prefix $visionScript --launch @args
-} else {
-    & $py.Exe $visionScript --launch @args
+if ($CtrlCExitCodes -contains $exitCode) {
+    # Python already printed its own short "Interrupted" line; normalise the exit code.
+    exit 130
 }
-exit $LASTEXITCODE
+exit $exitCode

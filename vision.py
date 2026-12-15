@@ -264,4 +264,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # Ctrl+C: exit quietly instead of dumping a traceback (130 = 128 + SIGINT).
+        print("\n[Vision] Interrupted by user.", file=sys.stderr)
+        raise SystemExit(130) from None

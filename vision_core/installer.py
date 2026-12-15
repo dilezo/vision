@@ -594,6 +594,30 @@ _PIPX_PKG_MGR_CMDS: dict[str, list[str]] = {
 }
 
 
+def _pipx_env() -> dict[str, str]:
+    """Environment for pipx subprocesses, working around two Windows pitfalls.
+
+    1. Microsoft Store Python transparently redirects writes under %LOCALAPPDATA% into its
+       package sandbox, while uv (pipx's default backend when present) writes to the real
+       path: the venv is created in one place and looked up in the other.
+    2. pipx passes its home as UV_PROJECT before creating it, and uv >= 0.12 aborts with
+       "Project directory ... does not exist" on a first run.
+
+    Pinning PIPX_HOME outside AppData (~/.local/pipx, pipx's historical default) and creating
+    it beforehand avoids both. An explicit PIPX_HOME set by the user is kept.
+    """
+    env = dict(os.environ)
+    if os.name == "nt" and not env.get("PIPX_HOME", "").strip():
+        env["PIPX_HOME"] = str(Path.home() / ".local" / "pipx")
+    home = env.get("PIPX_HOME", "").strip()
+    if home:
+        try:
+            Path(home).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return env
+
+
 def _resolve_pipx_command() -> list[str] | None:
     """Return runnable pipx command prefix ('pipx' or 'python -m pipx') if available."""
     if shutil.which("pipx"):
@@ -604,6 +628,7 @@ def _resolve_pipx_command() -> list[str] | None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            env=_pipx_env(),
         )
         if proc.returncode == 0:
             return [sys.executable, "-m", "pipx"]
@@ -653,6 +678,9 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
         print(f"[Installer] Installing pipx: {_format_cmd(cand)}")
         try:
             proc = subprocess.run(cand, check=False)
+        except KeyboardInterrupt:
+            print("\n[Installer] pipx installation interrupted.")
+            return None
         except OSError as exc:
             print(f"[Installer] Failed to execute pipx installer ({_format_cmd(cand)}): {exc}")
             continue
@@ -666,6 +694,7 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         check=False,
+                        env=_pipx_env(),
                     )
                 except OSError:
                     pass
@@ -715,7 +744,9 @@ def _run_interactive_install_loop(
                 print(f"[Installer] Skipped {item['display_name']}.")
                 continue
 
+        run_env: dict[str, str] | None = None
         if cmd[0] == "pipx":
+            run_env = _pipx_env()
             if not pipx_checked:
                 pipx_prefix = _ensure_pipx_installed(resolved_pkg_mgr, auto_yes=install_all)
                 pipx_checked = True
@@ -732,7 +763,7 @@ def _run_interactive_install_loop(
 
         print(f"[Installer] Running: {_format_cmd(cmd)}")
         try:
-            proc = subprocess.run(cmd, check=False)
+            proc = subprocess.run(cmd, check=False, env=run_env)
             if proc.returncode == 0:
                 print(f"[Installer] {item['display_name']} installed successfully.")
             elif (
@@ -771,6 +802,9 @@ def _run_interactive_install_loop(
         except OSError as exc:
             print(f"[Installer] Failed to execute installer for {item['display_name']}: {exc}")
             overall_rc = 1
+        except KeyboardInterrupt:
+            print(f"\n[Installer] Interrupted during {item['display_name']}; remaining tools skipped.")
+            return 130
 
     if winget_admin_blocked:
         names = ", ".join(item["display_name"] for item in winget_admin_blocked)
