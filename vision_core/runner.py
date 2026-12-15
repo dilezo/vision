@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -104,8 +106,44 @@ def which(cmd: str) -> str | None:
     return _windows_fallback_which(cmd)
 
 
-def run_cmd(args: list[str], timeout: int = 30) -> CmdResult:
-    """Execute a command safely with shell=False, empty stdin, and explicit timeout."""
+# Background prefetch of independent commands: a module announces the commands it is about to
+# run, they start in parallel, and the later run_cmd() with identical args returns the result.
+_PREFETCH_POOL: ThreadPoolExecutor | None = None
+_PREFETCH: dict[tuple[str, ...], Future] = {}
+_PREFETCH_LOCK = threading.Lock()
+
+
+def prefetch_cmds(commands: list[tuple[list[str], int]]) -> None:
+    """Start (args, timeout) commands in the background for a later identical run_cmd(args).
+
+    Use only for commands whose output does not depend on anything the caller does in
+    between (read-only queries such as Get-HotFix or winget upgrade). A prefetched command
+    nobody consumes simply finishes and is discarded.
+    """
+    global _PREFETCH_POOL
+    with _PREFETCH_LOCK:
+        if _PREFETCH_POOL is None:
+            _PREFETCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vision-prefetch")
+        for args, timeout in commands:
+            key = tuple(str(a) for a in args)
+            if key not in _PREFETCH:
+                _PREFETCH[key] = _PREFETCH_POOL.submit(_execute, list(args), timeout)
+
+
+def run_cmd(args: list[str], timeout: int = 30, cwd: str | None = None) -> CmdResult:
+    """Execute a command safely with shell=False, empty stdin, and explicit timeout.
+
+    `cwd` sets the child's working directory; never os.chdir(): checks run in parallel threads.
+    """
+    if cwd is None:
+        with _PREFETCH_LOCK:
+            fut = _PREFETCH.pop(tuple(str(a) for a in args), None)
+        if fut is not None:
+            return fut.result()
+    return _execute(args, timeout, cwd)
+
+
+def _execute(args: list[str], timeout: int, cwd: str | None = None) -> CmdResult:
     if os.name == "nt" and args and not shutil.which(args[0]):
         # Bare tool names found only through the WinGet/MSI fallback must be run by full path.
         resolved = which(args[0])
@@ -119,6 +157,7 @@ def run_cmd(args: list[str], timeout: int = 30) -> CmdResult:
             text=False,
             timeout=timeout,
             shell=False,
+            cwd=cwd,
         )
         return CmdResult(
             returncode=proc.returncode,

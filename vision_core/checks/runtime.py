@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
-from vision_core.runner import run_cmd, which
+from vision_core.runner import prefetch_cmds, run_cmd, which
 from vision_core.sigma import evaluate_sigma_rules, load_sigma_rules
 from vision_core.win_trust import (
     TRUSTED_SIGNATURES,
@@ -1643,11 +1643,73 @@ def _run_linux_rootkit_checks(config: dict, findings: list[Finding], tools: list
     meta["rootkit_checks"] = rk_meta
 
 
+_CHECK_WINDOWS_RUNTIME_PS_DEF = (
+    "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureAge "
+    "| ConvertTo-Json -Compress"
+)
+
+_CHECK_WINDOWS_RUNTIME_PS_EV = (
+    "$since=(Get-Date).AddHours(-24); "
+    "(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since} -ErrorAction Stop | Measure-Object).Count"
+)
+
+_CHECK_WINDOWS_RUNTIME_PS_SVC = (
+    "Get-CimInstance Win32_Service -Filter \"StartMode='Auto' AND State!='Running'\" -ErrorAction Stop | "
+    "Where-Object { -not $_.DelayedAutoStart -and $_.ExitCode -ne 0 } | Select-Object -ExpandProperty Name | ConvertTo-Json -Compress"
+)
+
+_CHECK_WINDOWS_RUNTIME_PS_EV24 = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$since = (Get-Date).AddHours(-24); "
+    "$lc = 0; $ac = 0; $sp = 0; $wfp = @(); "
+    "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=1102,4697,4698,4720,4722,4724,4728,4732;StartTime=$since} -MaxEvents 200 -ErrorAction Stop)) { "
+    "if ($e.Id -eq 1102) { $lc++ } "
+    "elseif ($e.Id -eq 4697 -or $e.Id -eq 4698) { $sp++ } "
+    "else { $ac++ } } } catch {} "
+    "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=5447,5157;StartTime=$since} -MaxEvents 100 -ErrorAction Stop)) { "
+    "$m = if ($e.Message) { [string]$e.Message } else { '' }; "
+    "if ($m.Length -gt 800) { $m = $m.Substring(0, 800) }; "
+    "if ($e.Id -eq 5447 -or $m -match 'custom outbound filter|msmpeng|mssense|csfalcon|sentinel|cortex|carbonblack|edrsilencer') { "
+    "if ($wfp.Count -lt 50) { $wfp += [PSCustomObject]@{ Id=$e.Id; LogName='Security'; Detail=$m } } } } } catch {} "
+    "$cr = 0; $sv = @(); "
+    "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='System';Id=104,41,1001,7045;StartTime=$since} -MaxEvents 200 -ErrorAction Stop)) { "
+    "if ($e.Id -eq 104) { $lc++ } "
+    "elseif ($e.Id -eq 41 -or $e.Id -eq 1001) { $cr++ } "
+    "elseif ($e.Id -eq 7045 -and $sv.Count -lt 5) { "
+    "$sn = if ($e.Properties -and $e.Properties.Count -gt 0 -and $e.Properties[0].Value) { [string]$e.Properties[0].Value } "
+    "elseif ($e.Message) { ($e.Message -split '\\r?\\n')[0] } else { 'unknown' }; "
+    "$sn = $sn.Trim(); if ($sn.Length -gt 80) { $sn = $sn.Substring(0, 80) }; "
+    "$tm = if ($e.TimeCreated) { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; "
+    "$sv += [PSCustomObject]@{ name=$sn; time=$tm } } } } catch {} "
+    "$da = 0; "
+    "try { $da = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,5001;StartTime=$since} -MaxEvents 100 -ErrorAction Stop).Count } catch {} "
+    "$ps4104 = @(); "
+    "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational';Id=4104;StartTime=$since} -MaxEvents 40 -ErrorAction Stop)) { "
+    "$sb = if ($e.Properties -and $e.Properties.Count -ge 3 -and $e.Properties[2].Value) { [string]$e.Properties[2].Value } "
+    "elseif ($e.Message) { [string]$e.Message } else { '' }; "
+    "if ($sb.Length -gt 500) { $sb = $sb.Substring(0, 500) }; "
+    "$tm = if ($e.TimeCreated) { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; "
+    "$ps4104 += [PSCustomObject]@{ Id=$e.Id; Time=$tm; ScriptBlockText=$sb } } } catch {} "
+    "[PSCustomObject]@{ LogCleared=$lc; Crashes=$cr; NewServices=@($sv); DefenderAlerts=$da; AccountChanges=$ac; SecPersistence=$sp; WfpEvents=@($wfp); Ps4104Events=@($ps4104) } | ConvertTo-Json -Compress -Depth 4"
+)
+
+
 def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     tools: list[str] = []
     meta: dict = {}
     allowlist = list(config.get("runtime", {}).get("unsigned_allowlist", []) or [])
+
+    # Start the independent PowerShell queries now; they run while processes are enumerated
+    # and signatures verified below, instead of one after another (~0.7s startup each).
+    _ps = which("powershell") or which("pwsh")
+    if _ps:
+        prefetch_cmds([
+            ([_ps, "-NoProfile", "-NonInteractive", "-Command", _CHECK_WINDOWS_RUNTIME_PS_DEF], 15),
+            ([_ps, "-NoProfile", "-NonInteractive", "-Command", _CHECK_WINDOWS_RUNTIME_PS_EV], 15),
+            ([_ps, "-NoProfile", "-NonInteractive", "-Command", _CHECK_WINDOWS_RUNTIME_PS_SVC], 12),
+            ([_ps, "-NoProfile", "-NonInteractive", "-Command", _CHECK_WINDOWS_RUNTIME_PS_EV24], 12),
+        ])
 
     # 0. Live running processes & WinVerifyTrust offline Authenticode signatures (via Win32 API)
     all_procs = enumerate_windows_processes()
@@ -1733,10 +1795,7 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
 
     # 1. Windows Defender status
     tools.append("Defender")
-    ps_def = (
-        "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureAge "
-        "| ConvertTo-Json -Compress"
-    )
+    ps_def = _CHECK_WINDOWS_RUNTIME_PS_DEF
     res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_def], timeout=15)
     if res.returncode == 0 and res.stdout.strip():
         try:
@@ -1774,10 +1833,7 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
 
     # 2. Failed logons (Event ID 4625 in last 24h) - requires elevation on Windows
     tools.append("SecurityEventLog")
-    ps_ev = (
-        "$since=(Get-Date).AddHours(-24); "
-        "(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=$since} -ErrorAction Stop | Measure-Object).Count"
-    )
+    ps_ev = _CHECK_WINDOWS_RUNTIME_PS_EV
     ev_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_ev], timeout=15)
     if ev_res.returncode == 0 and ev_res.stdout.strip().isdigit():
         count = int(ev_res.stdout.strip())
@@ -1810,10 +1866,7 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
     # 3. Stopped Automatic (non-delayed) Windows services that did not exit cleanly.
     # ExitCode 0 means the service ran and stopped on its own (updaters, installers such as
     # GoogleUpdater or WslInstaller do this by design): that is not a failure.
-    ps_svc = (
-        "Get-CimInstance Win32_Service -Filter \"StartMode='Auto' AND State!='Running'\" -ErrorAction Stop | "
-        "Where-Object { -not $_.DelayedAutoStart -and $_.ExitCode -ne 0 } | Select-Object -ExpandProperty Name | ConvertTo-Json -Compress"
-    )
+    ps_svc = _CHECK_WINDOWS_RUNTIME_PS_SVC
     svc_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_svc], timeout=12)
     if svc_res.returncode == 0 and svc_res.stdout.strip():
         tools.append("Win32_Service")
@@ -1850,40 +1903,7 @@ def _check_windows_runtime(config: dict) -> tuple[list[Finding], str, dict]:
             pass
 
     # 4. Critical Windows Event Log triage (last 24h across Security, System, Defender, PowerShell)
-    ps_ev24 = (
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "$since = (Get-Date).AddHours(-24); "
-        "$lc = 0; $ac = 0; $sp = 0; $wfp = @(); "
-        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=1102,4697,4698,4720,4722,4724,4728,4732;StartTime=$since} -MaxEvents 200 -ErrorAction Stop)) { "
-        "if ($e.Id -eq 1102) { $lc++ } "
-        "elseif ($e.Id -eq 4697 -or $e.Id -eq 4698) { $sp++ } "
-        "else { $ac++ } } } catch {} "
-        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=5447,5157;StartTime=$since} -MaxEvents 100 -ErrorAction Stop)) { "
-        "$m = if ($e.Message) { [string]$e.Message } else { '' }; "
-        "if ($m.Length -gt 800) { $m = $m.Substring(0, 800) }; "
-        "if ($e.Id -eq 5447 -or $m -match 'custom outbound filter|msmpeng|mssense|csfalcon|sentinel|cortex|carbonblack|edrsilencer') { "
-        "if ($wfp.Count -lt 50) { $wfp += [PSCustomObject]@{ Id=$e.Id; LogName='Security'; Detail=$m } } } } } catch {} "
-        "$cr = 0; $sv = @(); "
-        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='System';Id=104,41,1001,7045;StartTime=$since} -MaxEvents 200 -ErrorAction Stop)) { "
-        "if ($e.Id -eq 104) { $lc++ } "
-        "elseif ($e.Id -eq 41 -or $e.Id -eq 1001) { $cr++ } "
-        "elseif ($e.Id -eq 7045 -and $sv.Count -lt 5) { "
-        "$sn = if ($e.Properties -and $e.Properties.Count -gt 0 -and $e.Properties[0].Value) { [string]$e.Properties[0].Value } "
-        "elseif ($e.Message) { ($e.Message -split '\\r?\\n')[0] } else { 'unknown' }; "
-        "$sn = $sn.Trim(); if ($sn.Length -gt 80) { $sn = $sn.Substring(0, 80) }; "
-        "$tm = if ($e.TimeCreated) { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; "
-        "$sv += [PSCustomObject]@{ name=$sn; time=$tm } } } } catch {} "
-        "$da = 0; "
-        "try { $da = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,5001;StartTime=$since} -MaxEvents 100 -ErrorAction Stop).Count } catch {} "
-        "$ps4104 = @(); "
-        "try { foreach ($e in @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational';Id=4104;StartTime=$since} -MaxEvents 40 -ErrorAction Stop)) { "
-        "$sb = if ($e.Properties -and $e.Properties.Count -ge 3 -and $e.Properties[2].Value) { [string]$e.Properties[2].Value } "
-        "elseif ($e.Message) { [string]$e.Message } else { '' }; "
-        "if ($sb.Length -gt 500) { $sb = $sb.Substring(0, 500) }; "
-        "$tm = if ($e.TimeCreated) { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; "
-        "$ps4104 += [PSCustomObject]@{ Id=$e.Id; Time=$tm; ScriptBlockText=$sb } } } catch {} "
-        "[PSCustomObject]@{ LogCleared=$lc; Crashes=$cr; NewServices=@($sv); DefenderAlerts=$da; AccountChanges=$ac; SecPersistence=$sp; WfpEvents=@($wfp); Ps4104Events=@($ps4104) } | ConvertTo-Json -Compress -Depth 4"
-    )
+    ps_ev24 = _CHECK_WINDOWS_RUNTIME_PS_EV24
     ev24_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_ev24], timeout=12)
     ps_4104_hits: list[dict] = []
     ps4104_raw: list[dict] = []

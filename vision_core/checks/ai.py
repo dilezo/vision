@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
@@ -486,33 +487,73 @@ def _parse_skillspector_json(payload: object, label: str) -> list[Finding]:
     return findings
 
 
+def _skill_dir_digest(sdir: Path, max_files: int = 500, max_bytes: int = 2_000_000) -> str:
+    """Content hash of a skill folder (relative paths + bytes), to skip identical copies.
+
+    The same skill is often installed for several agents (.claude, .cursor, .gemini...):
+    scanning each copy with skillspector costs ~2s apiece for identical results.
+    """
+    h = hashlib.sha256()
+    try:
+        files = sorted(p for p in sdir.rglob("*") if p.is_file())[:max_files]
+    except OSError:
+        return f"unreadable:{sdir}"
+    for fp in files:
+        try:
+            rel = fp.relative_to(sdir).as_posix()
+            h.update(rel.encode("utf-8", "replace") + b"\0")
+            if fp.stat().st_size <= max_bytes:
+                h.update(fp.read_bytes())
+        except OSError:
+            continue
+    return h.hexdigest()
+
+
+def _dedupe_skill_dirs(skill_dirs: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+    """Keep the first folder of each distinct skill content."""
+    seen: set[str] = set()
+    unique: list[tuple[str, Path]] = []
+    for label, sdir in skill_dirs:
+        digest = _skill_dir_digest(sdir)
+        if digest not in seen:
+            seen.add(digest)
+            unique.append((label, sdir))
+    return unique
+
+
+def _skillspector_one(label: str, sdir: Path) -> list[Finding]:
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = Path(tmpdir) / "report.json"
+            res = run_cmd(
+                ["skillspector", "scan", str(sdir), "--no-llm", "--format", "json", "--output", str(out_file)],
+                timeout=45,
+            )
+            payload: object | None = None
+            if out_file.is_file():
+                try:
+                    payload = json.loads(out_file.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, json.JSONDecodeError):
+                    payload = None
+            if payload is None and res.stdout:
+                payload = _extract_json_payload(res.stdout)
+            if payload is not None:
+                return _parse_skillspector_json(payload, label)
+    except OSError:
+        pass
+    return []
+
+
 def _run_skillspector(skill_dirs: list[tuple[str, Path]]) -> tuple[bool, list[Finding]]:
-    """Run NVIDIA skillspector offline (--no-llm) if installed."""
+    """Run NVIDIA skillspector offline (--no-llm) if installed, on distinct skills in parallel."""
     if not which("skillspector"):
         return False, []
 
+    targets = _dedupe_skill_dirs(skill_dirs)[:20]
     findings: list[Finding] = []
-    for label, sdir in skill_dirs[:20]:
-        try:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                out_file = Path(tmpdir) / "report.json"
-                res = run_cmd(
-                    ["skillspector", "scan", str(sdir), "--no-llm", "--format", "json", "--output", str(out_file)],
-                    timeout=45,
-                )
-                payload: object | None = None
-                if out_file.is_file():
-                    try:
-                        payload = json.loads(out_file.read_text(encoding="utf-8", errors="replace"))
-                    except (OSError, json.JSONDecodeError):
-                        payload = None
-                if payload is None and res.stdout:
-                    payload = _extract_json_payload(res.stdout)
-                if payload is not None:
-                    findings.extend(_parse_skillspector_json(payload, label))
-        except OSError:
-            continue
-
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="skillspector") as pool:
+        for result in pool.map(lambda t: _skillspector_one(*t), targets):
+            findings.extend(result)
     return True, findings
 
 
@@ -582,13 +623,39 @@ def _parse_agent_scan_json(payload: object, source_bin: str) -> list[Finding]:
     return findings
 
 
-def _run_agent_scan() -> tuple[str | None, list[Finding]]:
-    """Run snyk-agent-scan (or legacy mcp-scan) locally if installed."""
+def _run_agent_scan(allow_mcp_servers: bool = False) -> tuple[str | None, list[Finding]]:
+    """Run snyk-agent-scan (or legacy mcp-scan) locally if installed and allowed.
+
+    Agent Scan has to start every stdio MCP server (and contact remote ones) and asks for
+    consent on each; unattended it just waits until the timeout (~45s) and reports nothing.
+    It therefore only runs when ai.agent_scan_allow_mcp_servers is true in config.json.
+    """
     bin_name = "snyk-agent-scan" if which("snyk-agent-scan") else ("mcp-scan" if which("mcp-scan") else None)
     if not bin_name:
         return None, []
+    if not allow_mcp_servers:
+        return None, [
+            Finding(
+                id="ai:agent-scan:consent-required",
+                category="ai",
+                severity=Severity.INFO,
+                title=f"{bin_name} installed but skipped (it must launch your MCP servers)",
+                detail=(
+                    "Agent Scan starts each stdio MCP server and contacts remote ones; it prompts for consent "
+                    "per server and cannot run unattended."
+                ),
+                remediation=(
+                    "Set ai.agent_scan_allow_mcp_servers to true in config.json to run it with "
+                    "--dangerously-run-mcp-servers, or run it manually."
+                ),
+                source=bin_name,
+            )
+        ]
 
-    res = run_cmd([bin_name, "--json"], timeout=45)
+    res = run_cmd(
+        [bin_name, "scan", "--json", "--dangerously-run-mcp-servers", "--suppress-mcpserver-io", "true"],
+        timeout=45,
+    )
     payload = _extract_json_payload(res.stdout)
     if payload is None:
         return bin_name, []
@@ -640,7 +707,7 @@ def run_check(config: dict) -> CheckResult:
     agent_scan_bin: str | None = None
     if ai_cfg.get("run_external_scanners", True):
         skillspector_ran, sp_findings = _run_skillspector(skill_dirs)
-        agent_scan_bin, as_findings = _run_agent_scan()
+        agent_scan_bin, as_findings = _run_agent_scan(bool(ai_cfg.get("agent_scan_allow_mcp_servers", False)))
         ext_findings.extend(sp_findings)
         ext_findings.extend(as_findings)
 

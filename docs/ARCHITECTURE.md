@@ -29,7 +29,7 @@ config.example.json        # Default configuration template
 vision_core/
   models.py                # Severity (incl. NOT INSTALLED), Finding, CheckResult, Report
   config.py                # JSON config loader with deep-merge defaults
-  runner.py                # Safe subprocess wrapper (shell=False, timeout, stdin=DEVNULL); which() also finds WinGet Links/Packages & MSI tools not yet on PATH
+  runner.py                # Safe subprocess wrapper (shell=False, timeout, stdin=DEVNULL, cwd=); prefetch_cmds() background prefetch; which() also finds WinGet Links/Packages & MSI tools not yet on PATH
   diff.py                  # Baseline comparison against state/last_report.json
   history.py               # Rotating local scan history (state/history.jsonl)
   checks/
@@ -50,7 +50,7 @@ vision_core/
   output/
     console.py             # Local terminal dashboard (ANSI auto, ASCII-safe)
     html.py                # Standalone Master-Detail HTML dashboard (Action Required vs Visibility)
-    progress.py            # stderr TTY-only spinner: 'Scanning [i/N] module... Ns' while checks run
+    progress.py            # stderr TTY-only spinner: 'Scanning [done/N done] <running modules>... Ns' while checks run
 deploy/
   linux/                   # install.sh, vision.service, vision.timer
   windows/                 # run-vision.ps1, register-task.ps1
@@ -58,12 +58,13 @@ deploy/
 
 ## 3. Module Contract
 
-Every module in `vision_core/checks/<name>.py` exposes `run_check(config: dict) -> CheckResult` and follows 4 rules:
+Every module in `vision_core/checks/<name>.py` exposes `run_check(config: dict) -> CheckResult` and follows 5 rules:
 
 1. **Graceful degradation**: never crash on missing binaries or unprivileged runs; return `Severity.NOT_INSTALLED` (missing optional CLI) or `Severity.OK` with an `INFO` note.
 2. **Deterministic `Finding.id`**: sort lists before hashing so `diff.py` never generates false-positive diffs.
 3. **Bounded timeouts**: pass explicit `timeout` values to `vision_core.runner.run_cmd()`.
 4. **Zero unsolicited network traffic**: no outbound connection unless remote targets (`crypto.tls_targets`) are explicitly configured.
+5. **Thread-safe**: `vision.py` runs up to 6 modules concurrently (`ThreadPoolExecutor`, report order = registry order). Never `os.chdir()` or mutate `os.environ`; pass `cwd=` to `run_cmd()`. Independent read-only commands can be started early with `runner.prefetch_cmds([(args, timeout), ...])`: the later `run_cmd(args)` with identical args returns the prefetched result.
 
 ## 4. JSON Output Schema (`--format json`)
 

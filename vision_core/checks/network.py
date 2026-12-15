@@ -10,9 +10,10 @@ import json
 import os
 import re
 import sys
+import time
 
 from vision_core.models import CheckResult, Finding, Severity
-from vision_core.runner import run_cmd, which
+from vision_core.runner import prefetch_cmds, run_cmd, which
 
 try:
     from vision_core.win_trust import is_suspicious_exec_path
@@ -189,15 +190,36 @@ def _scan_linux_sockets() -> tuple[list[dict], str, bool]:
     return listeners, "none", False
 
 
+_PID_MAP_CACHE: tuple[float, dict[str, str]] | None = None
+
+
 def _windows_pid_map() -> dict[str, str]:
+    """PID -> image name via the in-process Toolhelp32 snapshot (tasklist took ~2.5s per call).
+
+    Cached for a few seconds: the network module asks twice within one scan.
+    """
+    global _PID_MAP_CACHE
+    now = time.monotonic()
+    if _PID_MAP_CACHE is not None and now - _PID_MAP_CACHE[0] < 10:
+        return dict(_PID_MAP_CACHE[1])
     mapping: dict[str, str] = {}
-    res = run_cmd(["tasklist", "/FO", "CSV", "/NH"], timeout=10)
-    if res.returncode != 0 or not res.stdout.strip():
-        return mapping
-    for row in csv.reader(io.StringIO(res.stdout)):
-        if len(row) >= 2 and row[1].strip().isdigit():
-            mapping[row[1].strip()] = row[0].strip()
-    return mapping
+    try:
+        from vision_core.win_trust import enumerate_windows_processes
+
+        for proc in enumerate_windows_processes():
+            name = str(proc.get("name") or "").strip()
+            if name:
+                mapping[str(proc.get("pid"))] = name
+    except Exception:
+        mapping = {}
+    if not mapping:
+        res = run_cmd(["tasklist", "/FO", "CSV", "/NH"], timeout=10)
+        if res.returncode == 0 and res.stdout.strip():
+            for row in csv.reader(io.StringIO(res.stdout)):
+                if len(row) >= 2 and row[1].strip().isdigit():
+                    mapping[row[1].strip()] = row[0].strip()
+    _PID_MAP_CACHE = (now, mapping)
+    return dict(mapping)
 
 
 def _scan_windows_sockets() -> tuple[list[dict], str, bool]:
@@ -1183,6 +1205,29 @@ def _subtract_blocked_ports(public_ports: set[str], blocked: set[str]) -> set[st
     return result
 
 
+_CHECK_WINDOWS_FIREWALL_PF_CMD = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$rules = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop); "
+    "$pm = @{}; Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | ForEach-Object { $pm[$_.InstanceID] = $_ }; "
+    "$am = @{}; Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | ForEach-Object { $am[$_.InstanceID] = $_ }; "
+    "$out = foreach ($r in $rules) { "
+    "$p = $pm[$r.InstanceID]; $a = $am[$r.InstanceID]; "
+    "$lp = if ($p) { [string]$p.LocalPort } else { '' }; "
+    "$pr = if ($p) { [string]$p.Protocol } else { '' }; "
+    "$app = if ($a) { [string]$a.Program } else { '' }; "
+    "if ($lp -match '^\\d+$' -or ($app -and $app -ne 'Any')) { "
+    "[PSCustomObject]@{ DisplayName=$r.DisplayName; Profile=[string]$r.Profile; Protocol=$pr; LocalPort=$lp; Program=$app } "
+    "} }; "
+    # Enabled inbound Block rules: in Windows Firewall, Block always wins over Allow.
+    "$blk = foreach ($b in @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue)) { "
+    "$p = $pm[$b.InstanceID]; "
+    "if ($p -and [string]$p.LocalPort -match '^[\\d,\\- ]+$') { "
+    "[PSCustomObject]@{ Profile=[string]$b.Profile; Protocol=[string]$p.Protocol; LocalPort=[string]$p.LocalPort } "
+    "} }; "
+    "[PSCustomObject]@{ Count=$rules.Count; Rules=@($out); Blocks=@($blk) } | ConvertTo-Json -Compress -Depth 3"
+)
+
+
 def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     meta: dict = {"fw_active": False, "fw_known_rules": False, "fw_public_ports": [], "fw_public_apps": []}
@@ -1213,27 +1258,7 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
 
     ps_exe = which("powershell") or which("pwsh")
     if ps_exe:
-        pf_cmd = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "$rules = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop); "
-            "$pm = @{}; Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | ForEach-Object { $pm[$_.InstanceID] = $_ }; "
-            "$am = @{}; Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | ForEach-Object { $am[$_.InstanceID] = $_ }; "
-            "$out = foreach ($r in $rules) { "
-            "$p = $pm[$r.InstanceID]; $a = $am[$r.InstanceID]; "
-            "$lp = if ($p) { [string]$p.LocalPort } else { '' }; "
-            "$pr = if ($p) { [string]$p.Protocol } else { '' }; "
-            "$app = if ($a) { [string]$a.Program } else { '' }; "
-            "if ($lp -match '^\\d+$' -or ($app -and $app -ne 'Any')) { "
-            "[PSCustomObject]@{ DisplayName=$r.DisplayName; Profile=[string]$r.Profile; Protocol=$pr; LocalPort=$lp; Program=$app } "
-            "} }; "
-            # Enabled inbound Block rules: in Windows Firewall, Block always wins over Allow.
-            "$blk = foreach ($b in @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue)) { "
-            "$p = $pm[$b.InstanceID]; "
-            "if ($p -and [string]$p.LocalPort -match '^[\\d,\\- ]+$') { "
-            "[PSCustomObject]@{ Profile=[string]$b.Profile; Protocol=[string]$p.Protocol; LocalPort=[string]$p.LocalPort } "
-            "} }; "
-            "[PSCustomObject]@{ Count=$rules.Count; Rules=@($out); Blocks=@($blk) } | ConvertTo-Json -Compress -Depth 3"
-        )
+        pf_cmd = _CHECK_WINDOWS_FIREWALL_PF_CMD
         pf_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", pf_cmd], timeout=15)
         if pf_res.returncode == 0 and pf_res.stdout.strip():
             try:
@@ -2490,6 +2515,18 @@ def run_check(config: dict) -> CheckResult:
     net_cfg = config.get("network", {})
     whitelist = set(int(p) for p in net_cfg.get("exposed_ports_whitelist", [80, 443]))
     outbound_whitelist = set(int(p) for p in net_cfg.get("outbound_ports_whitelist", [53, 80, 123, 443]))
+    if os.name == "nt":
+        # Independent read-only queries: start them together instead of one after another.
+        prefetch: list[tuple[list[str], int]] = [
+            (["ipconfig"], 6),
+            (["netstat", "-ano"], 15),
+            (["netsh", "advfirewall", "show", "allprofiles", "state"], 10),
+            (["netsh", "advfirewall", "show", "allprofiles", "firewallpolicy"], 4),
+        ]
+        _ps = which("powershell") or which("pwsh")
+        if _ps:
+            prefetch.append(([_ps, "-NoProfile", "-NonInteractive", "-Command", _CHECK_WINDOWS_FIREWALL_PF_CMD], 15))
+        prefetch_cmds(prefetch)
     virtual_ips = _detect_virtual_switch_ips()
     fw_meta: dict = {}
     if os.name == "nt":

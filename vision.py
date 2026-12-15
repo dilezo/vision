@@ -11,6 +11,7 @@ import platform
 import sys
 import webbrowser
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,14 +75,36 @@ def elevation_context() -> tuple[bool, str]:
     )
 
 
+_SCAN_WORKERS = 6
+
+
+def _running_label(futures: dict) -> str:
+    """Names of the modules still running, for the progress line."""
+    pending = [name for fut, name in futures.items() if not fut.done()]
+    if not pending:
+        return "finalizing"
+    return ", ".join(pending[:3]) + (f" +{len(pending) - 3}" if len(pending) > 3 else "")
+
+
 def build_report(config: dict, only_check: str | None = None) -> Report:
     """Execute selected check modules and aggregate summary counts."""
-    checks = []
     selected = [(name, fn) for name, fn in CHECK_REGISTRY if not only_check or name == only_check]
-    with ScanProgress(total=len(selected)) as progress:
-        for idx, (name, fn) in enumerate(selected, start=1):
-            progress.update(idx, name)
-            checks.append(fn(config))
+    results: dict[str, object] = {}
+    # Modules mostly wait on external commands: run them concurrently. Report order stays
+    # the registry order whatever the completion order.
+    pool = ThreadPoolExecutor(max_workers=max(1, min(_SCAN_WORKERS, len(selected))), thread_name_prefix="vision-check")
+    try:
+        with ScanProgress(total=len(selected)) as progress:
+            futures = {pool.submit(fn, config): name for name, fn in selected}
+            progress.update(0, _running_label(futures))
+            for fut in as_completed(futures):
+                results[futures[fut]] = fut.result()
+                progress.update(len(results), _running_label(futures))
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    checks = [results[name] for name, _ in selected]
 
     counts = Counter()
     for chk in checks:

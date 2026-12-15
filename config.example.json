@@ -76,6 +76,7 @@
   "ai": {
     "enabled": true,
     "run_external_scanners": true,
+    "agent_scan_allow_mcp_servers": false,
     "extra_mcp_configs": [],
     "extra_skill_paths": []
   },
