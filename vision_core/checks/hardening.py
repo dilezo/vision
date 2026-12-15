@@ -1069,7 +1069,10 @@ def _parse_linux_ad_audit(tool_name: str, returncode: int, stdout: str) -> dict:
     return {"tool": tool_name, "healthy": healthy, "errors": errors, "summary": summary}
 
 
-_SENSITIVE_DLP_EXTS = frozenset({".kdbx", ".pfx", ".p12", ".ovpn", ".sql", ".sqlite", ".sqlite3"})
+_SENSITIVE_DLP_EXTS = frozenset({".kdbx", ".pfx", ".p12", ".ovpn", ".sql", ".sqlite", ".sqlite3", ".tfstate", ".rdb", ".bak"})
+_SENSITIVE_DLP_EXACT_NAMES = frozenset(
+    {"dump.rdb", "terraform.tfstate", "terraform.tfstate.backup", "config.bak", "wp-config.php", "laravel.log", "litellm_config.yaml"}
+)
 _DOTENV_SAFE_SUFFIXES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.test"})
 _STAGING_ARCHIVE_EXTS = (".zip", ".7z", ".tar.gz", ".tgz", ".rar")
 _STAGING_ARCHIVE_MIN_BYTES = 100 * 1024 * 1024
@@ -1235,7 +1238,7 @@ def _scan_dlp_exposed_files(
                     name_low not in _DOTENV_SAFE_SUFFIXES
                 )
                 suffix = Path(name_low).suffix
-                if is_dotenv or suffix in _SENSITIVE_DLP_EXTS:
+                if is_dotenv or suffix in _SENSITIVE_DLP_EXTS or name_low in _SENSITIVE_DLP_EXACT_NAMES:
                     if len(sensitive_files) < 15:
                         sensitive_files.append(entry.path)
 
@@ -1248,6 +1251,175 @@ def _scan_dlp_exposed_files(
     return {
         "sensitive_files": sensitive_files,
         "staging_archives": staging_archives,
+    }
+
+
+_CRED_PLACEHOLDER_VALUES = frozenset({"", "changeme", "example", "replace_me", "your_key_here", "xxx", "none", "null"})
+_SHELL_HISTORY_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"Authorization\s*:\s*Bearer\s+\S{8,}", re.IGNORECASE),
+    re.compile(r"AWS_SECRET_ACCESS_KEY\s*=\s*['\"]?[^$\s'\"]{8,}", re.IGNORECASE),
+    re.compile(r"(?:^|\s)export\s+[A-Za-z0-9_]*(?:SECRET|TOKEN|API[_-]?KEY|PASSWORD)\s*=\s*['\"]?[^$\s'\"]{6,}", re.IGNORECASE),
+    re.compile(r"\b(?:mysql|psql|redis-cli)\b[^\n]*?(?:\s-p[^\s-]\S*|\s-a\s+\S+)", re.IGNORECASE),
+    re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,})\b"),
+)
+
+
+def _audit_local_dev_credentials(home: Path, is_posix: bool) -> dict:
+    """Audit home-directory cloud/dev credential files and shell history without logging secrets."""
+    cred_items: list[dict] = []
+    has_loose_perms = False
+
+    def _safe_is_file(fpath: Path) -> bool:
+        try:
+            return fpath.is_file()
+        except OSError:
+            return False
+
+    def _check_perm(fpath: Path) -> bool:
+        nonlocal has_loose_perms
+        if not is_posix:
+            return False
+        try:
+            if (os.stat(fpath).st_mode & 0o077) != 0:
+                has_loose_perms = True
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _add_cred(fpath: Path, reason: str) -> None:
+        loose = _check_perm(fpath)
+        cred_items.append({"path": str(fpath), "reason": reason, "loose_perm": loose})
+
+    def _read_head(fpath: Path, limit: int = 131072) -> str:
+        try:
+            with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                return fh.read(limit)
+        except OSError:
+            return ""
+
+    # 1. ~/.aws/credentials
+    aws_creds = home / ".aws" / "credentials"
+    if _safe_is_file(aws_creds):
+        txt = _read_head(aws_creds)
+        has_aws_secret = False
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip().lower() in {"aws_secret_access_key", "aws_access_key_id"}:
+                val = v.strip().strip("\"'").lower()
+                if val and val not in _CRED_PLACEHOLDER_VALUES and not val.startswith(("<", "${")):
+                    has_aws_secret = True
+                    break
+        if has_aws_secret:
+            _add_cred(aws_creds, "plaintext static AWS credentials")
+
+    # 2. ~/.docker/config.json
+    docker_cfg = home / ".docker" / "config.json"
+    if _safe_is_file(docker_cfg):
+        txt = _read_head(docker_cfg)
+        try:
+            djson = json.loads(txt)
+        except json.JSONDecodeError:
+            djson = None
+        if isinstance(djson, dict):
+            has_store = bool(djson.get("credsStore") or djson.get("credHelpers"))
+            auths = djson.get("auths") if isinstance(djson.get("auths"), dict) else {}
+            plaintext_regs = [
+                reg
+                for reg, obj in auths.items()
+                if isinstance(obj, dict) and str(obj.get("auth") or "").strip()
+            ]
+            if plaintext_regs and not has_store:
+                _add_cred(docker_cfg, f"plaintext base64 Docker auth ({len(plaintext_regs)} registry) without credsStore")
+
+    # 3. ~/.kube/config
+    kube_cfg = home / ".kube" / "config"
+    if _safe_is_file(kube_cfg):
+        txt = _read_head(kube_cfg)
+        if re.search(r"^\s*(?:client-key-data|token|password)\s*:\s*\S+", txt, re.MULTILINE):
+            _add_cred(kube_cfg, "kubeconfig contains inline client key/token")
+        elif _check_perm(kube_cfg):
+            cred_items.append({"path": str(kube_cfg), "reason": "kubeconfig permissions wider than 0600", "loose_perm": True})
+
+    # 4. ~/.npmrc
+    npmrc = home / ".npmrc"
+    if _safe_is_file(npmrc):
+        txt = _read_head(npmrc)
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if not s or s.startswith(("#", ";")):
+                continue
+            m = re.match(r"^(?:.*:)?_auth(?:Token)?\s*=\s*(.+)$", s)
+            if m:
+                val = m.group(1).strip().strip("\"'")
+                if val and not val.startswith("${") and val.lower() not in _CRED_PLACEHOLDER_VALUES:
+                    _add_cred(npmrc, "plaintext npm auth token")
+                    break
+
+    # 5. ~/.pypirc
+    pypirc = home / ".pypirc"
+    if _safe_is_file(pypirc):
+        txt = _read_head(pypirc)
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if not s or s.startswith(("#", ";", "[")):
+                continue
+            m = re.match(r"^password\s*[:=]\s*(.+)$", s, re.IGNORECASE)
+            if m:
+                val = m.group(1).strip().strip("\"'")
+                if val and not val.startswith(("$", "<")) and val.lower() not in _CRED_PLACEHOLDER_VALUES:
+                    _add_cred(pypirc, "plaintext PyPI token/password")
+                    break
+
+    # 6. LiteLLM configs
+    for llm_cfg in (home / ".config" / "litellm" / "config.yaml", home / "litellm_config.yaml"):
+        if _safe_is_file(llm_cfg):
+            txt = _read_head(llm_cfg)
+            for ln in txt.splitlines():
+                m = re.match(r"^\s*api_key\s*:\s*(.+)$", ln)
+                if m:
+                    val = m.group(1).strip().strip("\"'")
+                    if val and not val.startswith(("os.environ/", "os.getenv", "${")) and val.lower() not in _CRED_PLACEHOLDER_VALUES:
+                        _add_cred(llm_cfg, "plaintext LiteLLM api_key")
+                        break
+
+    # 7. Shell history secret counts (never store raw command lines!)
+    hist_candidates = [home / ".bash_history", home / ".zsh_history"]
+    if not is_posix:
+        hist_candidates.append(home / "AppData" / "Roaming" / "Microsoft" / "Windows" / "PowerShell" / "PSReadLine" / "ConsoleHost_history.txt")
+
+    history_leaks: list[dict] = []
+    for hpath in hist_candidates:
+        if not _safe_is_file(hpath):
+            continue
+        try:
+            with hpath.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size > 524288:
+                    fh.seek(size - 524288)
+                else:
+                    fh.seek(0)
+                raw_txt = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+
+        cnt = 0
+        for ln in raw_txt.splitlines():
+            if len(ln) > 1000:
+                continue
+            if any(rx.search(ln) for rx in _SHELL_HISTORY_SECRET_RES):
+                cnt += 1
+        if cnt > 0:
+            history_leaks.append({"file": str(hpath), "count": cnt})
+
+    return {
+        "cred_items": cred_items,
+        "has_loose_perms": has_loose_perms,
+        "history_leaks": history_leaks,
     }
 
 
@@ -1420,10 +1592,50 @@ def _collect_dlp_posture(
             )
         )
 
+    dev_creds = _audit_local_dev_credentials(Path.home(), is_posix=(os.name != "nt"))
+    cred_items = dev_creds["cred_items"]
+    history_leaks = dev_creds["history_leaks"]
+    if cred_items:
+        cred_sev = Severity.HIGH if dev_creds["has_loose_perms"] else Severity.MEDIUM
+        cred_preview = "; ".join(
+            f"{c['path']} ({c['reason']}{', loose perms >0600' if c['loose_perm'] else ''})"
+            for c in cred_items[:6]
+        )
+        findings.append(
+            Finding(
+                id="hardening:dlp:dev-credentials",
+                category="hardening",
+                severity=cred_sev,
+                title=f"{len(cred_items)} local cloud/dev credential file(s) with plaintext auth",
+                detail=cred_preview,
+                remediation=(
+                    "Use OS keychain helpers (`credsStore` in ~/.docker/config.json), AWS SSO (`aws sso login`), "
+                    "env-var references (`${TOKEN}`, `os.environ/`), or `chmod 600` on ~/.aws/credentials, ~/.kube/config, ~/.npmrc, ~/.pypirc."
+                ),
+                source="home credential audit",
+            )
+        )
+    if history_leaks:
+        total_hl = sum(h["count"] for h in history_leaks)
+        hl_preview = ", ".join(f"{h['file']} ({h['count']} line(s))" for h in history_leaks[:4])
+        findings.append(
+            Finding(
+                id="hardening:dlp:shell-history-secrets",
+                category="hardening",
+                severity=Severity.MEDIUM,
+                title=f"{total_hl} potential typed secret(s) detected in shell history",
+                detail=f"History file(s): {hl_preview} (raw lines suppressed).",
+                remediation="Rotate any tokens typed in shell commands, clear affected lines from shell history, and set HISTCONTROL=ignorespace.",
+                source="shell history audit",
+            )
+        )
+
     meta["dlp"] = {
         "shares_count": shares_count,
         "exposed_sensitive_count": len(sensitive_files),
         "staging_archives_count": len(staging_archives),
+        "dev_credentials_count": len(cred_items),
+        "history_secret_lines": sum(h["count"] for h in history_leaks),
         "usb_storage_restricted": usb_restricted,
     }
     usb_label = "Restricted" if usb_restricted else ("Allowed (Default)" if usb_restricted is False else "Unknown")

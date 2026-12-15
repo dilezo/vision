@@ -171,6 +171,132 @@ def _audit_dotenv_files(path: Path, safe_p: str, max_depth: int = 3, max_files: 
     return findings
 
 
+_REPO_SENSITIVE_ALWAYS = frozenset({"terraform.tfstate", "terraform.tfstate.backup", "dump.rdb", "config.bak"})
+_REPO_SENSITIVE_IF_TRACKED = frozenset({"wp-config.php", "laravel.log"})
+_GIT_URL_CREDS_RE = re.compile(r"^\s*url\s*=\s*https?://[^/\s@]+:[^/\s@]+@([^\s/]+)", re.IGNORECASE)
+
+
+def _audit_repo_sensitive_files(path: Path, safe_p: str, max_depth: int = 3, max_files: int = 400) -> list[Finding]:
+    """Audit .git/config embedded credentials and sensitive infra/DB/LLM files in a project dir."""
+    findings: list[Finding] = []
+    has_git = (path / ".git").exists() and bool(which("git"))
+
+    # 1. .git/config embedded URL token/password (log host only, never user/token!)
+    git_cfg = path / ".git" / "config"
+    try:
+        git_cfg_ok = git_cfg.is_file()
+    except OSError:
+        git_cfg_ok = False
+    if git_cfg_ok:
+        try:
+            cfg_txt = git_cfg.read_text(encoding="utf-8", errors="replace")[:65536]
+        except OSError:
+            cfg_txt = ""
+        embedded_hosts: list[str] = []
+        for ln in cfg_txt.splitlines():
+            m = _GIT_URL_CREDS_RE.match(ln)
+            if m:
+                host = m.group(1).strip()
+                if host and host not in embedded_hosts:
+                    embedded_hosts.append(host)
+        if embedded_hosts:
+            findings.append(
+                Finding(
+                    id=f"appsec:git-config-creds:{safe_p}",
+                    category="appsec",
+                    severity=Severity.HIGH,
+                    title=f"Secrets ({path.name}): .git/config embeds plaintext remote URL credentials",
+                    detail=f"Project: {path}\nRemote host(s) with embedded credentials: {', '.join(embedded_hosts[:5])}",
+                    remediation="Remove user:token@ from .git/config remote URLs, rotate the token, and authenticate via SSH keys or a Git credential helper.",
+                    source="git-config-audit",
+                )
+            )
+
+    # 2. Walk project for terraform.tfstate, dump.rdb, config.bak, litellm_config.yaml, tracked wp-config/laravel.log
+    flagged: list[str] = []
+    tracked_flagged: list[str] = []
+    examined = 0
+    queue: deque[tuple[Path, int]] = deque([(path, 0)])
+
+    while queue and examined < max_files:
+        cur_dir, depth = queue.popleft()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if examined >= max_files:
+                break
+            examined += 1
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if depth < max_depth and entry.name not in _DOTENV_SKIP_DIRS:
+                        queue.append((Path(entry.path), depth + 1))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+
+            name_low = entry.name.lower()
+            fpath = Path(entry.path)
+            rel = _rel_display_path(str(fpath), path)
+
+            include = False
+            if name_low in _REPO_SENSITIVE_ALWAYS or name_low.endswith((".tfstate", ".rdb")):
+                include = True
+            elif name_low == "litellm_config.yaml":
+                try:
+                    ltxt = fpath.read_text(encoding="utf-8", errors="replace")[:65536]
+                except OSError:
+                    ltxt = ""
+                for ln in ltxt.splitlines():
+                    lm = re.match(r"^\s*api_key\s*:\s*(.+)$", ln)
+                    if lm:
+                        val = lm.group(1).strip().strip("\"'")
+                        if val and not val.startswith(("os.environ/", "os.getenv", "${")):
+                            include = True
+                            break
+            elif name_low in _REPO_SENSITIVE_IF_TRACKED and has_git:
+                gres = run_cmd(["git", "-C", str(path), "ls-files", "--error-unmatch", rel], timeout=5)
+                if gres.returncode == 0:
+                    include = True
+                    tracked_flagged.append(rel)
+
+            if include:
+                if has_git and rel not in tracked_flagged:
+                    gres = run_cmd(["git", "-C", str(path), "ls-files", "--error-unmatch", rel], timeout=5)
+                    if gres.returncode == 0:
+                        tracked_flagged.append(rel)
+                if len(flagged) < 15:
+                    flagged.append(rel)
+
+    if flagged:
+        sev = Severity.HIGH if tracked_flagged else Severity.MEDIUM
+        detail_lines = [f"Project: {path}", f"Sensitive files: {', '.join(flagged[:8])}"]
+        if tracked_flagged:
+            detail_lines.append(f"Tracked in Git: {', '.join(tracked_flagged[:6])}")
+        findings.append(
+            Finding(
+                id=f"appsec:sensitive-files:{safe_p}",
+                category="appsec",
+                severity=sev,
+                title=f"Secrets ({path.name}): {len(flagged)} sensitive infra/DB/config file(s) exposed",
+                detail="\n".join(detail_lines),
+                remediation=(
+                    "Move terraform.tfstate to an encrypted remote backend, keep DB dumps/backups (dump.rdb, *.bak) "
+                    "and debug logs outside repos/.gitignore, and reference LiteLLM keys via `os.environ/KEY`."
+                ),
+                source="repo-sensitive-audit",
+            )
+        )
+
+    return findings
+
+
 def _run_sca(path: Path, safe_p: str) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
     if which("osv-scanner"):
@@ -488,6 +614,11 @@ def run_check(config: dict) -> CheckResult:
                 tools_used.add("dotenv-audit")
                 for df_item in dotenv_findings:
                     findings_by_id[df_item.id] = df_item
+            repo_sens_findings = _audit_repo_sensitive_files(p, sp)
+            if repo_sens_findings:
+                tools_used.add("repo-sensitive-audit")
+                for rs_item in repo_sens_findings:
+                    findings_by_id[rs_item.id] = rs_item
         if enable_iac:
             f_list, t = _run_iac(p, sp)
             tools_used.add(t)
