@@ -171,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Prompt interactively to install detected NOT INSTALLED optional security tools (requires user confirmation).",
     )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Auto-confirm installing all missing optional tools without per-tool prompts (use with --install-missing or --launch).",
+    )
     args = parser.parse_args(argv)
 
     if args.list_modules:
@@ -182,8 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     prelaunch_offered = False
-    if args.launch and not args.install_missing and sys.stdin.isatty():
-        prompt_missing_prelaunch()
+    if args.launch and not args.install_missing and (sys.stdin.isatty() or args.yes):
+        prompt_missing_prelaunch(auto_yes=args.yes)
         prelaunch_offered = True
 
     base_dir = Path(__file__).resolve().parent
@@ -247,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     missing = detect_missing_tools(report)
     if args.install_missing:
-        return prompt_and_install_missing(report)
+        return prompt_and_install_missing(report, auto_yes=args.yes)
     if args.launch and missing and sys.stdin.isatty() and not prelaunch_offered:
         print(
             f"[Tip] {len(missing)} optional tool(s) are not installed. "

@@ -28,6 +28,7 @@ This document catalogs **every CLI command, system file, and OS API** executed b
 ```bash
 python3 vision.py --launch
 python3 vision.py --install-missing
+python3 vision.py --install-missing --yes
 python3 vision.py --format all --diff
 python3 vision.py --check browsers --info
 python3 vision.py --check hardening --no-state --no-color
@@ -38,8 +39,9 @@ python3 vision.py --tools
 
 | Flag | Description |
 | :--- | :--- |
-| `--launch` | One-command launcher: offers `[y/N]` installation of missing optional tools on interactive TTYs before scanning, detects desktop UI vs SSH/headless, generates & opens the HTML report (or CLI console on SSH), and computes `--diff`. |
-| `--install-missing` | Inspect `NOT INSTALLED` findings, print native install commands for the current OS, and prompt `[y/N]` before installing any optional security tool. |
+| `--launch` | One-command launcher: offers `[a]ll / [y]es (one by one) / [N]o` installation of missing optional tools (and bootstraps `pipx` automatically if missing) on interactive TTYs before scanning, detects desktop UI vs SSH/headless, generates & opens the HTML report (or CLI console on SSH), and computes `--diff`. |
+| `--install-missing` | Inspect `NOT INSTALLED` findings, print native install commands for the current OS, and prompt `[a]ll / [y]es (one by one) / [N]o` before installing any optional security tool (auto-bootstrapping `pipx` if required). |
+| `-y`, `--yes` | Auto-confirm installing all missing optional tools without per-tool prompts (use with `--install-missing` or `--launch`). |
 | `--config PATH` | Path to a custom `config.json`. |
 | `--format console\|json\|html\|all` | Output format (default: `console`). |
 | `--output-html PATH` | Output path for the static HTML report. |

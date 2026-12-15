@@ -586,13 +586,113 @@ def detect_missing_tools(report: Report) -> list[dict]:
     return missing
 
 
-def _run_interactive_install_loop(installable: list[dict], auto_yes: bool = False) -> int:
+_PIPX_PKG_MGR_CMDS: dict[str, list[str]] = {
+    "linux_apt": ["sudo", "apt-get", "install", "-y", "pipx"],
+    "linux_dnf": ["sudo", "dnf", "install", "-y", "pipx"],
+    "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "python-pipx"],
+    "macos": ["brew", "install", "pipx"],
+}
+
+
+def _resolve_pipx_command() -> list[str] | None:
+    """Return runnable pipx command prefix ('pipx' or 'python -m pipx') if available."""
+    if shutil.which("pipx"):
+        return ["pipx"]
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pipx", "--version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return [sys.executable, "-m", "pipx"]
+    except OSError:
+        pass
+    return None
+
+
+def _pipx_install_candidates(pkg_mgr: str) -> list[list[str]]:
+    """Return ordered candidate commands to install pipx for the detected package manager."""
+    candidates: list[list[str]] = []
+    os_cmd = _PIPX_PKG_MGR_CMDS.get(pkg_mgr)
+    if os_cmd:
+        candidates.append(list(os_cmd))
+    candidates.append([sys.executable, "-m", "pip", "install", "--user", "pipx"])
+    return candidates
+
+
+def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | None:
+    """Ensure pipx is available, offering to bootstrap it automatically when missing."""
+    existing = _resolve_pipx_command()
+    if existing is not None:
+        return existing
+
+    candidates = [
+        cmd
+        for cmd in _pipx_install_candidates(pkg_mgr)
+        if shutil.which(cmd[0]) or Path(cmd[0]).is_file()
+    ]
+    if not candidates:
+        print("[Installer] pipx is required for Python CLI scanners, and no installer command was found.")
+        return None
+
+    if not auto_yes:
+        try:
+            answer = input(
+                f"pipx is required for Python CLI scanners. Install pipx now using `{_format_cmd(candidates[0])}`? [Y/n]: "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[Installer] Skipped pipx installation.")
+            return None
+        if answer not in {"", "y", "yes"}:
+            print("[Installer] Skipped pipx installation.")
+            return None
+
+    for cand in candidates:
+        print(f"[Installer] Installing pipx: {_format_cmd(cand)}")
+        try:
+            proc = subprocess.run(cand, check=False)
+        except OSError as exc:
+            print(f"[Installer] Failed to execute pipx installer ({_format_cmd(cand)}): {exc}")
+            continue
+
+        if proc.returncode == 0:
+            pipx_cmd = _resolve_pipx_command()
+            if pipx_cmd is not None:
+                try:
+                    subprocess.run(
+                        [*pipx_cmd, "ensurepath"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                except OSError:
+                    pass
+                print("[Installer] pipx installed successfully.")
+                return pipx_cmd
+
+    print("[Installer] Failed to install pipx automatically.")
+    return None
+
+
+def _run_interactive_install_loop(
+    installable: list[dict],
+    auto_yes: bool = False,
+    pkg_mgr: str | None = None,
+) -> int:
     """Prompt per tool ([y]es / [n]o / [a]ll / [q]uit) and execute native install commands."""
+    resolved_pkg_mgr = pkg_mgr or detect_os_pkg_manager()
     install_all = auto_yes
     overall_rc = 0
+    pipx_prefix: list[str] | None = None
+    pipx_checked = False
+
     for item in installable:
-        cmd = item["install_cmd"]
-        assert cmd is not None
+        raw_cmd = item["install_cmd"]
+        assert raw_cmd is not None
+        cmd = list(raw_cmd)
+
         if not install_all:
             try:
                 answer = input(
@@ -610,6 +710,16 @@ def _run_interactive_install_loop(installable: list[dict], auto_yes: bool = Fals
             elif answer not in {"y", "yes"}:
                 print(f"[Installer] Skipped {item['display_name']}.")
                 continue
+
+        if cmd[0] == "pipx":
+            if not pipx_checked:
+                pipx_prefix = _ensure_pipx_installed(resolved_pkg_mgr, auto_yes=install_all)
+                pipx_checked = True
+            if not pipx_prefix:
+                print(f"[Installer] Skipping {item['display_name']} because pipx is not available.")
+                overall_rc = 1
+                continue
+            cmd = [*pipx_prefix, *cmd[1:]]
 
         if not shutil.which(cmd[0]) and not Path(cmd[0]).is_file():
             print(f"[Installer] Required command '{cmd[0]}' not found on PATH; skipping {item['display_name']}.")
@@ -631,9 +741,9 @@ def _run_interactive_install_loop(installable: list[dict], auto_yes: bool = Fals
     return overall_rc
 
 
-def prompt_missing_prelaunch() -> int:
+def prompt_missing_prelaunch(auto_yes: bool = False) -> int:
     """Offer interactive installation of missing optional tools before running --launch scan."""
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() and not auto_yes:
         return 0
 
     pkg_mgr = detect_os_pkg_manager()
@@ -661,19 +771,32 @@ def prompt_missing_prelaunch() -> int:
     if len(installable) > 6:
         names_preview += f", +{len(installable) - 6} more"
     print(f"[Setup] {len(installable)} optional scanner(s) not installed ({names_preview}).")
+
+    if auto_yes:
+        print(f"[Setup] Installing {len(installable)} missing optional scanner(s)...")
+        rc = _run_interactive_install_loop(installable, auto_yes=True, pkg_mgr=pkg_mgr)
+        print("")
+        return rc
+
     try:
-        review = input("Review and install missing optional tools before scanning? [y/N]: ").strip().lower()
+        review = input(
+            "Install missing optional tools before scanning? [a]ll / [y]es (one by one) / [N]o: "
+        ).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print("")
         return 0
 
-    if review not in {"y", "yes"}:
-        return 0
-
-    print("")
-    rc = _run_interactive_install_loop(installable, auto_yes=False)
-    print("")
-    return rc
+    if review in {"a", "all"}:
+        print("")
+        rc = _run_interactive_install_loop(installable, auto_yes=True, pkg_mgr=pkg_mgr)
+        print("")
+        return rc
+    if review in {"y", "yes"}:
+        print("")
+        rc = _run_interactive_install_loop(installable, auto_yes=False, pkg_mgr=pkg_mgr)
+        print("")
+        return rc
+    return 0
 
 
 def prompt_and_install_missing(report: Report, auto_yes: bool = False) -> int:
@@ -704,5 +827,25 @@ def prompt_and_install_missing(report: Report, auto_yes: bool = False) -> int:
         print("\nNon-interactive terminal: re-run interactively with --install-missing or run the commands above manually.")
         return 0
 
+    install_all = auto_yes
+    if not install_all and len(installable) > 1:
+        print("")
+        try:
+            choice = input(
+                f"Install all {len(installable)} tools at once or pick one by one? [a]ll / [y]es (one by one) / [N]o: "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[Installer] Cancelled.")
+            return 0
+        if choice in {"a", "all"}:
+            install_all = True
+        elif choice not in {"y", "yes"}:
+            print("[Installer] Cancelled.")
+            return 0
+
     print("")
-    return _run_interactive_install_loop(installable, auto_yes=auto_yes)
+    return _run_interactive_install_loop(
+        installable,
+        auto_yes=install_all,
+        pkg_mgr=installable[0].get("pkg_mgr"),
+    )
