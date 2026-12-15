@@ -1301,6 +1301,11 @@ def render_html(
         )
 
     action_cards_html = "\n".join(_render_finding_card(f, extra_class="action-card") for f in action_findings)
+    action_findings_json = json.dumps(
+        [f.to_dict() for f in action_findings],
+        ensure_ascii=False,
+        indent=2,
+    ).replace("</", "<\\/")
     tool_readiness = report.summary.get("tool_readiness") or []
     vis_cards_list = [_render_category_visibility_card(chk) for chk in report.checks]
     if tool_readiness:
@@ -1397,6 +1402,9 @@ def render_html(
   .filters {{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:14px; }}
   .filters button {{ background:var(--panel); color:var(--muted); border:1px solid var(--border); border-radius:5px; padding:5px 12px; cursor:pointer; font-size:0.81rem; font-weight:600; }}
   .filters button.active {{ border-color:var(--border-strong); background:var(--border-strong); color:var(--bg); }}
+  .filters button.copy-json-btn {{ margin-left:auto; color:var(--text); border-color:var(--border-strong); background:var(--panel); font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
+  .filters button.copy-json-btn:hover {{ background:var(--border-strong); color:var(--bg); }}
+  .filters button.copy-json-btn.copied {{ background:#15803D; border-color:#15803D; color:#FFFFFF; }}
 
   .card {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:15px 16px; margin-bottom:12px; }}
   .f-head {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; }}
@@ -1481,7 +1489,7 @@ def render_html(
       <button type="button" class="kpi-pill" style="color:#B45309;" onclick="jumpActionSev('MEDIUM')">MED {counts.get(Severity.MEDIUM, 0)}</button>
       <button type="button" class="kpi-pill" style="color:#0F766E;" onclick="jumpActionSev('LOW')">LOW {counts.get(Severity.LOW, 0)}</button>
       <button type="button" class="kpi-pill" style="color:#1D4ED8;" onclick="switchMode('visibility')">INFO {counts.get(Severity.INFO, 0)}</button>
-      <button type="button" class="hist-btn" id="btn-history" onclick="openHistory()">History ({diff_summary_txt} &bull; {hist_count})</button>
+      <button type="button" class="hist-btn" id="btn-history" onclick="openHistory()">Diff</button>
     </div>
   </header>
 
@@ -1507,6 +1515,7 @@ def render_html(
           <button data-sev-btn="HIGH" onclick="filterActionSev('HIGH', this)">HIGH</button>
           <button data-sev-btn="MEDIUM" onclick="filterActionSev('MEDIUM', this)">MEDIUM</button>
           <button data-sev-btn="LOW" onclick="filterActionSev('LOW', this)">LOW</button>
+          <button type="button" class="copy-json-btn" id="btn-copy-actions-json" onclick="copyActionRequiredJson()">Copy JSON ({len(action_findings)})</button>
         </div>
         <div id="action-list">{action_cards_html}</div>
         <div id="action-empty" class="card" style="display:none;border-left:4px solid #15803D;">
@@ -1533,6 +1542,7 @@ def render_html(
 
 <script>
 const CAT_DESCRIPTIONS = {cat_desc_json};
+const ACTION_REQUIRED_JSON = {action_findings_json};
 let currentMode = 'actions';
 let currentSev = 'ALL';
 let currentCat = 'ALL';
@@ -1630,6 +1640,39 @@ function filterServices() {{
     const okTp = !tpOnly || row.dataset.tp === '1';
     row.style.display = (okText && okTp) ? '' : 'none';
   }});
+}}
+
+function copyActionRequiredJson() {{
+  const payload = JSON.stringify(ACTION_REQUIRED_JSON, null, 2);
+  const btn = document.getElementById('btn-copy-actions-json');
+  const markCopied = () => {{
+    if (!btn) return;
+    const orig = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = orig;
+    btn.textContent = 'Copied!';
+    btn.classList.add('copied');
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {{
+      btn.textContent = orig;
+      btn.classList.remove('copied');
+    }}, 2000);
+  }};
+  const fallbackCopy = () => {{
+    const ta = document.createElement('textarea');
+    ta.value = payload;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {{ document.execCommand('copy'); markCopied(); }} catch (_) {{}}
+    document.body.removeChild(ta);
+  }};
+  if (navigator.clipboard && window.isSecureContext) {{
+    navigator.clipboard.writeText(payload).then(markCopied).catch(fallbackCopy);
+  }} else {{
+    fallbackCopy();
+  }}
 }}
 
 applyState();

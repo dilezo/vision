@@ -2072,6 +2072,33 @@ def _collect_windows_sysmon(
     sysmon_installed, sysmon_running, sysmon_svc = _detect_windows_sysmon()
     tools.append("Sysmon")
     if not sysmon_installed:
+        sysmon_bin = which("sysmon64") or which("sysmon")
+        if sysmon_bin:
+            meta["sysmon"] = {
+                "installed": False,
+                "binary_present": True,
+                "binary_path": sysmon_bin,
+                "running": False,
+                "alerts_24h": 0,
+            }
+            findings.append(
+                Finding(
+                    id="runtime:win:sysmon-unregistered",
+                    category="runtime",
+                    severity=Severity.INFO,
+                    title="Sysinternals Sysmon binary found, but service is not registered",
+                    detail=(
+                        f"Found {sysmon_bin}, but Windows service (Sysmon64/Sysmon) is not registered; "
+                        "deep process/DLL telemetry is inactive."
+                    ),
+                    remediation=(
+                        "In PowerShell (Admin), register the Sysmon service to enable telemetry: "
+                        "sysmon64 -accepteula -i (or with a community config: sysmon64 -accepteula -i sysmonconfig.xml)"
+                    ),
+                    source="winreg/sc",
+                )
+            )
+            return
         meta["sysmon"] = {"installed": False, "running": False, "alerts_24h": 0}
         findings.append(
             Finding(

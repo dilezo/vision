@@ -7,8 +7,10 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
+from vision_core import runner as _runner
 from vision_core.models import Finding, Report, Severity
 from vision_core.runner import which as _which_tool
 
@@ -58,8 +60,48 @@ _HARDENINGKITTY_INSTALL_PS = (
     "Write-Host ('HardeningKitty ' + $ver + ' installed to ' + $dest) "
     "} catch { Write-Host ('HardeningKitty installation failed: ' + $_.Exception.Message); exit 1 }"
 )
+def _build_sysinternals_install_ps(zip_name: str, verify_exe: str, label: str) -> str:
+    """Build a PowerShell installer downloading official Sysinternals ZIP and verifying Microsoft signature."""
+    return (
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+        "$tmp = Join-Path $env:TEMP ('sysinternals-' + [guid]::NewGuid()); "
+        "try { "
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+        "New-Item -ItemType Directory -Path $tmp | Out-Null; "
+        f"$zip = Join-Path $tmp '{zip_name}'; "
+        f"Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/{zip_name}' -OutFile $zip; "
+        "$ext = Join-Path $tmp 'extracted'; "
+        "Expand-Archive -Path $zip -DestinationPath $ext -Force; "
+        f"$sig = Get-AuthenticodeSignature -FilePath (Join-Path $ext '{verify_exe}'); "
+        "if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Microsoft Corporation*') { "
+        f"throw ('{label} failed Microsoft Authenticode verification: ' + $sig.Status) "
+        "}; "
+        "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); "
+        "$dest = if ($isAdmin) { Join-Path $env:ProgramFiles 'Sysinternals' } else { Join-Path $env:LOCALAPPDATA 'Sysinternals' }; "
+        "$scope = if ($isAdmin) { 'Machine' } else { 'User' }; "
+        "New-Item -ItemType Directory -Force -Path $dest | Out-Null; "
+        "Copy-Item -Path (Join-Path $ext '*') -Destination $dest -Recurse -Force; "
+        "$cur = [Environment]::GetEnvironmentVariable('Path', $scope); "
+        "$parts = if ($cur) { @($cur.Split(';') | Where-Object { $_ }) } else { @() }; "
+        "if ($parts -notcontains $dest) { "
+        "[Environment]::SetEnvironmentVariable('Path', (($parts + $dest) -join ';'), $scope) "
+        "}; "
+        f"Write-Host ('{label} installed and Authenticode-verified to ' + $dest) "
+        "} catch { "
+        f"Write-Host ('{label} installation failed: ' + $_.Exception.Message); exit 1 "
+        "} finally { "
+        "if (Test-Path $tmp) { Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue } "
+        "}"
+    )
+
+
+_SYSMON_INSTALL_PS = _build_sysinternals_install_ps("Sysmon.zip", "Sysmon64.exe", "Sysinternals Sysmon")
+_AUTORUNS_INSTALL_PS = _build_sysinternals_install_ps("Autoruns.zip", "autorunsc64.exe", "Sysinternals Autoruns")
+
 _SCRIPT_LABELS = {
     _HARDENINGKITTY_INSTALL_PS: "<download latest scipag/HardeningKitty release into the CurrentUser module path>",
+    _SYSMON_INSTALL_PS: "<download Sysmon.zip from download.sysinternals.com, verify Microsoft signature, install to Sysinternals>",
+    _AUTORUNS_INSTALL_PS: "<download Autoruns.zip from download.sysinternals.com, verify Microsoft signature, install to Sysinternals>",
 }
 
 TOOL_INSTALL_CATALOG: dict[str, dict] = {
@@ -200,7 +242,14 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         "match_tokens": ("sysmon",),
         "official_url": "https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon",
         "commands": {
-            "windows": ["winget", "install", "--id", "Microsoft.Sysinternals.Suite", "-e"],
+            "windows": [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                _SYSMON_INSTALL_PS,
+            ],
             "linux_apt": None,
             "linux_dnf": None,
             "linux_pacman": None,
@@ -208,7 +257,7 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
             "macos": None,
         },
         "note": (
-            "Installs Microsoft Sysinternals Suite; afterwards, register the Sysmon service "
+            "Installs Microsoft Sysinternals Sysmon; afterwards, register the Sysmon service "
             "manually with a config (e.g. 'sysmon64 -accepteula -i sysmonconfig.xml')."
         ),
     },
@@ -259,7 +308,14 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         "match_tokens": ("autorunsc",),
         "official_url": "https://learn.microsoft.com/en-us/sysinternals/downloads/autoruns",
         "commands": {
-            "windows": ["winget", "install", "--id", "Microsoft.Sysinternals.Suite", "-e"],
+            "windows": [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                _AUTORUNS_INSTALL_PS,
+            ],
             "linux_apt": None,
             "linux_dnf": None,
             "linux_pacman": None,
@@ -611,6 +667,7 @@ def detect_missing_tools(report: Report) -> list[dict]:
                             "finding_title": finding.title,
                             "remediation": finding.remediation,
                             "install_cmd": _resolve_install_cmd(entry, pkg_mgr),
+                            "official_url": entry.get("official_url", ""),
                             "pkg_mgr": pkg_mgr,
                             "note": entry.get("note", "")
                             if _resolve_install_cmd(entry, pkg_mgr) is not None
@@ -618,6 +675,113 @@ def detect_missing_tools(report: Report) -> list[dict]:
                         }
                     )
     return missing
+
+
+def _read_windows_registry_paths() -> list[str]:
+    """Read Machine and User PATH entries from the Windows Registry (no subprocess)."""
+    if os.name != "nt":
+        return []
+    entries: list[str] = []
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+
+    locations = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+    )
+    for hive, subkey in locations:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, "Path")
+                if isinstance(val, str):
+                    for part in val.split(";"):
+                        expanded = os.path.expandvars(part.strip().strip('"'))
+                        if expanded:
+                            entries.append(expanded)
+        except OSError:
+            continue
+    return entries
+
+
+def _known_tool_bin_dirs() -> list[str]:
+    """Return well-known user/system tool bin directories that exist on disk."""
+    candidates: list[str] = []
+    home = Path.home()
+    if os.name == "nt":
+        pf_roots = [
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramW6432", ""),
+        ]
+        for root in pf_roots:
+            if not root:
+                continue
+            candidates.append(str(Path(root) / "WinGet" / "Links"))
+            candidates.append(str(Path(root) / "Docker" / "Docker" / "resources" / "bin"))
+            candidates.append(str(Path(root) / "Sysinternals"))
+        local_app = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        candidates.append(str(Path(local_app) / "Microsoft" / "WinGet" / "Links"))
+        candidates.append(str(Path(local_app) / "Sysinternals"))
+        candidates.append(str(home / ".local" / "bin"))
+        try:
+            user_scripts = sysconfig.get_path("scripts", "nt_user")
+            if user_scripts:
+                candidates.append(user_scripts)
+        except Exception:
+            pass
+        prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        candidates.append(str(Path(prog_data) / "chocolatey" / "bin"))
+        candidates.append(str(home / "scoop" / "shims"))
+    else:
+        candidates.extend(
+            [
+                str(home / ".local" / "bin"),
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/snap/bin",
+            ]
+        )
+
+    existing: list[str] = []
+    for raw in candidates:
+        try:
+            if raw and Path(raw).is_dir():
+                existing.append(raw)
+        except OSError:
+            continue
+    return existing
+
+
+def refresh_process_path() -> list[str]:
+    """Append newly registered OS/user/tool PATH directories in-process and reset cached lookups."""
+    current_raw = os.environ.get("PATH", "")
+    current_parts = [p for p in current_raw.split(os.pathsep) if p]
+
+    def _norm(p: str) -> str:
+        normed = os.path.normpath(p.strip().strip('"'))
+        return os.path.normcase(normed) if os.name == "nt" else normed
+
+    seen = {_norm(p) for p in current_parts}
+    candidates = [*_read_windows_registry_paths(), *_known_tool_bin_dirs()]
+    added: list[str] = []
+    for cand in candidates:
+        key = _norm(cand)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        current_parts.append(cand)
+        added.append(cand)
+
+    if added:
+        os.environ["PATH"] = os.pathsep.join(current_parts)
+
+    which_cache = getattr(_runner, "_WIN_WHICH_CACHE", None)
+    if isinstance(which_cache, dict):
+        which_cache.clear()
+
+    return added
 
 
 _PIPX_PKG_MGR_CMDS: dict[str, list[str]] = {
@@ -732,6 +896,7 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
                     )
                 except OSError:
                     pass
+                refresh_process_path()
                 print("[Installer] pipx installed successfully.")
                 return pipx_cmd
 
@@ -742,6 +907,8 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
 _WINGET_ADMIN_USER_SCOPE_CODES = {2316632189, -1978335107}
 # APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE: package already installed, no newer version.
 _WINGET_ALREADY_INSTALLED_CODES = {2316632107, -1978335189}
+# APPINSTALLER_CLI_ERROR_INSTALLER_HASH_MISMATCH: upstream manifest hash differs from downloaded file.
+_WINGET_HASH_MISMATCH_CODES = {2316632081, -1978335215}
 
 
 def _run_interactive_install_loop(
@@ -756,6 +923,7 @@ def _run_interactive_install_loop(
     pipx_prefix: list[str] | None = None
     pipx_checked = False
     winget_admin_blocked: list[dict] = []
+    winget_hash_mismatch: list[dict] = []
 
     for item in installable:
         raw_cmd = item["install_cmd"]
@@ -769,6 +937,7 @@ def _run_interactive_install_loop(
                 ).strip().lower()
             except (EOFError, KeyboardInterrupt):
                 print("\n[Installer] Installation aborted.")
+                refresh_process_path()
                 return overall_rc
 
             if answer in {"q", "quit"}:
@@ -798,20 +967,27 @@ def _run_interactive_install_loop(
             continue
 
         print(f"[Installer] Running: {_format_cmd(cmd)}")
+        is_winget = Path(cmd[0]).stem.lower() == "winget"
         try:
             proc = subprocess.run(cmd, check=False, env=run_env)
             if proc.returncode == 0:
+                refresh_process_path()
                 print(f"[Installer] {item['display_name']} installed successfully.")
-            elif Path(cmd[0]).stem.lower() == "winget" and proc.returncode in _WINGET_ALREADY_INSTALLED_CODES:
+            elif is_winget and proc.returncode in _WINGET_ALREADY_INSTALLED_CODES:
+                refresh_process_path()
                 print(
-                    f"[Installer] {item['display_name']} is already installed (no newer version). "
-                    "If Vision still reports it missing, open a new terminal so PATH is refreshed."
+                    f"[Installer] {item['display_name']} is already installed (no newer version); "
+                    "in-process PATH refreshed."
                 )
-            elif (
-                Path(cmd[0]).stem.lower() == "winget"
-                and proc.returncode in _WINGET_ADMIN_USER_SCOPE_CODES
-            ):
-                retried_ok = False
+            elif is_winget and proc.returncode in _WINGET_HASH_MISMATCH_CODES:
+                winget_hash_mismatch.append(item)
+                print(
+                    f"[Installer] {item['display_name']} failed WinGet SHA-256 hash verification (0x8A150011): "
+                    "upstream manifest is out of sync with the vendor download."
+                )
+                overall_rc = 1
+            elif is_winget and proc.returncode in _WINGET_ADMIN_USER_SCOPE_CODES:
+                handled = False
                 if "--scope" not in cmd:
                     machine_cmd = [*cmd, "--scope", "machine"]
                     print(
@@ -821,16 +997,42 @@ def _run_interactive_install_loop(
                     try:
                         retry_proc = subprocess.run(machine_cmd, check=False)
                         if retry_proc.returncode == 0:
+                            refresh_process_path()
                             print(f"[Installer] {item['display_name']} installed successfully (machine scope).")
-                            retried_ok = True
+                            handled = True
+                        elif retry_proc.returncode in _WINGET_ALREADY_INSTALLED_CODES:
+                            refresh_process_path()
+                            print(
+                                f"[Installer] {item['display_name']} is already installed (no newer version); "
+                                "in-process PATH refreshed."
+                            )
+                            handled = True
+                        elif retry_proc.returncode in _WINGET_HASH_MISMATCH_CODES:
+                            winget_hash_mismatch.append(item)
+                            print(
+                                f"[Installer] {item['display_name']} machine-scope retry failed WinGet SHA-256 hash "
+                                "verification (0x8A150011): upstream manifest is out of sync with vendor download."
+                            )
+                            overall_rc = 1
+                            handled = True
+                        elif retry_proc.returncode in _WINGET_ADMIN_USER_SCOPE_CODES:
+                            winget_admin_blocked.append(item)
+                            print(
+                                f"[Installer] {item['display_name']} is blocked by WinGet because it targets user "
+                                "scope from an Administrator terminal."
+                            )
+                            overall_rc = 1
+                            handled = True
                         else:
                             print(
                                 f"[Installer] {item['display_name']} machine-scope retry exited with code "
                                 f"{retry_proc.returncode}."
                             )
+                            overall_rc = 1
+                            handled = True
                     except OSError as exc:
                         print(f"[Installer] Failed machine-scope retry for {item['display_name']}: {exc}")
-                if not retried_ok:
+                if not handled:
                     winget_admin_blocked.append(item)
                     print(
                         f"[Installer] {item['display_name']} is blocked by WinGet because it targets user scope "
@@ -858,6 +1060,24 @@ def _run_interactive_install_loop(
             r"  Note: if a tool is already installed in user scope (%LOCALAPPDATA%\Microsoft\WinGet\Links), open a fresh terminal so PATH picks it up."
         )
 
+    if winget_hash_mismatch:
+        names = ", ".join(item["display_name"] for item in winget_hash_mismatch)
+        urls = [
+            f"    - {item['display_name']}: {item['official_url']}"
+            for item in winget_hash_mismatch
+            if item.get("official_url")
+        ]
+        url_block = "\n" + "\n".join(urls) if urls else ""
+        print(
+            "\n[Installer] WinGet manifest hash mismatch hint (error 0x8A150011 / 2316632081):\n"
+            f"  Affected tools: {names}\n"
+            "  The upstream WinGet manifest hash does not match the vendor archive (common on unversioned downloads),\n"
+            "  and WinGet blocks bypassing hash checks from an Administrator terminal.\n"
+            "  Fix: run `winget source update` and retry, or install directly from the vendor's official page:"
+            f"{url_block}"
+        )
+
+    refresh_process_path()
     return overall_rc
 
 
@@ -881,6 +1101,7 @@ def prompt_missing_prelaunch(auto_yes: bool = False) -> int:
                 "tool": item["tool"],
                 "display_name": item["display_name"],
                 "install_cmd": cmd,
+                "official_url": entry.get("official_url", ""),
             }
         )
 

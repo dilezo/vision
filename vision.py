@@ -25,6 +25,7 @@ from vision_core.installer import (
     has_graphical_ui,
     prompt_and_install_missing,
     prompt_missing_prelaunch,
+    refresh_process_path,
 )
 from vision_core.mitre import enrich_report_mitre
 from vision_core.models import Report, Severity
@@ -125,6 +126,7 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
 
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdout()
+    refresh_process_path()
     parser = argparse.ArgumentParser(description="Vision — Lightweight security & exposure supervision")
     parser.add_argument("--config", help="Path to config.json", default=None)
     parser.add_argument(

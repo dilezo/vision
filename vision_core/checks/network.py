@@ -911,6 +911,125 @@ _OS_REQUIRED_INBOUND_PORTS: set[tuple[str, int]] = {("udp", 68), ("udp", 546)}
 _WIN_BUILTIN_NONESSENTIAL_PORTS: set[int] = {67, 500, 547, 1900, 2869, 3540, 3702, 4500, 5353, 5355, 5357, 7680}
 _LINUX_DISCOVERY_PORTS: set[int] = {5353, 5355, 1900}
 
+_WIN_HNS_RULE_RE = re.compile(r"(hns|wsl|hyper-v|ics\s*dns|container\s*networking)", re.IGNORECASE)
+_LINUX_BRIDGE_RULE_RE = re.compile(r"(virbr|docker|lxd|podman|incus|libvirt|dnsmasq)", re.IGNORECASE)
+_VSWITCH_DHCP_RE = re.compile(
+    r"(hns|wsl|hyper-v|vmware|virtualbox|virbr|docker|lxd|libvirt|container\s*networking)",
+    re.IGNORECASE,
+)
+_IPSEC_RULE_RE = re.compile(r"(ipsec|ike|vpn|strongswan|tailscale|l2tp)", re.IGNORECASE)
+
+
+def _match_service_required_fw_rule(src_name: str, proto: str, port: int, is_win: bool) -> dict | None:
+    """Identify inbound firewall rules required by active local services (WSL2, bridges, VPNs, Linux SSH)."""
+    pr_low = proto.lower()
+    pr_upper = proto.upper()
+
+    # 1. WSL2 / Hyper-V / Docker / VM Bridge DNS (53)
+    if port == 53:
+        if is_win and _WIN_HNS_RULE_RE.search(src_name):
+            return {
+                "label": "WSL2 / HNS DNS",
+                "status": "Service Required (WSL2/HNS DNS)",
+                "reason": (
+                    "Required by WSL2 / Hyper-V / Docker virtual switch DNS. "
+                    "Do NOT block 53 globally if you use WSL2 or containers, or DNS resolution inside them will break"
+                ),
+                "remediation": (
+                    f"Do NOT block port 53 globally if you use WSL2/Docker/Hyper-V: add 53 to network.exposed_ports_whitelist "
+                    f"in config.json, or restrict only the Public Wi-Fi profile: "
+                    f"New-NetFirewallRule -DisplayName 'Block Public {pr_upper}/53' -Direction Inbound -Protocol {pr_upper} "
+                    f"-LocalPort 53 -Profile Public -Action Block"
+                ),
+            }
+        if not is_win and _LINUX_BRIDGE_RULE_RE.search(src_name):
+            return {
+                "label": "VM / Container Bridge DNS",
+                "status": "Service Required (Bridge DNS)",
+                "reason": (
+                    "Required for local VM/container bridge DNS resolution. "
+                    "Do NOT delete globally if libvirt/Docker/LXD containers rely on local DNS"
+                ),
+                "remediation": (
+                    "Do NOT delete globally if VMs/containers use local DNS: add 53 to network.exposed_ports_whitelist "
+                    "or restrict the rule to your virtual bridge interface (e.g. virbr0 / docker0)."
+                ),
+            }
+
+    # 2. Virtual-switch DHCP server (67/UDP) for WSL2 / VMs / Containers
+    if port == 67 and pr_low in {"udp", "any"} and _VSWITCH_DHCP_RE.search(src_name):
+        return {
+            "label": "VM / Container Bridge DHCP",
+            "status": "Service Required (Bridge DHCP)",
+            "reason": (
+                "Required for DHCP IP assignment to local VMs or containers on virtual NAT/ICS switches "
+                "(unnecessary if no VM/container NAT is active)"
+            ),
+            "remediation": (
+                f"Add 67 to network.exposed_ports_whitelist if you run local VMs/WSL2/containers; "
+                f"otherwise {'block on -Profile Public or ' if is_win else ''}remove this rule if virtual NAT is unused."
+            ),
+        }
+
+    # 3. Active VPN tunnels
+    if port == 51820 and pr_low in {"udp", "any"}:
+        return {
+            "label": "WireGuard VPN",
+            "status": "Service Required (WireGuard)",
+            "reason": "Required for incoming WireGuard VPN tunnel packets; blocking it will break WireGuard connections",
+            "remediation": (
+                "Add 51820 to network.exposed_ports_whitelist in config.json if you actively use WireGuard "
+                "(only block/remove if the VPN is unused)."
+            ),
+        }
+    if port == 41641 and pr_low in {"udp", "any"}:
+        return {
+            "label": "Tailscale Direct P2P",
+            "status": "Service Required (Tailscale)",
+            "reason": "Used by Tailscale for direct WireGuard P2P connections (falls back to DERP relays if blocked)",
+            "remediation": (
+                "Add 41641 to network.exposed_ports_whitelist in config.json if you actively use Tailscale "
+                "(only block/remove if Tailscale is unused)."
+            ),
+        }
+    if port == 1194 and (pr_low in {"udp", "any"} or "openvpn" in src_name.lower()):
+        return {
+            "label": "OpenVPN",
+            "status": "Service Required (OpenVPN)",
+            "reason": "Required for OpenVPN tunnel connectivity; blocking it will interrupt OpenVPN sessions",
+            "remediation": (
+                "Add 1194 to network.exposed_ports_whitelist in config.json if you actively use OpenVPN "
+                "(only block/remove if OpenVPN is unused)."
+            ),
+        }
+    if port in {500, 4500} and pr_low in {"udp", "any"} and _IPSEC_RULE_RE.search(src_name):
+        return {
+            "label": "IPsec / IKEv2 VPN",
+            "status": "Service Required (IPsec/IKE)",
+            "reason": "Required for IPsec / IKEv2 / NAT-T VPN key exchange and encapsulated traffic",
+            "remediation": (
+                f"Add {port} to network.exposed_ports_whitelist in config.json if you actively use an IPsec/L2TP VPN "
+                "(only block/remove if unused)."
+            ),
+        }
+
+    # 4. Linux remote SSH administration (22/TCP)
+    if not is_win and port == 22 and pr_low in {"tcp", "any"}:
+        return {
+            "label": "Linux SSH Admin",
+            "status": "Service Required (SSH Admin)",
+            "reason": (
+                "Primary remote administration channel on Linux hosts — deleting this rule over SSH "
+                "will lock you out immediately"
+            ),
+            "remediation": (
+                "Do NOT remove while connected over SSH. Add 22 to network.exposed_ports_whitelist or restrict to "
+                "your admin IP (sudo ufw allow from <ADMIN_IP> to any port 22 proto tcp), and set PasswordAuthentication no."
+            ),
+        }
+
+    return None
+
 
 def _evaluate_firewall_rules(
     rules: list[dict],
@@ -983,6 +1102,24 @@ def _evaluate_firewall_rules(
                             f"acknowledge this required DHCP client rule (only block if using static IPs)."
                         ),
                         source="firewall",
+                    )
+                )
+            continue
+
+        svc_req = _match_service_required_fw_rule(src_name, pr, p, is_win)
+        if svc_req is not None:
+            r["effective_status"] = svc_req["status"]
+            if key not in alerted:
+                alerted.add(key)
+                findings.append(
+                    Finding(
+                        id=f"network:firewall:service-required:{pr}:{p}",
+                        category="network",
+                        severity=Severity.LOW,
+                        title=f"Service-required inbound rule not whitelisted ({svc_req['label']}): {p}/{pr.upper()} ({scope_lbl})",
+                        detail=f"Rule: {src_name} | {svc_req['reason']} | Whitelist: {sorted(whitelist)}",
+                        remediation=svc_req["remediation"],
+                        source=fw_source,
                     )
                 )
             continue
