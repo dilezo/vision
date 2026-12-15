@@ -76,6 +76,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai": {
         "enabled": True,
         "run_external_scanners": True,
+        "agent_scan_allow_mcp_servers": False,
         "extra_mcp_configs": [],
         "extra_skill_paths": [],
     },

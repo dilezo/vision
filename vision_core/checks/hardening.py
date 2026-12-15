@@ -16,7 +16,7 @@ from collections import deque
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
-from vision_core.runner import run_cmd, which
+from vision_core.runner import prefetch_cmds, run_cmd, which
 
 _TAINT_FLAGS: dict[int, str] = {
     0: "P (proprietary module loaded)",
@@ -2562,6 +2562,59 @@ def _count_gpo_policy_keys(hive, root_subkey: str, max_depth: int = 5, max_keys:
     return count
 
 
+_CHECK_WINDOWS_HARDENING_LU_CMD = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "Get-LocalUser -ErrorAction Stop | Where-Object { $_.Enabled -eq $true } "
+    "| Select-Object Name, PasswordRequired, PasswordNeverExpires, @{N='Sid';E={$_.SID.Value}} "
+    "| ConvertTo-Json -Compress"
+)
+
+_CHECK_WINDOWS_HARDENING_FW_CMD = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$out = @{}; "
+    "try { $t = Get-Tpm -ErrorAction Stop; $out.tpm = @{ present = [bool]$t.TpmPresent; ready = [bool]$t.TpmReady } } catch {}; "
+    "try { $dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\\Microsoft\\Windows\\DeviceGuard -ErrorAction Stop "
+    "| Select-Object -First 1 VirtualizationBasedSecurityStatus, SecurityServicesRunning, CodeIntegrityPolicyEnforcementStatus, UsermodeCodeIntegrityPolicyEnforcementStatus; "
+    "if ($dg) { $out.dg = @{ vbs = $dg.VirtualizationBasedSecurityStatus; services = @($dg.SecurityServicesRunning); ci = $dg.CodeIntegrityPolicyEnforcementStatus; umci = $dg.UsermodeCodeIntegrityPolicyEnforcementStatus } } } catch {}; "
+    "try { $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop "
+    "| Select-Object -First 1 Name, CurrentClockSpeed, MaxClockSpeed; "
+    "if ($cpu) { $out.cpu = @{ name = $cpu.Name; current_mhz = $cpu.CurrentClockSpeed; max_mhz = $cpu.MaxClockSpeed } } } catch {}; "
+    "$out | ConvertTo-Json -Depth 4 -Compress"
+)
+
+_CHECK_WINDOWS_HARDENING_PART_CMD = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "try { Get-Partition -ErrorAction Stop "
+    "| Select-Object DiskNumber, PartitionNumber, DriveLetter, Size, Type, IsHidden, IsSystem "
+    "| ConvertTo-Json -Compress } catch { '[]' }"
+)
+
+_CHECK_WINDOWS_HARDENING_DEF_CMD = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$out = @{}; "
+    "try { $p = Get-MpPreference -ErrorAction Stop; "
+    "$out.ExclusionPath = @($p.ExclusionPath | Where-Object { $_ }); "
+    "$out.ExclusionProcess = @($p.ExclusionProcess | Where-Object { $_ }); "
+    "$out.ExclusionExtension = @($p.ExclusionExtension | Where-Object { $_ }); "
+    "$out.AttackSurfaceReductionRules_Ids = @($p.AttackSurfaceReductionRules_Ids | Where-Object { $_ }); "
+    "$out.AttackSurfaceReductionRules_Actions = @($p.AttackSurfaceReductionRules_Actions | ForEach-Object { [string]$_ }); "
+    "$out.EnableControlledFolderAccess = $p.EnableControlledFolderAccess } catch {}; "
+    "try { $s = Get-MpComputerStatus -ErrorAction Stop; "
+    "$out.IsTamperProtected = $s.IsTamperProtected } catch {}; "
+    "$out | ConvertTo-Json -Depth 3 -Compress"
+)
+
+
+def _is_elevated() -> bool:
+    """True when running as Administrator on Windows."""
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], str, dict]:
     import winreg  # type: ignore[import-not-found]
 
@@ -2569,6 +2622,30 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
 
     findings: list[Finding] = []
     meta: dict = {}
+
+    # Start the independent read-only queries now so they run concurrently with the registry
+    # checks below (same args as the later run_cmd calls, which then return immediately).
+    _ps = which("powershell") or which("pwsh")
+    prefetch: list[tuple[list[str], int]] = []
+    if which("manage-bde") and _is_elevated():
+        prefetch.append((["manage-bde", "-status", "C:"], 10))
+    if _ps:
+        for script, tmo in (
+            (_CHECK_WINDOWS_HARDENING_LU_CMD, 12),
+            (_CHECK_WINDOWS_HARDENING_FW_CMD, 12),
+            (_CHECK_WINDOWS_HARDENING_PART_CMD, 12),
+            (_CHECK_WINDOWS_HARDENING_DEF_CMD, 10),
+        ):
+            prefetch.append(([_ps, "-NoProfile", "-NonInteractive", "-Command", script], tmo))
+    for tool, args, tmo in (
+        ("bcdedit", ["bcdedit", "/enum", "{current}"], 8),
+        ("dsregcmd", ["dsregcmd", "/status"], 8),
+        ("net", ["net", "accounts"], 8),
+        ("auditpol", ["auditpol", "/get", "/category:*"], 6),
+    ):
+        if which(tool):
+            prefetch.append((args, tmo))
+    prefetch_cmds(prefetch)
 
     # 1. UAC
     uac = _read_reg_dword(
@@ -2699,7 +2776,10 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
 
     # 7. BitLocker on C:
     tools_list = ["winreg"]
-    if which("manage-bde"):
+    if which("manage-bde") and not _is_elevated():
+        # manage-bde needs Administrator rights; unprivileged it only burns ~5s to say so.
+        meta["bitlocker_c"] = "Unknown (requires Admin)"
+    elif which("manage-bde"):
         tools_list.append("manage-bde")
         bres = run_cmd(["manage-bde", "-status", "C:"], timeout=10)
         bout = (bres.stdout + "\n" + bres.stderr).lower()
@@ -2726,12 +2806,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
     # 8. Enabled Guest account, PasswordRequired=False, or PasswordNeverExpires=True
     ps_exe = which("powershell") or which("pwsh")
     if ps_exe:
-        lu_cmd = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "Get-LocalUser -ErrorAction Stop | Where-Object { $_.Enabled -eq $true } "
-            "| Select-Object Name, PasswordRequired, PasswordNeverExpires, @{N='Sid';E={$_.SID.Value}} "
-            "| ConvertTo-Json -Compress"
-        )
+        lu_cmd = _CHECK_WINDOWS_HARDENING_LU_CMD
         lu_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", lu_cmd], timeout=12)
         if lu_res.returncode == 0 and lu_res.stdout.strip():
             try:
@@ -2850,18 +2925,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
     boot_meta["dma_protection"] = dma_allowed_buses
 
     if ps_exe:
-        fw_cmd = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "$out = @{}; "
-            "try { $t = Get-Tpm -ErrorAction Stop; $out.tpm = @{ present = [bool]$t.TpmPresent; ready = [bool]$t.TpmReady } } catch {}; "
-            "try { $dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\\Microsoft\\Windows\\DeviceGuard -ErrorAction Stop "
-            "| Select-Object -First 1 VirtualizationBasedSecurityStatus, SecurityServicesRunning, CodeIntegrityPolicyEnforcementStatus, UsermodeCodeIntegrityPolicyEnforcementStatus; "
-            "if ($dg) { $out.dg = @{ vbs = $dg.VirtualizationBasedSecurityStatus; services = @($dg.SecurityServicesRunning); ci = $dg.CodeIntegrityPolicyEnforcementStatus; umci = $dg.UsermodeCodeIntegrityPolicyEnforcementStatus } } } catch {}; "
-            "try { $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop "
-            "| Select-Object -First 1 Name, CurrentClockSpeed, MaxClockSpeed; "
-            "if ($cpu) { $out.cpu = @{ name = $cpu.Name; current_mhz = $cpu.CurrentClockSpeed; max_mhz = $cpu.MaxClockSpeed } } } catch {}; "
-            "$out | ConvertTo-Json -Depth 4 -Compress"
-        )
+        fw_cmd = _CHECK_WINDOWS_HARDENING_FW_CMD
         fw_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", fw_cmd], timeout=12)
         if fw_res.returncode == 0 and fw_res.stdout.strip():
             try:
@@ -2907,12 +2971,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             except (json.JSONDecodeError, ValueError, TypeError):
                 pass
 
-        part_cmd = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "try { Get-Partition -ErrorAction Stop "
-            "| Select-Object DiskNumber, PartitionNumber, DriveLetter, Size, Type, IsHidden, IsSystem "
-            "| ConvertTo-Json -Compress } catch { '[]' }"
-        )
+        part_cmd = _CHECK_WINDOWS_HARDENING_PART_CMD
         part_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", part_cmd], timeout=12)
         if part_res.returncode == 0 and part_res.stdout.strip():
             try:
@@ -3157,12 +3216,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             else:
                 tools_list.append("PingCastle")
                 with tempfile.TemporaryDirectory() as tmp_dir:
-                    old_cwd = os.getcwd()
-                    try:
-                        os.chdir(tmp_dir)
-                        pc_res = run_cmd([pc_exe, "--healthcheck", "--no-enum-limit"], timeout=45)
-                    finally:
-                        os.chdir(old_cwd)
+                    pc_res = run_cmd([pc_exe, "--healthcheck", "--no-enum-limit"], timeout=45, cwd=tmp_dir)
                     pc_summary = _parse_pingcastle_summary(pc_res.stdout, report_dir=tmp_dir)
                 meta.setdefault("compliance_scanners", {})["pingcastle"] = pc_summary
                 score = pc_summary.get("global_score")
@@ -3241,20 +3295,7 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
 
     # 15. Microsoft Defender Anti-Evasion (Exclusions, Tamper Protection, ASR)
     if ps_exe:
-        def_cmd = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "$out = @{}; "
-            "try { $p = Get-MpPreference -ErrorAction Stop; "
-            "$out.ExclusionPath = @($p.ExclusionPath | Where-Object { $_ }); "
-            "$out.ExclusionProcess = @($p.ExclusionProcess | Where-Object { $_ }); "
-            "$out.ExclusionExtension = @($p.ExclusionExtension | Where-Object { $_ }); "
-            "$out.AttackSurfaceReductionRules_Ids = @($p.AttackSurfaceReductionRules_Ids | Where-Object { $_ }); "
-            "$out.AttackSurfaceReductionRules_Actions = @($p.AttackSurfaceReductionRules_Actions | ForEach-Object { [string]$_ }); "
-            "$out.EnableControlledFolderAccess = $p.EnableControlledFolderAccess } catch {}; "
-            "try { $s = Get-MpComputerStatus -ErrorAction Stop; "
-            "$out.IsTamperProtected = $s.IsTamperProtected } catch {}; "
-            "$out | ConvertTo-Json -Depth 3 -Compress"
-        )
+        def_cmd = _CHECK_WINDOWS_HARDENING_DEF_CMD
         def_res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", def_cmd], timeout=10)
         if def_res.returncode == 0 and def_res.stdout.strip():
             try:

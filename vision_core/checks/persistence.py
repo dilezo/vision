@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
-from vision_core.runner import run_cmd, which
+from vision_core.runner import prefetch_cmds, run_cmd, which
 from vision_core.win_trust import (
     extract_executable_path,
     extract_plist_program,
@@ -555,6 +555,22 @@ def _check_linux_persistence() -> tuple[list[Finding], str, dict]:
     return findings, "linux-files + systemctl", meta
 
 
+# Get-ScheduledTask (~3.5s) replaces `schtasks /Query /V` (~7s): same "\\Folder\\Name" task
+# names, first action as "Execute Arguments" (empty for COM handler actions).
+_PS_SCHEDULED_TASKS = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "@(Get-ScheduledTask -ErrorAction Stop | ForEach-Object { "
+    "$a = @($_.Actions)[0]; "
+    "$cmd = if ($a -and $a.Execute) { ([string]$a.Execute + ' ' + [string]$a.Arguments).Trim() } else { '' }; "
+    "[PSCustomObject]@{ Name = [string]$_.TaskPath + [string]$_.TaskName; Cmd = $cmd } }) | ConvertTo-Json -Compress"
+)
+
+
+def _scheduled_tasks_ps_args() -> list[str] | None:
+    ps_exe = which("powershell") or which("pwsh")
+    return [ps_exe, "-NoProfile", "-NonInteractive", "-Command", _PS_SCHEDULED_TASKS] if ps_exe else None
+
+
 def _check_windows_persistence(cfg: dict | None = None) -> tuple[list[Finding], str, dict]:
     import winreg  # type: ignore[import-not-found]
 
@@ -562,6 +578,11 @@ def _check_windows_persistence(cfg: dict | None = None) -> tuple[list[Finding], 
 
     findings: list[Finding] = []
     meta: dict = {}
+
+    # Enumerate scheduled tasks in the background while the registry checks below run.
+    task_args = _scheduled_tasks_ps_args()
+    if task_args:
+        prefetch_cmds([(task_args, 15)])
     sig_cache: dict[str, str] = {}
 
     # 1. Startup Run & RunOnce keys (HKLM + HKCU) with binary signature checks
@@ -842,14 +863,36 @@ def _check_windows_persistence(cfg: dict | None = None) -> tuple[list[Finding], 
             )
         )
 
-    # 3. Non-Microsoft Scheduled Tasks (schtasks /V with /NH fallback)
-    sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/V", "/NH"], timeout=15)
-    verbose_tasks = sch_res.returncode == 0 and bool(sch_res.stdout.strip())
-    if not verbose_tasks:
-        sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/NH"], timeout=15)
-    if sch_res.returncode == 0 and sch_res.stdout.strip():
+    # 3. Non-Microsoft Scheduled Tasks (Get-ScheduledTask, schtasks /V then /NH as fallbacks)
+    ps_tasks: list[tuple[str, str]] | None = None
+    if task_args:
+        ps_res = run_cmd(task_args, timeout=15)
+        if ps_res.returncode == 0 and ps_res.stdout.strip():
+            try:
+                raw = json.loads(ps_res.stdout.strip())
+                raw_items = raw if isinstance(raw, list) else [raw]
+                ps_tasks = [
+                    (str(it.get("Name") or "").strip(), str(it.get("Cmd") or "").strip())
+                    for it in raw_items
+                    if isinstance(it, dict)
+                ]
+            except (json.JSONDecodeError, ValueError, TypeError):
+                ps_tasks = None
+    if ps_tasks is None:
+        sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/V", "/NH"], timeout=15)
+        verbose_tasks = sch_res.returncode == 0 and bool(sch_res.stdout.strip())
+        if not verbose_tasks:
+            sch_res = run_cmd(["schtasks", "/Query", "/FO", "CSV", "/NH"], timeout=15)
+    else:
+        sch_res = None
+        verbose_tasks = False
+    if ps_tasks is not None or (sch_res is not None and sch_res.returncode == 0 and sch_res.stdout.strip()):
         custom_tasks: dict[str, str] = {}
-        for row in csv.reader(io.StringIO(sch_res.stdout)):
+        if ps_tasks is not None:
+            for tname, tcmd in ps_tasks:
+                if tname.startswith("\\") and not tname.startswith("\\Microsoft\\") and tname not in custom_tasks:
+                    custom_tasks[tname] = tcmd
+        for row in (csv.reader(io.StringIO(sch_res.stdout)) if sch_res is not None else []):
             if not row:
                 continue
             if verbose_tasks and len(row) >= 2 and row[1].strip().startswith("\\"):

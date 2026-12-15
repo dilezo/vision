@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from vision_core.models import CheckResult, Finding, Severity
-from vision_core.runner import run_cmd, which
+from vision_core.runner import prefetch_cmds, run_cmd, which
 
 
 def _parse_apt_kept_back(stdout: str) -> list[str]:
@@ -293,6 +293,13 @@ def _parse_winget_upgrades(stdout: str) -> list[str]:
     return upgrades
 
 
+_CHECK_WINDOWS_UPDATES_PS_CMD = (
+    "Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 3 "
+    "HotFixID, Description, @{Name='InstalledOn';Expression={if($_.InstalledOn){$_.InstalledOn.ToString('yyyy-MM-dd')}else{''}}} "
+    "| ConvertTo-Json -Compress"
+)
+
+
 def _check_windows_updates(cfg: dict) -> tuple[list[Finding], str, bool, dict]:
     findings: list[Finding] = []
     meta: dict = {}
@@ -300,13 +307,16 @@ def _check_windows_updates(cfg: dict) -> tuple[list[Finding], str, bool, dict]:
     max_age_days = int(cfg.get("windows_hotfix_max_age_days", 45))
 
     ps_exe = which("powershell") or which("pwsh")
+    # Get-HotFix (~7s) and winget upgrade (~7s) are independent: run them concurrently.
+    prefetch: list[tuple[list[str], int]] = []
+    if ps_exe:
+        prefetch.append(([ps_exe, "-NoProfile", "-NonInteractive", "-Command", _CHECK_WINDOWS_UPDATES_PS_CMD], 20))
+    if cfg.get("check_winget", True) and which("winget"):
+        prefetch.append((["winget", "upgrade", "--accept-source-agreements", "--disable-interactivity"], 25))
+    prefetch_cmds(prefetch)
     if ps_exe:
         tools.append("Get-HotFix")
-        ps_cmd = (
-            "Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 3 "
-            "HotFixID, Description, @{Name='InstalledOn';Expression={if($_.InstalledOn){$_.InstalledOn.ToString('yyyy-MM-dd')}else{''}}} "
-            "| ConvertTo-Json -Compress"
-        )
+        ps_cmd = _CHECK_WINDOWS_UPDATES_PS_CMD
         res = run_cmd([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], timeout=20)
         if res.returncode == 0 and res.stdout.strip():
             try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 import threading
 import time
@@ -39,7 +40,7 @@ class ScanProgress:
         self.close()
 
     def update(self, index: int, label: str) -> None:
-        """Mark module `index` (1-based) named `label` as the one currently running."""
+        """Set the number of finished modules and the label of those still running."""
         with self._lock:
             self._index = index
             self._label = label
@@ -60,7 +61,10 @@ class ScanProgress:
             with self._lock:
                 idx, label = self._index, self._label
             elapsed = int(time.monotonic() - self._started)
-            line = f"{_FRAMES[frame % len(_FRAMES)]} Scanning [{idx}/{self.total}] {label}...  {elapsed}s"
+            line = f"{_FRAMES[frame % len(_FRAMES)]} Scanning [{idx}/{self.total} done] {label}...  {elapsed}s"
+            width = shutil.get_terminal_size((100, 20)).columns - 1
+            if len(line) > width:  # a wrapped line breaks the \r redraw
+                line = line[: max(width - 3, 10)] + "..."
             pad = max(self._last_len - len(line), 0)
             self._write("\r" + line + " " * pad)
             self._last_len = len(line)
