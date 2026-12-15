@@ -676,6 +676,9 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
     return None
 
 
+_WINGET_ADMIN_USER_SCOPE_CODES = {2316632189, -1978335107}
+
+
 def _run_interactive_install_loop(
     installable: list[dict],
     auto_yes: bool = False,
@@ -687,6 +690,7 @@ def _run_interactive_install_loop(
     overall_rc = 0
     pipx_prefix: list[str] | None = None
     pipx_checked = False
+    winget_admin_blocked: list[dict] = []
 
     for item in installable:
         raw_cmd = item["install_cmd"]
@@ -729,14 +733,55 @@ def _run_interactive_install_loop(
         print(f"[Installer] Running: {_format_cmd(cmd)}")
         try:
             proc = subprocess.run(cmd, check=False)
-            if proc.returncode != 0:
+            if proc.returncode == 0:
+                print(f"[Installer] {item['display_name']} installed successfully.")
+            elif (
+                Path(cmd[0]).stem.lower() == "winget"
+                and proc.returncode in _WINGET_ADMIN_USER_SCOPE_CODES
+            ):
+                retried_ok = False
+                if "--scope" not in cmd:
+                    machine_cmd = [*cmd, "--scope", "machine"]
+                    print(
+                        f"[Installer] {item['display_name']} hit WinGet admin/user-scope restriction (0x8A15007D); "
+                        "retrying with --scope machine..."
+                    )
+                    try:
+                        retry_proc = subprocess.run(machine_cmd, check=False)
+                        if retry_proc.returncode == 0:
+                            print(f"[Installer] {item['display_name']} installed successfully (machine scope).")
+                            retried_ok = True
+                        else:
+                            print(
+                                f"[Installer] {item['display_name']} machine-scope retry exited with code "
+                                f"{retry_proc.returncode}."
+                            )
+                    except OSError as exc:
+                        print(f"[Installer] Failed machine-scope retry for {item['display_name']}: {exc}")
+                if not retried_ok:
+                    winget_admin_blocked.append(item)
+                    print(
+                        f"[Installer] {item['display_name']} is blocked by WinGet because it targets user scope "
+                        "from an Administrator terminal."
+                    )
+                    overall_rc = 1
+            else:
                 print(f"[Installer] {item['display_name']} installer exited with code {proc.returncode}.")
                 overall_rc = 1
-            else:
-                print(f"[Installer] {item['display_name']} installed successfully.")
         except OSError as exc:
             print(f"[Installer] Failed to execute installer for {item['display_name']}: {exc}")
             overall_rc = 1
+
+    if winget_admin_blocked:
+        names = ", ".join(item["display_name"] for item in winget_admin_blocked)
+        print(
+            "\n[Installer] WinGet admin-context hint (error 0x8A15007D / 2316632189):\n"
+            f"  Blocked tools: {names}\n"
+            "  WinGet refuses to install or update user-scoped / portable packages from an elevated Administrator shell.\n"
+            "  Fix: open a standard (non-Administrator) PowerShell window and run:\n"
+            "    python vision.py --install-missing --yes\n"
+            r"  Note: if a tool is already installed in user scope (%LOCALAPPDATA%\Microsoft\WinGet\Links), open a fresh terminal so PATH picks it up."
+        )
 
     return overall_rc
 
