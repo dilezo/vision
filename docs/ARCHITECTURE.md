@@ -29,7 +29,7 @@ config.example.json        # Default configuration template
 vision_core/
   models.py                # Severity (incl. NOT INSTALLED), Finding, CheckResult, Report
   config.py                # JSON config loader with deep-merge defaults
-  runner.py                # Safe subprocess wrapper (shell=False, timeout, stdin=DEVNULL)
+  runner.py                # Safe subprocess wrapper (shell=False, timeout, stdin=DEVNULL); which() also finds WinGet Links/Packages & MSI tools not yet on PATH
   diff.py                  # Baseline comparison against state/last_report.json
   history.py               # Rotating local scan history (state/history.jsonl)
   checks/
@@ -50,6 +50,7 @@ vision_core/
   output/
     console.py             # Local terminal dashboard (ANSI auto, ASCII-safe)
     html.py                # Standalone Master-Detail HTML dashboard (Action Required vs Visibility)
+    progress.py            # stderr TTY-only spinner: 'Scanning [i/N] module... Ns' while checks run
 deploy/
   linux/                   # install.sh, vision.service, vision.timer
   windows/                 # run-vision.ps1, register-task.ps1

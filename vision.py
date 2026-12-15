@@ -28,6 +28,7 @@ from vision_core.installer import (
 )
 from vision_core.mitre import enrich_report_mitre
 from vision_core.models import Report, Severity
+from vision_core.output.progress import ScanProgress
 from vision_core.output.console import render_console, render_modules_catalog, render_tools_catalog
 from vision_core.output.html import write_html
 
@@ -76,10 +77,11 @@ def elevation_context() -> tuple[bool, str]:
 def build_report(config: dict, only_check: str | None = None) -> Report:
     """Execute selected check modules and aggregate summary counts."""
     checks = []
-    for name, fn in CHECK_REGISTRY:
-        if only_check and name != only_check:
-            continue
-        checks.append(fn(config))
+    selected = [(name, fn) for name, fn in CHECK_REGISTRY if not only_check or name == only_check]
+    with ScanProgress(total=len(selected)) as progress:
+        for idx, (name, fn) in enumerate(selected, start=1):
+            progress.update(idx, name)
+            checks.append(fn(config))
 
     counts = Counter()
     for chk in checks:

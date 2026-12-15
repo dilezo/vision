@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from vision_core.models import Finding, Report, Severity
+from vision_core.runner import which as _which_tool
 
 _TRUTHY = {"1", "true", "yes"}
 
@@ -32,6 +33,34 @@ def has_graphical_ui() -> bool:
 
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
+
+# HardeningKitty is published on GitHub only (Install-Module finds nothing on the PSGallery).
+# This mirrors the project's documented install (latest release -> Modules\HardeningKitty\<ver>)
+# but targets the CurrentUser module path so no Administrator rights are needed, and exits 1
+# on failure instead of printing a non-terminating error and returning 0.
+_HARDENINGKITTY_INSTALL_PS = (
+    "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+    "try { "
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+    "$rel = Invoke-RestMethod -UseBasicParsing 'https://api.github.com/repos/scipag/HardeningKitty/releases/latest'; "
+    "$tmp = Join-Path $env:TEMP ('hardeningkitty-' + [guid]::NewGuid()); "
+    "New-Item -ItemType Directory -Path $tmp | Out-Null; "
+    "$zip = Join-Path $tmp 'hk.zip'; "
+    "Invoke-WebRequest -UseBasicParsing -Uri $rel.zipball_url -OutFile $zip; "
+    "Expand-Archive -Path $zip -DestinationPath $tmp -Force; "
+    "$src = (Get-ChildItem -Path $tmp -Directory | Select-Object -First 1).FullName; "
+    "$psd1 = Join-Path $src 'HardeningKitty.psd1'; "
+    "$ver = (Import-PowerShellDataFile -Path $psd1).ModuleVersion; "
+    "$dest = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ('WindowsPowerShell\\Modules\\HardeningKitty\\' + $ver); "
+    "New-Item -ItemType Directory -Force -Path $dest | Out-Null; "
+    "Copy-Item -Path $psd1, (Join-Path $src 'HardeningKitty.psm1'), (Join-Path $src 'lists') -Destination $dest -Recurse -Force; "
+    "Remove-Item -Path $tmp -Recurse -Force; "
+    "Write-Host ('HardeningKitty ' + $ver + ' installed to ' + $dest) "
+    "} catch { Write-Host ('HardeningKitty installation failed: ' + $_.Exception.Message); exit 1 }"
+)
+_SCRIPT_LABELS = {
+    _HARDENINGKITTY_INSTALL_PS: "<download latest scipag/HardeningKitty release into the CurrentUser module path>",
+}
 
 TOOL_INSTALL_CATALOG: dict[str, dict] = {
     "trivy": {
@@ -194,8 +223,10 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
             "windows": [
                 "powershell",
                 "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
                 "-Command",
-                "Install-Module -Name HardeningKitty -Scope CurrentUser -Force",
+                _HARDENINGKITTY_INSTALL_PS,
             ],
             "linux_apt": None,
             "linux_dnf": None,
@@ -415,17 +446,19 @@ def _is_tool_installed(tool_key: str, entry: dict, current_os: str) -> bool:
                 pass
             return False
         if tool_key == "hardeningkitty":
-            hk_dirs = (
-                Path.home() / "Documents" / "WindowsPowerShell" / "Modules" / "HardeningKitty",
-                Path.home() / "Documents" / "PowerShell" / "Modules" / "HardeningKitty",
-                Path("C:/Program Files/WindowsPowerShell/Modules/HardeningKitty"),
-                Path("C:/Program Files/PowerShell/Modules/HardeningKitty"),
-            )
-            if any(d.is_dir() for d in hk_dirs):
+            module_roots = [Path(p) for p in os.environ.get("PSModulePath", "").split(os.pathsep) if p.strip()]
+            module_roots += [
+                Path.home() / "Documents" / "WindowsPowerShell" / "Modules",
+                Path.home() / "Documents" / "PowerShell" / "Modules",
+                Path("C:/Program Files/WindowsPowerShell/Modules"),
+                Path("C:/Program Files/PowerShell/Modules"),
+            ]
+            if any((root / "HardeningKitty").is_dir() for root in module_roots):
                 return True
 
     binaries = entry.get("binaries", ())
-    if any(shutil.which(b) for b in binaries):
+    # runner.which also looks in WinGet Links/Packages and MSI folders not yet on this PATH.
+    if any(_which_tool(b) for b in binaries):
         return True
 
     return False
@@ -515,6 +548,7 @@ def _resolve_install_cmd(entry: dict, pkg_mgr: str) -> list[str] | None:
 
 
 def _format_cmd(cmd: list[str]) -> str:
+    cmd = [_SCRIPT_LABELS.get(arg, arg) for arg in cmd]
     if os.name == "nt":
         return subprocess.list2cmdline(cmd)
     parts: list[str] = []
@@ -706,6 +740,8 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
 
 
 _WINGET_ADMIN_USER_SCOPE_CODES = {2316632189, -1978335107}
+# APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE: package already installed, no newer version.
+_WINGET_ALREADY_INSTALLED_CODES = {2316632107, -1978335189}
 
 
 def _run_interactive_install_loop(
@@ -766,6 +802,11 @@ def _run_interactive_install_loop(
             proc = subprocess.run(cmd, check=False, env=run_env)
             if proc.returncode == 0:
                 print(f"[Installer] {item['display_name']} installed successfully.")
+            elif Path(cmd[0]).stem.lower() == "winget" and proc.returncode in _WINGET_ALREADY_INSTALLED_CODES:
+                print(
+                    f"[Installer] {item['display_name']} is already installed (no newer version). "
+                    "If Vision still reports it missing, open a new terminal so PATH is refreshed."
+                )
             elif (
                 Path(cmd[0]).stem.lower() == "winget"
                 and proc.returncode in _WINGET_ADMIN_USER_SCOPE_CODES
