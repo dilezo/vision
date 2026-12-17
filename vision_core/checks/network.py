@@ -930,8 +930,87 @@ def _parse_firewalld_open(ports_out: str, services_out: str) -> list[dict]:
 
 
 _OS_REQUIRED_INBOUND_PORTS: set[tuple[str, int]] = {("udp", 68), ("udp", 546)}
-_WIN_BUILTIN_NONESSENTIAL_PORTS: set[int] = {67, 500, 547, 1900, 2869, 3540, 3702, 4500, 5353, 5355, 5357, 7680}
+_WIN_BUILTIN_NONESSENTIAL_PORTS: set[int] = {67, 500, 547, 1900, 2869, 3540, 3702, 4500, 5353, 5355, 5357, 5358, 7680}
 _LINUX_DISCOVERY_PORTS: set[int] = {5353, 5355, 1900}
+
+
+def _get_port_decision_context(port: int, proto: str, src_name: str, is_win: bool) -> str:
+    """Return concise 'Impact before blocking' context for well-known Windows/Linux ports."""
+    pr_low = proto.lower()
+    src_low = src_name.lower()
+
+    if port in {3702, 5357, 5358}:
+        return (
+            "Impact: Windows WSD Network Discovery (auto-discovery and print/scan status events for LAN/Wi-Fi "
+            "printers & scanners). Safe to block on Public Wi-Fi (-Profile Public) or completely if using USB/direct IP printers."
+        )
+    if port == 5353 and pr_low in {"udp", "any"}:
+        return (
+            "Impact: mDNS / Bonjour (.local hostnames, AirPrint/IPP network printers, Chromecast/Google Cast). "
+            "Safe to block on Public Wi-Fi; blocking on Private LAN breaks Cast and mDNS printer discovery."
+        )
+    if port == 631:
+        return (
+            "Impact: IPP / CUPS printing. Needed inbound only if this host shares a printer on the LAN; "
+            "outbound printing to network printers still works when inbound 631 is blocked."
+        )
+    if port == 9100 and pr_low in {"tcp", "any"}:
+        return "Impact: RAW / JetDirect printer hardware port; never required inbound on a client workstation."
+    if port in {1900, 2869}:
+        return (
+            "Impact: SSDP / UPnP discovery (smart TVs, media servers, routers). "
+            "Safe to block unless using UPnP LAN media/device discovery."
+        )
+    if port == 5355 and pr_low in {"udp", "any"}:
+        return (
+            "Impact: Legacy Windows LLMNR fallback name resolution when DNS fails; high NTLM relay risk (Responder) "
+            "and superseded by DNS/mDNS — recommended to block/disable."
+        )
+    if port == 3540 and pr_low in {"udp", "any"}:
+        return "Impact: Legacy PNRP for Windows Remote Assistance (msra.exe); safe to block if unused."
+    if port == 7680:
+        return (
+            "Impact: Windows Update Delivery Optimization (LAN P2P update cache); "
+            "safe to block — Windows Update continues via direct HTTPS (443)."
+        )
+    if port in {445, 139, 137, 138}:
+        return (
+            "Impact: SMB / NetBIOS File & Printer Sharing. Needed inbound ONLY if other LAN devices connect TO shares "
+            "or a shared printer hosted on THIS PC; outbound access to a NAS, file server, or SMB printer still works when blocked."
+        )
+    if port == 7000:
+        if is_win or "oobe" in src_low:
+            return (
+                "Impact: Windows OOBE / Cross-Device Experience (OobeHostApp.exe); "
+                "unnecessary for normal operation and safe to block."
+            )
+        return "Impact: AirPlay Receiver or local app port; safe to disable/block if unused."
+    if port == 3389:
+        return (
+            "Impact: Remote Desktop (RDP). Needed inbound ONLY to connect INTO this PC; "
+            "outbound mstsc.exe connections still work when blocked. High brute-force target — block or restrict to VPN."
+        )
+    if port in {5985, 5986} and pr_low in {"tcp", "any"}:
+        return (
+            "Impact: WinRM / PowerShell Remoting. Needed inbound ONLY for remote management INTO this host "
+            "(Enter-PSSession / Ansible)."
+        )
+    if port == 135 and pr_low in {"tcp", "any"}:
+        return (
+            "Impact: Windows RPC Endpoint Mapper (remote WMI/DCOM/AD administration). "
+            "Not needed inbound on standalone workstations (outbound RPC still works)."
+        )
+    if port in {500, 4500} and pr_low in {"udp", "any"}:
+        return (
+            "Impact: IPsec IKE / NAT-T VPN key exchange. Keep/whitelist only if using an IPsec/IKEv2/L2TP VPN; "
+            "safe to block otherwise."
+        )
+    if port in {67, 547} and pr_low in {"udp", "any"}:
+        return (
+            "Impact: Inbound DHCPv4/DHCPv6 server port. Unnecessary on workstations unless hosting "
+            "Internet Connection Sharing (ICS), Mobile Hotspot, or a local DHCP server."
+        )
+    return ""
 
 _WIN_HNS_RULE_RE = re.compile(r"(hns|wsl|hyper-v|ics\s*dns|container\s*networking)", re.IGNORECASE)
 _LINUX_BRIDGE_RULE_RE = re.compile(r"(virbr|docker|lxd|podman|incus|libvirt|dnsmasq)", re.IGNORECASE)
@@ -1149,6 +1228,8 @@ def _evaluate_firewall_rules(
         is_optional = (is_win and p in _WIN_BUILTIN_NONESSENTIAL_PORTS) or (
             not is_win and p in _LINUX_DISCOVERY_PORTS
         )
+        decision_ctx = _get_port_decision_context(p, pr, src_name, is_win)
+        ctx_suffix = f" | {decision_ctx}" if decision_ctx else ""
         if is_optional:
             r["effective_status"] = "Open (Zero-Trust Optional)"
             if key not in alerted:
@@ -1172,7 +1253,7 @@ def _evaluate_firewall_rules(
                         category="network",
                         severity=Severity.LOW,
                         title=f"Firewall allows optional non-essential port {p}/{pr.upper()} ({scope_lbl})",
-                        detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}",
+                        detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}{ctx_suffix}",
                         remediation=remed,
                         source=fw_source,
                     )
@@ -1199,7 +1280,7 @@ def _evaluate_firewall_rules(
                     category="network",
                     severity=Severity.MEDIUM,
                     title=f"Firewall allows inbound port {p}/{pr.upper()} outside whitelist ({scope_lbl})",
-                    detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}",
+                    detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}{ctx_suffix}",
                     remediation=remed,
                     source=fw_source,
                 )
@@ -1541,6 +1622,7 @@ _WIN_DISCOVERY_ROLES: dict[tuple[str, int], str] = {
     ("udp", 5353): "mDNS Discovery",
     ("tcp", 5040): "Windows CDPSvc",
     ("tcp", 5357): "WS-Discovery HTTP",
+    ("tcp", 5358): "WS-Discovery HTTPS",
 }
 
 
@@ -1722,8 +1804,9 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "alert_severity": sev,
                 "title": f"VMware Auth Daemon listening on {proto_base.upper()}/{port} ({item.get('addr', '')})",
                 "remediation": (
-                    f"Block inbound in PowerShell (Admin): New-NetFirewallRule -DisplayName 'Block VMware Auth {port}' "
-                    f"-Direction Inbound -Protocol TCP -LocalPort {port} -Action Block (or stop VMAuthdService if remote VM access is unneeded)."
+                    f"Blocking inbound TCP/{port} in Windows Firewall preserves local VM usage while preventing LAN console access: "
+                    f"New-NetFirewallRule -DisplayName 'Block VMware Auth {port}' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Block "
+                    "(only stop VMAuthdService if you do not run VMware VMs on this host)."
                 ),
             }
 
@@ -1739,10 +1822,47 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "remediation": "Disable 'AirPlay Receiver' in System Settings -> General -> AirDrop & Handoff if not needed.",
             }
 
+    if proto_base == "udp" and port == 123 and (
+        not exe or exe in {"svchost.exe", "ntpd", "chronyd", "systemd-timesyncd", "timed"}
+    ):
+        if shielded:
+            sev_ntp: str | None = (
+                None
+                if (is_fw_blocked_explicit and is_priv_blocked_explicit)
+                else Severity.LOW
+            )
+            pol_ntp = "Firewall Blocked"
+        elif unknown_fw:
+            sev_ntp, pol_ntp = Severity.LOW, "Unknown (Need Admin)"
+        elif is_fw_open_private and not is_fw_open and fw_active:
+            sev_ntp, pol_ntp = Severity.MEDIUM, "Open on LAN (Private)"
+        else:
+            sev_ntp, pol_ntp = Severity.MEDIUM, "Firewall OPEN" if (is_fw_open or not fw_active) else "Exposed"
+        if os.name == "nt":
+            remed_ntp = (
+                "Do NOT stop the W32Time service (clock sync is required for TLS and Kerberos). "
+                "Inbound UDP/123 is only required on NTP servers / AD Domain Controllers: on a workstation, "
+                "block inbound in PowerShell (Admin): New-NetFirewallRule -DisplayName 'Block UDP/123' "
+                "-Direction Inbound -Protocol UDP -LocalPort 123 -Action Block (or add 123 to network.exposed_ports_whitelist)."
+            )
+        else:
+            remed_ntp = (
+                "Do NOT stop chronyd/ntpd/systemd-timesyncd (clock sync is required for TLS/Kerberos). "
+                "Inbound UDP/123 is only needed if acting as an NTP server; block inbound UDP/123 or add 123 to exposed_ports_whitelist."
+            )
+        return {
+            "role": "NTP Time Sync",
+            "policy": pol_ntp,
+            "alert_severity": sev_ntp,
+            "title": f"NTP time sync service listening on UDP/123 ({item.get('addr', '')})",
+            "remediation": remed_ntp,
+        }
+
     svc_label = exe or "this service"
     if port == 3389:
         remed = (
-            f"Disable Remote Desktop if unneeded, or restrict {proto_base.upper()}/3389 to VPN or trusted IPs in the firewall"
+            f"Disable Remote Desktop if unneeded, or restrict {proto_base.upper()}/3389 to VPN or trusted IPs in the firewall "
+            f"(blocking inbound 3389 keeps outbound mstsc.exe connections working)"
             + (" (UDP/3389 is the RDP UDP transport of TermService)." if proto_base == "udp" else ".")
         )
     elif os.name == "nt":
