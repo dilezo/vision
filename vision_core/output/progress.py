@@ -31,6 +31,10 @@ class ScanProgress:
         self._last_len = 0
 
     def __enter__(self) -> "ScanProgress":
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
         if self.enabled:
             self._thread = threading.Thread(target=self._run, name="vision-progress", daemon=True)
             self._thread.start()

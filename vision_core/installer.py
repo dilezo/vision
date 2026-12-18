@@ -894,10 +894,11 @@ def _ensure_pipx_installed(pkg_mgr: str, auto_yes: bool = False) -> list[str] | 
 
     if not auto_yes:
         try:
+            sys.stdout.flush()
             answer = input(
                 f"pipx is required for Python CLI scanners. Install pipx now using `{_format_cmd(candidates[0])}`? [Y/n]: "
             ).strip().lower()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             print("\n[Installer] Skipped pipx installation.")
             return None
         if answer not in {"", "y", "yes"}:
@@ -964,10 +965,11 @@ def _run_interactive_install_loop(
 
         if not install_all:
             try:
+                sys.stdout.flush()
                 answer = input(
                     f"Install {item['display_name']} using `{_format_cmd(cmd)}`? [y]es / [n]o / [a]ll / [q]uit [y/N]: "
                 ).strip().lower()
-            except (EOFError, KeyboardInterrupt):
+            except EOFError:
                 print("\n[Installer] Installation aborted.")
                 refresh_process_path()
                 return overall_rc
@@ -1152,11 +1154,12 @@ def prompt_missing_prelaunch(auto_yes: bool = False) -> int:
         return rc
 
     try:
+        sys.stdout.flush()
         review = input(
             "Install missing optional tools before scanning? [a]ll / [y]es (one by one) / [N]o: "
         ).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("")
+    except EOFError:
+        print("", flush=True)
         return 0
 
     if review in {"a", "all"}:
@@ -1169,6 +1172,7 @@ def prompt_missing_prelaunch(auto_yes: bool = False) -> int:
         rc = _run_interactive_install_loop(installable, auto_yes=False, pkg_mgr=pkg_mgr)
         print("")
         return rc
+    print("[Setup] Skipping optional tool installation — starting scan...", flush=True)
     return 0
 
 
@@ -1204,10 +1208,11 @@ def prompt_and_install_missing(report: Report, auto_yes: bool = False) -> int:
     if not install_all and len(installable) > 1:
         print("")
         try:
+            sys.stdout.flush()
             choice = input(
                 f"Install all {len(installable)} tools at once or pick one by one? [a]ll / [y]es (one by one) / [N]o: "
             ).strip().lower()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             print("\n[Installer] Cancelled.")
             return 0
         if choice in {"a", "all"}:
