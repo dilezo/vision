@@ -21,6 +21,21 @@ def _extract_exposed_host_ports(ports_str: str) -> list[int]:
     return sorted(set(exposed))
 
 
+def _split_docker_ports(ports_str: str) -> tuple[list[str], list[str]]:
+    """Separate host-mapped (`->`) ports from Dockerfile internal `EXPOSE`-only ports."""
+    published: list[str] = []
+    internal_only: list[str] = []
+    for raw_tok in (ports_str or "").split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if "->" in tok:
+            published.append(tok)
+        else:
+            internal_only.append(tok)
+    return published, internal_only
+
+
 def _audit_container_inspect(items: list[dict]) -> list[Finding]:
     """Audit docker inspect payloads for privileged mode, docker.sock, dangerous caps, seccomp/apparmor, and root user."""
     findings: list[Finding] = []
@@ -236,6 +251,9 @@ def run_check(config: dict) -> CheckResult:
         compose_suffix = f" | Compose: {cdir}" if cdir else ""
         containers.append({"id": cid, "name": name, "image": image, "ports": ports})
 
+        published_ports, internal_ports = _split_docker_ports(ports)
+        pub_txt = ", ".join(published_ports) if published_ports else ports
+        internal_suffix = f" | Internal EXPOSE only (not mapped on host): {', '.join(internal_ports)}" if internal_ports else ""
         for port in _extract_exposed_host_ports(ports):
             if port not in whitelist:
                 findings.append(
@@ -243,8 +261,8 @@ def run_check(config: dict) -> CheckResult:
                         id=f"containers:port:{name}:{port}",
                         category="containers",
                         severity=Severity.HIGH,
-                        title=f"Container '{name}' exposes port {port} on 0.0.0.0",
-                        detail=f"Image: {image} | Ports: {ports} (may bypass UFW){compose_suffix}.",
+                        title=f"[IN] Container '{name}' exposes port {port} on 0.0.0.0",
+                        detail=f"Image: {image} | Published: {pub_txt} (may bypass UFW){internal_suffix}{compose_suffix}.",
                         remediation=f"Bind to 127.0.0.1:{port}:... in compose or add {port} to whitelist.",
                         source="docker ps",
                     )
