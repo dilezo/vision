@@ -107,7 +107,10 @@ def render_console(
     if all_findings:
         lines.append("")
         lines.append(" [FINDINGS & ACTIONS]")
-        for f in all_findings:
+        sep_line = _c("  " + "-" * 74, "dim", color)
+        for idx, f in enumerate(all_findings):
+            if idx > 0:
+                lines.append(sep_line)
             tag = f"[{f.severity:<13}]"
             lines.append(f"  {_c(tag, f.severity, color)} {f.title}")
             if f.detail:
