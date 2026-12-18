@@ -139,6 +139,11 @@ def _build_config_exclusion(f: Finding) -> tuple[str, str]:
     fid = f.id or ""
 
     # 1. Inbound firewall rules / listening ports: network:firewall:*:<proto>:<port> or network:port:<proto>:<port>
+    m_rng = re.match(r"^network:firewall:open-range:(?:tcp|udp|any):(\d+)-(\d+)$", fid)
+    if m_rng:
+        lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+        return ("Whitelist port range in config.json", json.dumps({"network": {"exposed_ports_whitelist": [f"{lo}:{hi}"]}}))
+
     m_in = re.match(r"^network:(?:firewall:[^:]+|port):(?:tcp|udp|any):(\d+)$", fid)
     if m_in:
         port = int(m_in.group(1))

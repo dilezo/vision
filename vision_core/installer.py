@@ -227,8 +227,8 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         "official_url": "https://www.smartmontools.org/wiki/Download",
         "commands": {
             "windows": ["winget", "install", "--id", "smartmontools.smartmontools", "-e"],
-            "linux_apt": ["sudo", "apt-get", "install", "-y", "smartmontools"],
-            "linux_dnf": ["sudo", "dnf", "install", "-y", "smartmontools"],
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "smartmontools"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "--setopt=install_weak_deps=False", "smartmontools"],
             "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "smartmontools"],
             "linux_apk": ["sudo", "apk", "add", "smartmontools"],
             "macos": ["brew", "install", "smartmontools"],
@@ -429,8 +429,8 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         "official_url": "https://rkhunter.sourceforge.net/",
         "commands": {
             "windows": None,
-            "linux_apt": ["sudo", "apt-get", "install", "-y", "rkhunter"],
-            "linux_dnf": ["sudo", "dnf", "install", "-y", "rkhunter"],
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "rkhunter"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "--setopt=install_weak_deps=False", "rkhunter"],
             "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "rkhunter"],
             "linux_apk": None,
             "macos": None,
@@ -445,8 +445,8 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         "official_url": "https://www.chkrootkit.org/",
         "commands": {
             "windows": None,
-            "linux_apt": ["sudo", "apt-get", "install", "-y", "chkrootkit"],
-            "linux_dnf": ["sudo", "dnf", "install", "-y", "chkrootkit"],
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "chkrootkit"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "--setopt=install_weak_deps=False", "chkrootkit"],
             "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "chkrootkit"],
             "linux_apk": None,
             "macos": None,
@@ -493,8 +493,8 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
         "official_url": "https://aide.github.io/",
         "commands": {
             "windows": None,
-            "linux_apt": ["sudo", "apt-get", "install", "-y", "aide"],
-            "linux_dnf": ["sudo", "dnf", "install", "-y", "aide"],
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "aide"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "--setopt=install_weak_deps=False", "aide"],
             "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "aide"],
             "linux_apk": ["sudo", "apk", "add", "aide"],
             "macos": None,

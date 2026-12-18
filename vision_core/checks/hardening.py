@@ -1693,7 +1693,7 @@ def _evaluate_linux_aide(
                 severity=Severity.INFO,
                 title="AIDE file integrity monitor is not installed",
                 detail="No AIDE (Advanced Intrusion Detection Environment) binary found on PATH.",
-                remediation="Optional on servers: install and initialize AIDE (`sudo apt install aide && sudo aideinit`) to detect unexpected system binary/config changes.",
+                remediation="Optional on servers: install and initialize AIDE (`sudo apt install --no-install-recommends aide && sudo aideinit`) to detect unexpected system binary/config changes.",
                 source="aide",
             )
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 
+from vision_core.checks.network import expand_port_whitelist
 from vision_core.models import CheckResult, Finding, Severity
 from vision_core.runner import run_cmd, which
 
@@ -219,7 +220,7 @@ def run_check(config: dict) -> CheckResult:
             metadata={"error": err},
         )
 
-    whitelist = set(int(p) for p in config.get("network", {}).get("exposed_ports_whitelist", [80, 443]))
+    whitelist = expand_port_whitelist(config.get("network", {}).get("exposed_ports_whitelist", [80, 443]))
     containers: list[dict] = []
     findings: list[Finding] = []
 

@@ -875,27 +875,37 @@ def _parse_ufw_allow_rules(output: str) -> list[dict]:
 
         target_base = target_clean.split()[0]
         port: int | None = None
+        port_start: int | None = None
+        port_end: int | None = None
         proto = "any"
         pm = re.match(r"^(\d+)(?:/(tcp|udp))?$", target_base, re.IGNORECASE)
+        rm = re.match(r"^(\d+):(\d+)(?:/(tcp|udp))?$", target_base, re.IGNORECASE)
         if pm:
             port = int(pm.group(1))
             proto = (pm.group(2) or "any").lower()
+        elif rm:
+            lo, hi = int(rm.group(1)), int(rm.group(2))
+            if 1 <= lo <= hi <= 65535:
+                port_start, port_end = lo, hi
+            proto = (rm.group(3) or "any").lower()
         elif target_clean.lower() == "openssh":
             port = 22
             proto = "tcp"
 
         from_any = source_clean.lower().startswith("anywhere") or source_clean in {"0.0.0.0/0", "::/0"}
-        rules.append(
-            {
-                "target": target_clean,
-                "port": port,
-                "proto": proto,
-                "action": action_clean,
-                "source": source_clean,
-                "from_any": from_any,
-                "from_private": True,
-            }
-        )
+        rule_obj = {
+            "target": target_clean,
+            "port": port,
+            "proto": proto,
+            "action": action_clean,
+            "source": source_clean,
+            "from_any": from_any,
+            "from_private": True,
+        }
+        if port_start is not None and port_end is not None:
+            rule_obj["port_start"] = port_start
+            rule_obj["port_end"] = port_end
+        rules.append(rule_obj)
     return rules
 
 
@@ -913,7 +923,13 @@ def _parse_firewalld_open(ports_out: str, services_out: str) -> list[dict]:
             proto = m.group(3).lower()
             if (tok_s, "ALLOW") not in seen:
                 seen.add((tok_s, "ALLOW"))
-                rules.append({"target": tok_s, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True, "from_private": True})
+                rule_obj = {"target": tok_s, "port": port, "proto": proto, "action": "ALLOW", "source": "zone", "from_any": True, "from_private": True}
+                if m.group(2):
+                    lo, hi = int(m.group(1)), int(m.group(2))
+                    if 1 <= lo <= hi <= 65535:
+                        rule_obj["port_start"] = lo
+                        rule_obj["port_end"] = hi
+                rules.append(rule_obj)
 
     for svc in services_out.split():
         svc_s = svc.strip().lower()
@@ -1132,6 +1148,38 @@ def _match_service_required_fw_rule(src_name: str, proto: str, port: int, is_win
     return None
 
 
+def expand_port_whitelist(entries) -> set[int]:
+    """Expand port numbers and range strings ('30000:30050' / '30000-30050') into a set[int]."""
+    ports: set[int] = set()
+    if not isinstance(entries, (list, tuple, set)):
+        return ports
+    for item in entries:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            if 1 <= item <= 65535:
+                ports.add(item)
+            continue
+        raw = str(item).strip()
+        if not raw:
+            continue
+        if raw.isdigit():
+            val = int(raw)
+            if 1 <= val <= 65535:
+                ports.add(val)
+            continue
+        m_rng = re.match(r"^(\d+)\s*[-:]\s*(\d+)$", raw)
+        if m_rng:
+            lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+            if 1 <= lo <= hi <= 65535:
+                ports.update(range(lo, hi + 1))
+    return ports
+
+
+def _is_range_whitelisted(lo: int, hi: int, whitelist: set[int]) -> bool:
+    return all(p in whitelist for p in range(lo, hi + 1))
+
+
 def _evaluate_firewall_rules(
     rules: list[dict],
     whitelist: set[int],
@@ -1142,6 +1190,7 @@ def _evaluate_firewall_rules(
     """Normalize, annotate effective_status in-place, and emit Zero-Trust findings for inbound firewall rules."""
     findings: list[Finding] = []
     alerted: set[tuple[str, int]] = set()
+    alerted_ranges: set[tuple[str, int, int]] = set()
     is_win = platform_os == "nt"
     default_scope = not is_win
     fw_source = "Get-NetFirewallPortFilter" if is_win else "firewall"
@@ -1150,6 +1199,51 @@ def _evaluate_firewall_rules(
         pr = str(r.get("proto") or "any").strip().lower()
         raw_port = r.get("port")
         if raw_port is None or (isinstance(raw_port, str) and not raw_port.strip().isdigit()):
+            p_start = r.get("port_start")
+            p_end = r.get("port_end")
+            if p_start is not None and p_end is not None:
+                lo, hi = int(p_start), int(p_end)
+                if _is_range_whitelisted(lo, hi, whitelist):
+                    r["whitelisted"] = True
+                    r["effective_status"] = "Whitelisted"
+                    continue
+                is_pub_open = bool(r.get("from_any", default_scope))
+                is_priv_open = bool(r.get("from_private", default_scope))
+                if not is_pub_open and not is_priv_open:
+                    r["effective_status"] = "Blocked (overridden)"
+                    continue
+                scope_lbl = "Public/Any" if is_pub_open else "Private/LAN"
+                r["whitelisted"] = False
+                r["effective_status"] = f"Open ({scope_lbl})"
+                rng_key = (pr, lo, hi)
+                if rng_key not in alerted_ranges:
+                    alerted_ranges.add(rng_key)
+                    src_name = str(r.get("source") or r.get("target") or "rule")
+                    if is_win:
+                        remed = (
+                            f"Disable rule '{src_name}' or block in PowerShell (Admin): "
+                            f"New-NetFirewallRule -DisplayName 'Block {pr.upper()}/{lo}-{hi}' "
+                            f"-Direction Inbound -Protocol {pr.upper()} -LocalPort {lo}-{hi} -Action Block "
+                            f"(or add \"{lo}:{hi}\" to network.exposed_ports_whitelist in config.json)."
+                        )
+                    else:
+                        proto_sfx = f"/{pr}" if pr != "any" else ""
+                        remed = (
+                            f"Remove or restrict rule: sudo ufw delete allow {lo}:{hi}{proto_sfx} "
+                            f"(or add \"{lo}:{hi}\" to network.exposed_ports_whitelist in config.json)."
+                        )
+                    findings.append(
+                        Finding(
+                            id=f"network:firewall:open-range:{pr}:{lo}-{hi}",
+                            category="network",
+                            severity=Severity.MEDIUM,
+                            title=f"[IN] Firewall allows inbound port range {lo}-{hi}/{pr.upper()} outside whitelist ({scope_lbl})",
+                            detail=f"Rule: {src_name} | Range: {lo}-{hi}/{pr.upper()} ({hi - lo + 1} ports)",
+                            remediation=remed,
+                            source=fw_source,
+                        )
+                    )
+                continue
             is_pub = bool(r.get("from_any", default_scope))
             is_priv = bool(r.get("from_private", default_scope))
             if not is_pub and not is_priv:
@@ -1521,6 +1615,23 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                         dname = _resolve_rule_display_name(str(it.get("DisplayName") or "rule"), prog)
 
                         if not lp.isdigit():
+                            m_rng = re.match(r"^(\d+)-(\d+)$", lp)
+                            if m_rng:
+                                lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+                                if 1 <= lo <= hi <= 65535:
+                                    rules.append({
+                                        "target": f"{lo}-{hi}/{proto}",
+                                        "port": None,
+                                        "port_start": lo,
+                                        "port_end": hi,
+                                        "proto": proto,
+                                        "action": "ALLOW",
+                                        "source": dname[:60],
+                                        "from_any": is_public,
+                                        "from_private": is_private,
+                                        "whitelisted": _is_range_whitelisted(lo, hi, whitelist),
+                                    })
+                                    continue
                             if prog and prog.lower() != "any":
                                 exe_base = os.path.basename(prog.replace("\\", "/")).lower()
                                 if exe_base and exe_base not in os_core_bins:
@@ -2770,8 +2881,8 @@ def _collect_wireless_posture() -> dict:
 def run_check(config: dict) -> CheckResult:
     """Inspect exposed listening sockets and firewall activation state."""
     net_cfg = config.get("network", {})
-    whitelist = set(int(p) for p in net_cfg.get("exposed_ports_whitelist", [80, 443]))
-    outbound_whitelist = set(int(p) for p in net_cfg.get("outbound_ports_whitelist", [53, 80, 123, 443]))
+    whitelist = expand_port_whitelist(net_cfg.get("exposed_ports_whitelist", [80, 443]))
+    outbound_whitelist = expand_port_whitelist(net_cfg.get("outbound_ports_whitelist", [53, 80, 123, 443]))
     if os.name == "nt":
         # Independent read-only queries: start them together instead of one after another.
         prefetch: list[tuple[list[str], int]] = [
