@@ -337,17 +337,17 @@ def _parse_trivy_results(
             cont_txt = ", ".join(containers) if containers else "none"
             loc_line = f"Image: {target_label} | Container(s): {cont_txt} | Component: {target}"
             if compose_dirs:
-                loc_line += f" | Compose: {compose_dirs[0]}"
+                cdir = compose_dirs[0]
+                loc_line += f" | Compose: {cdir}"
                 remed = (
-                    f"Check for newer upstream versions/tags of '{target_label}', then in '{compose_dirs[0]}' "
-                    "run: docker compose pull && docker compose up -d "
-                    "(or 'docker compose build --pull --no-cache && docker compose up -d' for custom images)."
+                    f"Upgrade '{target_label}' and recreate containers: "
+                    f"cd {cdir} && docker compose pull && docker compose up -d "
+                    f"(or for custom images: cd {cdir} && docker compose build --pull --no-cache && docker compose up -d)."
                 )
             else:
                 remed = (
-                    f"Check for newer upstream versions/tags of '{target_label}', then run: "
-                    f"docker pull {target_label} (or 'docker compose pull && docker compose up -d' if managed by Compose) "
-                    "and recreate container(s)."
+                    f"Upgrade '{target_label}' and recreate containers: "
+                    f"docker pull {target_label} (or 'docker compose pull && docker compose up -d' if managed by Compose)."
                 )
         findings.append(
             Finding(

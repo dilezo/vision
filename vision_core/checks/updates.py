@@ -130,6 +130,121 @@ def _check_linux_firmware_updates(findings: list[Finding], meta: dict) -> bool:
     return True
 
 
+def _parse_needrestart_batch(stdout: str) -> dict:
+    """Parse `needrestart -b` machine-readable batch output."""
+    services: list[str] = []
+    seen: set[str] = set()
+    kernel_status: int | None = None
+    microcode_status: int | None = None
+    kernel_current = ""
+    kernel_expected = ""
+
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip().upper()
+        val = val.strip()
+        if key == "NEEDRESTART-SVC" and val:
+            if val not in seen:
+                seen.add(val)
+                services.append(val)
+        elif key == "NEEDRESTART-KSTA":
+            try:
+                kernel_status = int(val)
+            except ValueError:
+                pass
+        elif key == "NEEDRESTART-KCUR" and val:
+            kernel_current = val
+        elif key == "NEEDRESTART-KEXP" and val:
+            kernel_expected = val
+        elif key == "NEEDRESTART-UCSTA":
+            try:
+                microcode_status = int(val)
+            except ValueError:
+                pass
+
+    return {
+        "services": services,
+        "kernel_status": kernel_status,
+        "kernel_current": kernel_current,
+        "kernel_expected": kernel_expected,
+        "microcode_status": microcode_status,
+    }
+
+
+def _parse_needs_restarting_services(stdout: str) -> list[str]:
+    """Parse `needs-restarting -s` output into deduplicated systemd service unit names."""
+    services: list[str] = []
+    seen: set[str] = set()
+    for raw_line in (stdout or "").splitlines():
+        tok = raw_line.strip()
+        if not tok:
+            continue
+        if tok.lower().startswith("last metadata"):
+            continue
+        unit = tok.split()[0].strip()
+        if unit and unit not in seen:
+            seen.add(unit)
+            services.append(unit)
+    return services
+
+
+def _check_linux_needrestart(findings: list[Finding], meta: dict) -> str | None:
+    """Detect Linux services still referencing outdated libraries after patching."""
+    if which("needrestart"):
+        res = run_cmd(["needrestart", "-b"], timeout=15)
+        if not res.not_found and not res.timed_out:
+            parsed = _parse_needrestart_batch(res.stdout or "")
+            meta["needrestart"] = parsed
+            services = parsed["services"]
+            if services:
+                preview = ", ".join(services[:10])
+                suffix = f" (+{len(services) - 10})" if len(services) > 10 else ""
+                remed = f"Restart affected services: sudo systemctl restart {' '.join(services[:6])}"
+                if len(services) > 6:
+                    remed += " (or run: sudo needrestart)"
+                findings.append(
+                    Finding(
+                        id="updates:linux:needrestart-services",
+                        category="updates",
+                        severity=Severity.MEDIUM,
+                        title=f"{len(services)} service(s) using outdated libraries (needrestart)",
+                        detail=f"Services needing restart: {preview}{suffix}",
+                        remediation=remed,
+                        source="needrestart",
+                    )
+                )
+            return "needrestart"
+
+    if which("needs-restarting"):
+        res = run_cmd(["needs-restarting", "-s"], timeout=15)
+        if not res.not_found and not res.timed_out and res.returncode == 0:
+            services = _parse_needs_restarting_services(res.stdout or "")
+            meta["needrestart"] = {"services": services}
+            if services:
+                preview = ", ".join(services[:10])
+                suffix = f" (+{len(services) - 10})" if len(services) > 10 else ""
+                remed = f"Restart affected services: sudo systemctl restart {' '.join(services[:6])}"
+                if len(services) > 6:
+                    remed += " (or run: sudo needs-restarting -s)"
+                findings.append(
+                    Finding(
+                        id="updates:linux:needrestart-services",
+                        category="updates",
+                        severity=Severity.MEDIUM,
+                        title=f"{len(services)} service(s) using outdated libraries (needs-restarting)",
+                        detail=f"Services needing restart: {preview}{suffix}",
+                        remediation=remed,
+                        source="needs-restarting",
+                    )
+                )
+            return "needs-restarting"
+
+    return None
+
+
 def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
     findings: list[Finding] = []
     meta: dict = {}
@@ -248,6 +363,11 @@ def _check_linux_updates() -> tuple[list[Finding], str, bool, dict]:
 
     if _check_linux_firmware_updates(findings, meta):
         tools_used.append("fwupdmgr")
+        pkg_checked = True
+
+    nr_tool = _check_linux_needrestart(findings, meta)
+    if nr_tool:
+        tools_used.append(nr_tool)
         pkg_checked = True
 
     return findings, " + ".join(tools_used) or "none", pkg_checked, meta

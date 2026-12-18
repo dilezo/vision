@@ -9,6 +9,7 @@ from typing import Any
 from vision_core.checks import MODULE_DESCRIPTIONS
 from vision_core.installer import get_install_guidance
 from vision_core.models import Report, Severity
+from vision_core.output.html import _build_config_exclusion, _extract_fix_command
 
 ANSI = {
     "reset": "\033[0m",
@@ -117,7 +118,19 @@ def render_console(
                 for dline in f.detail.splitlines()[:3]:
                     lines.append(f"             {_c('Detail :', 'dim', color)} {dline}")
             if f.remediation:
-                lines.append(f"             {_c('Fix    :', 'fix_label', color)} {_c(f.remediation, 'fix_text', color)}")
+                fix_cmd = _extract_fix_command(f.remediation)
+                if fix_cmd:
+                    if f.remediation.strip() != fix_cmd:
+                        lines.append(f"             {_c('Fix    :', 'fix_label', color)} {f.remediation}")
+                    else:
+                        lines.append(f"             {_c('Fix    :', 'fix_label', color)}")
+                    lines.append(f"               {_c(fix_cmd, 'fix_text', color)}")
+                else:
+                    lines.append(f"             {_c('Fix    :', 'fix_label', color)}")
+                    lines.append(f"               {_c(f.remediation, 'fix_text', color)}")
+            if f.severity in {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}:
+                cfg_lbl, cfg_snippet = _build_config_exclusion(f)
+                lines.append(f"             {_c('Exclude:', 'dim', color)} {cfg_lbl} -> {cfg_snippet}")
             if f.severity == Severity.NOT_INSTALLED:
                 guide = get_install_guidance(f)
                 if guide:

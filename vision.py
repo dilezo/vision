@@ -164,7 +164,9 @@ def _format_scp_command(html_path: Path, hostname: str) -> str:
         user = "user"
     ssh_conn = os.environ.get("SSH_CONNECTION", "").split()
     host = ssh_conn[2] if len(ssh_conn) >= 3 else (hostname or "<server-ip>")
-    return f"scp {user}@{host}:{html_path.resolve()} ./{html_path.name}"
+    ssh_port = ssh_conn[3] if len(ssh_conn) >= 4 and ssh_conn[3].isdigit() else ""
+    port_flag = f"-P {ssh_port} " if (ssh_port and ssh_port != "22") else ""
+    return f"scp {port_flag}{user}@{host}:{html_path.resolve()} ./{html_path.name}"
 
 
 def main(argv: list[str] | None = None) -> int:

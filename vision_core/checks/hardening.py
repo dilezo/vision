@@ -1676,6 +1676,128 @@ def _collect_dlp_posture(
     )
 
 
+def _evaluate_linux_aide(
+    aide_installed: bool,
+    db_path: str | None,
+    db_age_days: int | None,
+    db_new_only: bool,
+    scheduled: bool,
+) -> list[Finding]:
+    """Evaluate Linux AIDE File Integrity Monitoring presence, DB state, and scheduling."""
+    findings: list[Finding] = []
+    if not aide_installed:
+        findings.append(
+            Finding(
+                id="hardening:linux:aide-not-installed",
+                category="hardening",
+                severity=Severity.INFO,
+                title="AIDE file integrity monitor is not installed",
+                detail="No AIDE (Advanced Intrusion Detection Environment) binary found on PATH.",
+                remediation="Optional on servers: install and initialize AIDE (`sudo apt install aide && sudo aideinit`) to detect unexpected system binary/config changes.",
+                source="aide",
+            )
+        )
+        return findings
+
+    if not db_path:
+        extra = " Found unpromoted '/var/lib/aide/aide.db.new' — copy it to '/var/lib/aide/aide.db'." if db_new_only else ""
+        findings.append(
+            Finding(
+                id="hardening:linux:aide-no-db",
+                category="hardening",
+                severity=Severity.LOW,
+                title="AIDE is installed but its integrity database is not initialized",
+                detail=f"Neither /var/lib/aide/aide.db nor /var/lib/aide/aide.db.gz was found.{extra}",
+                remediation="Initialize the AIDE baseline database: sudo aideinit && sudo cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db",
+                source="aide",
+            )
+        )
+        return findings
+
+    age_str = f"{db_age_days}d old" if db_age_days is not None else "age unknown"
+    sched_str = "scheduled check active" if scheduled else "no cron/systemd timer detected"
+    findings.append(
+        Finding(
+            id="hardening:linux:aide-active",
+            category="hardening",
+            severity=Severity.INFO,
+            title=f"AIDE file integrity database present ({age_str})",
+            detail=f"Database: {db_path} | Schedule: {sched_str}.",
+            remediation="Informational baseline: keep AIDE database updated after legitimate OS upgrades (`sudo aide --update`).",
+            source="aide",
+        )
+    )
+    if not scheduled:
+        findings.append(
+            Finding(
+                id="hardening:linux:aide-no-schedule",
+                category="hardening",
+                severity=Severity.LOW,
+                title="AIDE database exists but no scheduled check (cron/timer) was found",
+                detail=f"Baseline DB exists at {db_path}, but neither /etc/cron.daily/aide, /etc/cron.d/aide, nor dailyaidecheck.timer/aidecheck.timer is enabled.",
+                remediation="Enable periodic integrity checks via systemd (`sudo systemctl enable --now dailyaidecheck.timer`) or /etc/cron.daily/aide.",
+                source="aide",
+            )
+        )
+    return findings
+
+
+def _check_linux_aide(findings: list[Finding], meta: dict, tools: list[str]) -> None:
+    """Inspect Linux AIDE File Integrity Monitoring installation, database, and timer/cron schedule."""
+    aide_bin = which("aide")
+    aide_installed = bool(aide_bin)
+    if aide_installed:
+        tools.append("aide")
+
+    db_path: str | None = None
+    db_age_days: int | None = None
+    for candidate in ("/var/lib/aide/aide.db", "/var/lib/aide/aide.db.gz"):
+        try:
+            p = Path(candidate)
+            if p.is_file():
+                db_path = candidate
+                st = p.stat()
+                db_age_days = max(0, int((time.time() - st.st_mtime) / 86400))
+                break
+        except OSError:
+            pass
+
+    db_new_only = False
+    if not db_path:
+        for cand_new in ("/var/lib/aide/aide.db.new", "/var/lib/aide/aide.db.new.gz"):
+            try:
+                if Path(cand_new).is_file():
+                    db_new_only = True
+                    break
+            except OSError:
+                pass
+
+    scheduled = False
+    for cron_cand in ("/etc/cron.daily/aide", "/etc/cron.d/aide"):
+        try:
+            if Path(cron_cand).is_file():
+                scheduled = True
+                break
+        except OSError:
+            pass
+
+    if not scheduled and aide_installed and which("systemctl"):
+        for unit in ("dailyaidecheck.timer", "aidecheck.timer"):
+            sres = run_cmd(["systemctl", "is-enabled", unit], timeout=5)
+            if sres.returncode == 0 or "enabled" in (sres.stdout or "").lower():
+                scheduled = True
+                break
+
+    meta["aide"] = {
+        "installed": aide_installed,
+        "db_path": db_path,
+        "db_age_days": db_age_days,
+        "db_new_only": db_new_only,
+        "scheduled": scheduled,
+    }
+    findings.extend(_evaluate_linux_aide(aide_installed, db_path, db_age_days, db_new_only, scheduled))
+
+
 def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
     findings: list[Finding] = []
     tools: list[str] = ["stat/proc-sys"]
@@ -2524,6 +2646,7 @@ def _check_linux_hardening(cfg: dict) -> tuple[list[Finding], str, dict]:
                 )
             )
 
+    _check_linux_aide(findings, meta, tools)
     _collect_dlp_posture("linux", findings, meta, tools)
     return findings, " + ".join(tools), meta
 

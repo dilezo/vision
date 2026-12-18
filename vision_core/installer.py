@@ -468,6 +468,38 @@ TOOL_INSTALL_CATALOG: dict[str, dict] = {
             "macos": None,
         },
     },
+    "needrestart": {
+        "display_name": "needrestart",
+        "module": "updates",
+        "supported_os": ("linux",),
+        "binaries": ("needrestart",),
+        "match_tokens": ("updates:linux:needrestart", "needrestart"),
+        "official_url": "https://github.com/liske/needrestart",
+        "commands": {
+            "windows": None,
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "needrestart"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "needrestart"],
+            "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "needrestart"],
+            "linux_apk": None,
+            "macos": None,
+        },
+    },
+    "aide": {
+        "display_name": "AIDE (File Integrity Monitoring)",
+        "module": "hardening",
+        "supported_os": ("linux",),
+        "binaries": ("aide",),
+        "match_tokens": ("hardening:linux:aide", "aide"),
+        "official_url": "https://aide.github.io/",
+        "commands": {
+            "windows": None,
+            "linux_apt": ["sudo", "apt-get", "install", "-y", "aide"],
+            "linux_dnf": ["sudo", "dnf", "install", "-y", "aide"],
+            "linux_pacman": ["sudo", "pacman", "-S", "--noconfirm", "aide"],
+            "linux_apk": ["sudo", "apk", "add", "aide"],
+            "macos": None,
+        },
+    },
 }
 
 

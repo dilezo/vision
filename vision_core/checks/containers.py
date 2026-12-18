@@ -131,6 +131,53 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
     return findings
 
 
+def _parse_docker_dangling_images(stdout: str) -> list[dict]:
+    """Parse `docker images --filter dangling=true --format '{{.ID}}\t{{.Size}}\t{{.CreatedSince}}'`."""
+    items: list[dict] = []
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        img_id = parts[0].strip()
+        if not img_id:
+            continue
+        items.append(
+            {
+                "id": img_id,
+                "size": parts[1].strip() if len(parts) > 1 else "",
+                "created": parts[2].strip() if len(parts) > 2 else "",
+            }
+        )
+    return items
+
+
+def _parse_docker_system_df_images(stdout: str) -> dict | None:
+    """Parse the Images row from `docker system df --format '{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}'`."""
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        if parts[0].strip().lower() != "images":
+            continue
+        try:
+            total = int(parts[1].strip())
+            active = int(parts[2].strip())
+        except ValueError:
+            return None
+        return {
+            "total": total,
+            "active": active,
+            "unused": max(0, total - active),
+            "size": parts[3].strip(),
+            "reclaimable": parts[4].strip(),
+        }
+    return None
+
+
 def run_check(config: dict) -> CheckResult:
     """Audit running Docker containers for unexpected 0.0.0.0 bindings and privileged flags."""
     if not which("docker"):
@@ -213,15 +260,79 @@ def run_check(config: dict) -> CheckResult:
             except json.JSONDecodeError:
                 pass
 
+    dangling_images: list[dict] = []
+    images_df: dict | None = None
+    images_checked = False
+
+    dangling_res = run_cmd(
+        ["docker", "images", "--filter", "dangling=true", "--format", "{{.ID}}\t{{.Size}}\t{{.CreatedSince}}"],
+        timeout=10,
+    )
+    if dangling_res.returncode == 0 and not dangling_res.not_found and not dangling_res.timed_out:
+        images_checked = True
+        dangling_images = _parse_docker_dangling_images(dangling_res.stdout or "")
+
+    df_res = run_cmd(
+        ["docker", "system", "df", "--format", "{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"],
+        timeout=10,
+    )
+    if df_res.returncode == 0 and not df_res.not_found and not df_res.timed_out:
+        images_checked = True
+        images_df = _parse_docker_system_df_images(df_res.stdout or "")
+
+    dangling_count = len(dangling_images)
+    unused_count = int(images_df["unused"]) if images_df else dangling_count
+    reclaimable = images_df["reclaimable"] if images_df else ""
+
+    if dangling_count > 0 or unused_count >= 3:
+        title_parts = []
+        if dangling_count > 0:
+            title_parts.append(f"{dangling_count} dangling")
+        if unused_count > 0:
+            title_parts.append(f"{unused_count} unused")
+        summary_counts = " / ".join(title_parts) if title_parts else "Unused"
+        reclaim_suffix = f" ({reclaimable} reclaimable)" if reclaimable else ""
+        detail_parts: list[str] = []
+        if dangling_images:
+            preview = ", ".join(
+                f"{img['id']} ({img['size']})" if img.get("size") else img["id"]
+                for img in dangling_images[:6]
+            )
+            if dangling_count > 6:
+                preview += f" (+{dangling_count - 6})"
+            detail_parts.append(f"Dangling images: {preview}")
+        if images_df:
+            detail_parts.append(
+                f"Docker Images DF — Total: {images_df['total']} | Active: {images_df['active']} | Reclaimable: {images_df['reclaimable']}"
+            )
+        findings.append(
+            Finding(
+                id="containers:docker:unused-images",
+                category="containers",
+                severity=Severity.LOW,
+                title=f"Docker has {summary_counts} image(s){reclaim_suffix}",
+                detail=" | ".join(detail_parts) or "Unused or dangling Docker images detected.",
+                remediation='Clean up old unused/dangling Docker images: docker image prune -f --filter "until=168h"',
+                source="docker images",
+            )
+        )
+
     status = Severity.highest([f.severity for f in findings], default=Severity.OK)
     summary = f"{len(containers)} running container(s), {len(findings)} exposure/hardening finding(s)"
+    tool_used = "docker ps + docker inspect + docker images" if images_checked else "docker ps + docker inspect"
+    metadata = {
+        "running_count": len(containers),
+        "dangling_images_count": dangling_count,
+        "unused_images_count": unused_count,
+        "images_reclaimable": reclaimable,
+    }
     return CheckResult(
         name="containers",
         category="containers",
         status=status,
         summary=summary,
-        tool_used="docker ps + docker inspect",
+        tool_used=tool_used,
         available=True,
         findings=findings,
-        metadata={"running_count": len(containers)},
+        metadata=metadata,
     )

@@ -59,13 +59,16 @@ def _metric_tile(label: str, value: str, accent: str = "#F5F5F5") -> str:
 _CMD_STARTER_RE = re.compile(
     r"(?:^|(?<=:\s)|(?<=,\s)|(?<=\())"
     r"(?P<cmd>(?:"
+    r"cd\s+[^\r\n]+?(?:&&|;)|"
+    r"(?:"
     r"New-NetFirewallRule|Disable-NetFirewallRule|Remove-NetFirewallRule|Set-NetFirewallProfile|"
     r"Stop-Service|Set-Service|Restart-Service|"
     r"Add-MpPreference|Set-MpPreference|New-Item|Set-ItemProperty|Enable-BitLocker|"
     r"winget|ssh-keygen|net\s+accounts|netsh|w32tm|manage-bde|sysmon64|sysmon|auditpol|bcdedit|"
     r"sudo|ufw|firewall-cmd|systemctl|apt-get|apt|dnf|pacman|brew|docker|pipx|"
     r"python3|python|fwupdmgr|aa-enforce|semanage|setsebool|nmcli|sops|dotenvx"
-    r")\b[^\r\n]*)"
+    r")\b"
+    r")[^\r\n]*)"
 )
 
 _PROSE_DELIMS = (
