@@ -12,13 +12,13 @@ from vision_core.installer import get_install_guidance
 from vision_core.models import CheckResult, Finding, Report, Severity
 
 _SEV_COLORS = {
-    Severity.CRITICAL: "#C81E1E",
-    Severity.HIGH: "#E03616",
-    Severity.MEDIUM: "#B45309",
-    Severity.LOW: "#0F766E",
-    Severity.INFO: "#1D4ED8",
-    Severity.NOT_INSTALLED: "#6D28D9",
-    Severity.OK: "#15803D",
+    Severity.CRITICAL: "#FF4D4D",
+    Severity.HIGH: "#FF5A36",
+    Severity.MEDIUM: "#F59E0B",
+    Severity.LOW: "#2DD4BF",
+    Severity.INFO: "#60A5FA",
+    Severity.NOT_INSTALLED: "#A78BFA",
+    Severity.OK: "#22C55E",
 }
 
 _ACTION_SEVS = {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}
@@ -26,12 +26,12 @@ _ACTION_SEVS = {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}
 
 def _pct_color(pct: float) -> str:
     if pct >= 90:
-        return "#C81E1E"
+        return "#FF4D4D"
     if pct >= 80:
-        return "#E03616"
+        return "#FF5A36"
     if pct >= 65:
-        return "#B45309"
-    return "#15803D"
+        return "#F59E0B"
+    return "#22C55E"
 
 
 def _progress_bar(pct: float, label: str = "") -> str:
@@ -46,7 +46,7 @@ def _progress_bar(pct: float, label: str = "") -> str:
     )
 
 
-def _metric_tile(label: str, value: str, accent: str = "#111111") -> str:
+def _metric_tile(label: str, value: str, accent: str = "#F5F5F5") -> str:
     return (
         "<div class='m-tile'>"
         f"<div class='m-lbl'>{html.escape(label)}</div>"
@@ -56,7 +56,7 @@ def _metric_tile(label: str, value: str, accent: str = "#111111") -> str:
 
 
 def _render_finding_card(f: Finding, extra_class: str) -> str:
-    fc = _SEV_COLORS.get(f.severity, "#55524B")
+    fc = _SEV_COLORS.get(f.severity, "#9E9E9E")
     tags = getattr(f, "mitre", None) or []
     mitre_attr = html.escape(" ".join(str(t) for t in tags).lower())
     mitre_html = "".join(f"<span class='mitre-tag'>{html.escape(str(t))}</span>" for t in tags)
@@ -148,7 +148,7 @@ def _render_storage_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile("Load Avg (1/5/15m)", f"{la[0]} / {la[1]} / {la[2]}"))
     if "oom_kills_recent" in meta:
         oom = int(meta["oom_kills_recent"])
-        tiles.append(_metric_tile("OOM Kills (24h)", str(oom), "#C81E1E" if oom else "#15803D"))
+        tiles.append(_metric_tile("OOM Kills (24h)", str(oom), "#FF4D4D" if oom else "#22C55E"))
 
     tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
     return f"{ram_bar}{tiles_html}"
@@ -161,8 +161,8 @@ def _render_network_inventory(chk: CheckResult) -> str:
     req_review = int(meta.get("unexpected_count", 0) or 0)
     tiles = [
         _metric_tile("Listening Sockets", str(meta.get("total_listeners", 0))),
-        _metric_tile("Non-Loopback Ports", str(len(exposed)), "#1D4ED8" if exposed else "#15803D"),
-        _metric_tile("Requiring Review", str(req_review), "#E03616" if req_review else "#15803D"),
+        _metric_tile("Non-Loopback Ports", str(len(exposed)), "#60A5FA" if exposed else "#22C55E"),
+        _metric_tile("Requiring Review", str(req_review), "#E03616" if req_review else "#22C55E"),
     ]
     if "firewall_open_count" in meta or fw_rules:
         fw_cnt = int(meta.get("firewall_open_count", len(fw_rules)))
@@ -171,17 +171,17 @@ def _render_network_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile("Inbound Allow Rules", str(meta["windows_inbound_allow_rules"])))
     if "vpn_count" in meta or meta.get("vpn_tunnels"):
         vpn_cnt = int(meta.get("vpn_count", len(meta.get("vpn_tunnels", []) or [])) or 0)
-        tiles.append(_metric_tile("Active VPNs", str(vpn_cnt), "#15803D" if vpn_cnt else "#55524B"))
+        tiles.append(_metric_tile("Active VPNs", str(vpn_cnt), "#22C55E" if vpn_cnt else "#9E9E9E"))
     if "outbound_shell_count" in meta:
         sh_cnt = int(meta.get("outbound_shell_count", 0) or 0)
-        tiles.append(_metric_tile("Shell Outbound", str(sh_cnt), "#C81E1E" if sh_cnt > 0 else "#15803D"))
+        tiles.append(_metric_tile("Shell Outbound", str(sh_cnt), "#FF4D4D" if sh_cnt > 0 else "#22C55E"))
     outbound_conns = meta.get("outbound_connections", []) or []
     if "outbound_count" in meta or outbound_conns:
         out_cnt = int(meta.get("outbound_count", len(outbound_conns)) or 0)
-        tiles.append(_metric_tile("Outbound Conns", str(out_cnt), "#1D4ED8" if out_cnt > 0 else "#55524B"))
+        tiles.append(_metric_tile("Outbound Conns", str(out_cnt), "#60A5FA" if out_cnt > 0 else "#9E9E9E"))
     if "outbound_policy" in meta:
         out_pol = str(meta.get("outbound_policy") or "Unknown")
-        pol_accent = "#15803D" if out_pol == "Block" else ("#1D4ED8" if out_pol == "Allow" else "#55524B")
+        pol_accent = "#22C55E" if out_pol == "Block" else ("#60A5FA" if out_pol == "Allow" else "#9E9E9E")
         tiles.append(_metric_tile("Outbound Policy", out_pol, pol_accent))
     w = meta.get("wireless")
     if isinstance(w, dict):
@@ -192,7 +192,7 @@ def _render_network_inventory(chk: CheckResult) -> str:
             _metric_tile(
                 "Wi-Fi / BT",
                 f"{w.get('wifi_profiles_count', 0)} Wi-Fi ({ins_w} open/WEP) | BT: {'Discoverable' if bt_disc else bt_st}",
-                "#E03616" if ins_w > 0 else ("#B45309" if bt_disc else "#15803D"),
+                "#E03616" if ins_w > 0 else ("#F59E0B" if bt_disc else "#22C55E"),
             )
         )
 
@@ -201,19 +201,19 @@ def _render_network_inventory(chk: CheckResult) -> str:
         parts.append("<p class='muted'>No non-loopback listening sockets detected.</p>")
     else:
         policy_colors = {
-            "Whitelisted": "#15803D",
-            "Firewall Blocked": "#0F766E",
-            "Unknown (Need Admin)": "#55524B",
-            "Local Scope": "#1D4ED8",
-            "Local Discovery": "#1D4ED8",
-            "OS Ephemeral": "#55524B",
-            "OS Core": "#1D4ED8",
-            "OS Required (DHCP)": "#1D4ED8",
-            "Review (Hardening)": "#B45309",
-            "Review (Desktop)": "#B45309",
-            "Private / Domain only": "#B45309",
-            "Open on LAN (Private)": "#B45309",
-            "Firewall OPEN": "#C81E1E",
+            "Whitelisted": "#22C55E",
+            "Firewall Blocked": "#2DD4BF",
+            "Unknown (Need Admin)": "#9E9E9E",
+            "Local Scope": "#60A5FA",
+            "Local Discovery": "#60A5FA",
+            "OS Ephemeral": "#9E9E9E",
+            "OS Core": "#60A5FA",
+            "OS Required (DHCP)": "#60A5FA",
+            "Review (Hardening)": "#F59E0B",
+            "Review (Desktop)": "#F59E0B",
+            "Private / Domain only": "#F59E0B",
+            "Open on LAN (Private)": "#F59E0B",
+            "Firewall OPEN": "#FF4D4D",
             "Exposed": "#E03616",
         }
         rows = []
@@ -243,15 +243,15 @@ def _render_network_inventory(chk: CheckResult) -> str:
         for r in fw_rules:
             status_lbl = str(r.get("effective_status") or "Open")
             if status_lbl == "Whitelisted":
-                sc = "#15803D"
+                sc = "#22C55E"
             elif status_lbl == "OS Required (DHCP)":
-                sc = "#1D4ED8"
+                sc = "#60A5FA"
             elif status_lbl == "Blocked (overridden)":
-                sc = "#55524B"
+                sc = "#9E9E9E"
             elif status_lbl == "Open (Zero-Trust Optional)":
-                sc = "#0F766E"
+                sc = "#2DD4BF"
             else:
-                sc = "#B45309"
+                sc = "#F59E0B"
             badge = f"<span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(status_lbl)}</span>"
             fw_rows.append(
                 f"<tr>"
@@ -291,11 +291,11 @@ def _render_network_inventory(chk: CheckResult) -> str:
 
     if outbound_conns:
         out_status_colors = {
-            "Reverse Shell": "#C81E1E",
-            "C2 Port": "#C81E1E",
+            "Reverse Shell": "#FF4D4D",
+            "C2 Port": "#FF4D4D",
             "Temp Binary": "#E03616",
-            "Non-Standard Port": "#0F766E",
-            "Whitelisted": "#15803D",
+            "Non-Standard Port": "#2DD4BF",
+            "Whitelisted": "#22C55E",
         }
         max_out_rows = 60
         out_rows = []
@@ -315,7 +315,7 @@ def _render_network_inventory(chk: CheckResult) -> str:
                     port_val = tail
             port_str = str(port_val) if port_val is not None else ""
             status_lbl = str(conn.get("status") or conn.get("classification") or "Whitelisted")
-            sc = out_status_colors.get(status_lbl, "#55524B")
+            sc = out_status_colors.get(status_lbl, "#9E9E9E")
             badge = f"<span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(status_lbl)}</span>"
             out_rows.append(
                 f"<tr>"
@@ -343,20 +343,20 @@ def rows_html(rows: list[str]) -> str:
 
 def _sig_badge(sig: str) -> str:
     colors = {
-        "Signed": "#15803D",
-        "Package-Signed": "#15803D",
-        "Package-Managed": "#15803D",
-        "Allowlisted": "#0F766E",
-        "OS / Std": "#1D4ED8",
-        "Tampered": "#C81E1E",
-        "World-Writable": "#C81E1E",
-        "Unsigned": "#B45309",
-        "Unmanaged": "#B45309",
+        "Signed": "#22C55E",
+        "Package-Signed": "#22C55E",
+        "Package-Managed": "#22C55E",
+        "Allowlisted": "#2DD4BF",
+        "OS / Std": "#60A5FA",
+        "Tampered": "#FF4D4D",
+        "World-Writable": "#FF4D4D",
+        "Unsigned": "#F59E0B",
+        "Unmanaged": "#F59E0B",
         "Untrusted": "#E03616",
-        "Missing": "#55524B",
-        "Unchecked": "#55524B",
+        "Missing": "#9E9E9E",
+        "Unchecked": "#9E9E9E",
     }
-    c = colors.get(sig, "#55524B")
+    c = colors.get(sig, "#9E9E9E")
     return f"<span class='badge' style='background:{c}22;color:{c};border:1px solid {c}55'>{html.escape(sig)}</span>"
 
 
@@ -370,13 +370,13 @@ def _render_persistence_inventory(chk: CheckResult) -> str:
         _metric_tile("Auto-Start Services", str(meta.get("startup_services_count", len(services)))),
     ]
     if tp_count or "third_party_startup_services_count" in meta:
-        tiles.append(_metric_tile("3rd-Party Services", str(tp_count), "#B45309" if tp_count else "#15803D"))
+        tiles.append(_metric_tile("3rd-Party Services", str(tp_count), "#F59E0B" if tp_count else "#22C55E"))
     if "unsigned_services_count" in meta:
         us = int(meta["unsigned_services_count"])
-        tiles.append(_metric_tile("Unsigned Services", str(us), "#E03616" if us else "#15803D"))
+        tiles.append(_metric_tile("Unsigned Services", str(us), "#E03616" if us else "#22C55E"))
     if "unquoted_services_count" in meta:
         uq = int(meta["unquoted_services_count"])
-        tiles.append(_metric_tile("Unquoted Paths", str(uq), "#B45309" if uq else "#15803D"))
+        tiles.append(_metric_tile("Unquoted Paths", str(uq), "#F59E0B" if uq else "#22C55E"))
     if "run_keys_count" in meta:
         tiles.append(_metric_tile("Run / RunOnce Keys", str(meta["run_keys_count"])))
     if "custom_schtasks_count" in meta:
@@ -399,9 +399,9 @@ def _render_persistence_inventory(chk: CheckResult) -> str:
             is_tp = bool(svc.get("third_party", False))
             sig = str(svc.get("signature") or ("Unchecked" if is_tp else "OS / Std"))
             badge = (
-                "<span class='badge' style='background:#B4530922;color:#B45309;border:1px solid #B4530955'>3rd-party</span>"
+                "<span class='badge' style='background:#F59E0B22;color:#F59E0B;border:1px solid #F59E0B55'>3rd-party</span>"
                 if is_tp
-                else "<span class='badge' style='background:#1D4ED822;color:#1D4ED8;border:1px solid #1D4ED855'>OS / Std</span>"
+                else "<span class='badge' style='background:#60A5FA22;color:#60A5FA;border:1px solid #60A5FA55'>OS / Std</span>"
             )
             rows.append(
                 f"<tr class='svc-row' data-tp='{'1' if is_tp else '0'}' data-search='{html.escape((name + ' ' + detail + ' ' + sig).lower())}'>"
@@ -453,26 +453,26 @@ def _render_updates_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     reboot = bool(meta.get("reboot_required"))
     tiles = [
-        _metric_tile("Reboot Required", "YES" if reboot else "No", "#B45309" if reboot else "#15803D"),
+        _metric_tile("Reboot Required", "YES" if reboot else "No", "#F59E0B" if reboot else "#22C55E"),
     ]
     if "latest_hotfix_age_days" in meta:
         age = int(meta["latest_hotfix_age_days"])
-        tiles.append(_metric_tile("Latest HotFix Age", f"{age}d", "#B45309" if age > 45 else "#15803D"))
+        tiles.append(_metric_tile("Latest HotFix Age", f"{age}d", "#F59E0B" if age > 45 else "#22C55E"))
     if "winget_upgradable_count" in meta:
         wc = int(meta["winget_upgradable_count"])
-        tiles.append(_metric_tile("Winget Upgrades", str(wc), "#0F766E" if wc else "#15803D"))
+        tiles.append(_metric_tile("Winget Upgrades", str(wc), "#2DD4BF" if wc else "#22C55E"))
     if "pending_total" in meta:
         pt = int(meta["pending_total"])
-        tiles.append(_metric_tile("Pending Packages", str(pt), "#B45309" if pt else "#15803D"))
+        tiles.append(_metric_tile("Pending Packages", str(pt), "#F59E0B" if pt else "#22C55E"))
     if "pending_security" in meta:
         ps = int(meta["pending_security"])
-        tiles.append(_metric_tile("Security Updates", str(ps), "#E03616" if ps else "#15803D"))
+        tiles.append(_metric_tile("Security Updates", str(ps), "#E03616" if ps else "#22C55E"))
     if "macos_pending_updates" in meta:
         mp = int(meta["macos_pending_updates"])
-        tiles.append(_metric_tile("macOS Updates", str(mp), "#E03616" if mp else "#15803D"))
+        tiles.append(_metric_tile("macOS Updates", str(mp), "#E03616" if mp else "#22C55E"))
     if "brew_outdated_count" in meta:
         bc = int(meta["brew_outdated_count"])
-        tiles.append(_metric_tile("Homebrew Outdated", str(bc), "#0F766E" if bc else "#15803D"))
+        tiles.append(_metric_tile("Homebrew Outdated", str(bc), "#2DD4BF" if bc else "#22C55E"))
 
     tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
     hotfixes = meta.get("recent_hotfixes", []) or []
@@ -494,13 +494,13 @@ def _render_updates_inventory(chk: CheckResult) -> str:
 def _render_crypto_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     ssh_ver = meta.get("ssh_major_minor") or ("absent" if not meta.get("ssh_version") else "detected")
-    ssh_color = "#B45309" if (meta.get("ssh_major_minor") and tuple(map(int, str(meta["ssh_major_minor"]).split("."))) < (9, 8)) else "#15803D"
+    ssh_color = "#F59E0B" if (meta.get("ssh_major_minor") and tuple(map(int, str(meta["ssh_major_minor"]).split("."))) < (9, 8)) else "#22C55E"
     if not meta.get("ssh_version"):
-        ssh_color = "#55524B"
+        ssh_color = "#9E9E9E"
 
     tiles = [
         _metric_tile("OpenSSH Client", str(ssh_ver), ssh_color),
-        _metric_tile("SSH Server (sshd)", "Installed" if meta.get("sshd_installed") else "Not installed", "#1D4ED8" if meta.get("sshd_installed") else "#55524B"),
+        _metric_tile("SSH Server (sshd)", "Installed" if meta.get("sshd_installed") else "Not installed", "#60A5FA" if meta.get("sshd_installed") else "#9E9E9E"),
         _metric_tile("OpenSSL CLI", str(meta.get("openssl_version") or "Not installed")),
         _metric_tile("Python SSL", str(meta.get("python_ssl_version", "n/a"))),
         _metric_tile("Local Certs Checked", str(meta.get("local_certs_checked", 0))),
@@ -510,14 +510,14 @@ def _render_crypto_inventory(chk: CheckResult) -> str:
     if priv_keys or "local_private_keys" in meta:
         unenc = int(meta.get("unencrypted_keys_count", 0) or 0)
         tiles.append(_metric_tile("Local Private Keys", str(len(priv_keys))))
-        tiles.append(_metric_tile("Unencrypted Keys", str(unenc), "#B45309" if unenc else "#15803D"))
+        tiles.append(_metric_tile("Unencrypted Keys", str(unenc), "#F59E0B" if unenc else "#22C55E"))
     tls_policy = meta.get("tls_policy")
     if isinstance(tls_policy, dict):
         legacy = bool(tls_policy.get("legacy_enabled"))
         tls_val = "Legacy Enabled" if legacy else str(tls_policy.get("policy_name") or "Hardened")
         if tls_policy.get("fips_enabled"):
             tls_val += " (FIPS)"
-        tiles.append(_metric_tile("OS TLS Policy", tls_val, "#E03616" if legacy else "#15803D"))
+        tiles.append(_metric_tile("OS TLS Policy", tls_val, "#E03616" if legacy else "#22C55E"))
     if "gpg_secret_keys_count" in meta and meta["gpg_secret_keys_count"] is not None:
         tiles.append(_metric_tile("GPG Secret Keys", str(meta["gpg_secret_keys_count"])))
     full_ssh = f"<div class='meta-row'><span><strong>SSH Banner:</strong> <code>{html.escape(str(meta['ssh_version']))}</code></span></div>" if meta.get("ssh_version") else ""
@@ -526,14 +526,14 @@ def _render_crypto_inventory(chk: CheckResult) -> str:
     pqc_html = ""
     if pqc_entries:
         pqc_colors = {
-            "HYBRID ENFORCED": "#15803D",
-            "HYBRID": "#0F766E",
-            "CLASSICAL": "#B45309",
+            "HYBRID ENFORCED": "#22C55E",
+            "HYBRID": "#2DD4BF",
+            "CLASSICAL": "#F59E0B",
         }
         pqc_rows = []
         for entry in pqc_entries:
             mode = str(entry.get("mode", "UNKNOWN"))
-            mc = pqc_colors.get(mode, "#55524B")
+            mc = pqc_colors.get(mode, "#9E9E9E")
             pqc_rows.append(
                 f"<tr><td><code>{html.escape(str(entry.get('target', '')))}</code></td>"
                 f"<td>{html.escape(str(entry.get('protocol', '')))}</td>"
@@ -547,11 +547,11 @@ def _render_crypto_inventory(chk: CheckResult) -> str:
 
     keys_html = ""
     if priv_keys:
-        k_colors = {"Encrypted": "#15803D", "Server TLS": "#1D4ED8", "Unencrypted": "#B45309"}
+        k_colors = {"Encrypted": "#22C55E", "Server TLS": "#60A5FA", "Unencrypted": "#F59E0B"}
         k_rows = []
         for k in priv_keys:
             kst = str(k.get("status", "Unencrypted"))
-            kc = k_colors.get(kst, "#55524B")
+            kc = k_colors.get(kst, "#9E9E9E")
             k_rows.append(
                 f"<tr><td><strong>{html.escape(str(k.get('name', '')))}</strong></td>"
                 f"<td>{html.escape(str(k.get('key_type', '')))}</td>"
@@ -573,44 +573,44 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
     tiles = []
     if "uac_enable_lua" in meta:
         uac_ok = meta["uac_enable_lua"] == 1
-        tiles.append(_metric_tile("UAC (EnableLUA)", "Enabled" if uac_ok else f"Disabled ({meta['uac_enable_lua']})", "#15803D" if uac_ok else "#E03616"))
+        tiles.append(_metric_tile("UAC (EnableLUA)", "Enabled" if uac_ok else f"Disabled ({meta['uac_enable_lua']})", "#22C55E" if uac_ok else "#E03616"))
     if "rdp_disabled" in meta:
         rdp_off = bool(meta["rdp_disabled"])
-        tiles.append(_metric_tile("RDP", "Disabled" if rdp_off else "Enabled", "#15803D" if rdp_off else "#B45309"))
+        tiles.append(_metric_tile("RDP", "Disabled" if rdp_off else "Enabled", "#22C55E" if rdp_off else "#F59E0B"))
     if "smbv1_enabled" in meta:
         smb_bad = bool(meta["smbv1_enabled"])
-        tiles.append(_metric_tile("SMBv1", "ENABLED" if smb_bad else "Disabled", "#E03616" if smb_bad else "#15803D"))
+        tiles.append(_metric_tile("SMBv1", "ENABLED" if smb_bad else "Disabled", "#E03616" if smb_bad else "#22C55E"))
     if "lsa_run_as_ppl" in meta:
         ppl_ok = meta["lsa_run_as_ppl"] in {1, 2}
-        tiles.append(_metric_tile("LSA RunAsPPL", "Enabled" if ppl_ok else "Off", "#15803D" if ppl_ok else "#1D4ED8"))
+        tiles.append(_metric_tile("LSA RunAsPPL", "Enabled" if ppl_ok else "Off", "#22C55E" if ppl_ok else "#60A5FA"))
     if "secure_boot_enabled" in meta:
         sb_ok = bool(meta["secure_boot_enabled"])
-        tiles.append(_metric_tile("Secure Boot", "Enabled" if sb_ok else "Disabled", "#15803D" if sb_ok else "#B45309"))
+        tiles.append(_metric_tile("Secure Boot", "Enabled" if sb_ok else "Disabled", "#22C55E" if sb_ok else "#F59E0B"))
     if "hvci_enabled" in meta:
         hv_ok = bool(meta["hvci_enabled"])
-        tiles.append(_metric_tile("HVCI (Memory Integrity)", "Enabled" if hv_ok else "Disabled", "#15803D" if hv_ok else "#0F766E"))
+        tiles.append(_metric_tile("HVCI (Memory Integrity)", "Enabled" if hv_ok else "Disabled", "#22C55E" if hv_ok else "#2DD4BF"))
     if "bitlocker_c" in meta:
         bl = str(meta["bitlocker_c"])
-        bl_color = "#15803D" if bl == "On" else ("#B45309" if bl == "Off" else "#55524B")
+        bl_color = "#22C55E" if bl == "On" else ("#F59E0B" if bl == "Off" else "#9E9E9E")
         tiles.append(_metric_tile("BitLocker (C:)", bl, bl_color))
     if "luks_detected" in meta:
         lk = bool(meta["luks_detected"])
-        tiles.append(_metric_tile("LUKS Encryption", "Detected" if lk else "Not detected", "#15803D" if lk else "#55524B"))
+        tiles.append(_metric_tile("LUKS Encryption", "Detected" if lk else "Not detected", "#22C55E" if lk else "#9E9E9E"))
     if "filevault_enabled" in meta:
         fv = bool(meta["filevault_enabled"])
-        tiles.append(_metric_tile("FileVault", "On" if fv else "Off", "#15803D" if fv else "#E03616"))
+        tiles.append(_metric_tile("FileVault", "On" if fv else "Off", "#22C55E" if fv else "#E03616"))
     if "sip_enabled" in meta:
         sip = bool(meta["sip_enabled"])
-        tiles.append(_metric_tile("SIP", "Enabled" if sip else "DISABLED", "#15803D" if sip else "#C81E1E"))
+        tiles.append(_metric_tile("SIP", "Enabled" if sip else "DISABLED", "#22C55E" if sip else "#FF4D4D"))
     if "gatekeeper_enabled" in meta:
         gk = bool(meta["gatekeeper_enabled"])
-        tiles.append(_metric_tile("Gatekeeper", "Enabled" if gk else "Disabled", "#15803D" if gk else "#E03616"))
+        tiles.append(_metric_tile("Gatekeeper", "Enabled" if gk else "Disabled", "#22C55E" if gk else "#E03616"))
     if "auto_updates_enabled" in meta:
         au = bool(meta["auto_updates_enabled"])
-        tiles.append(_metric_tile("Auto Updates", "Enabled" if au else "Off", "#15803D" if au else "#B45309"))
+        tiles.append(_metric_tile("Auto Updates", "Enabled" if au else "Off", "#22C55E" if au else "#F59E0B"))
     if "guest_account_enabled" in meta:
         ga = bool(meta["guest_account_enabled"])
-        tiles.append(_metric_tile("Guest Account", "ENABLED" if ga else "Disabled", "#E03616" if ga else "#15803D"))
+        tiles.append(_metric_tile("Guest Account", "ENABLED" if ga else "Disabled", "#E03616" if ga else "#22C55E"))
     for k, v in (meta.get("sysctls") or {}).items():
         tiles.append(_metric_tile(k, str(v)))
     if "lynis_hardening_index" in meta:
@@ -621,22 +621,22 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
             bm = str(boot["boot_mode"])
             is_uefi = "uefi" in bm.lower()
             bm_label = "UEFI" if is_uefi else ("Legacy BIOS" if "legacy" in bm.lower() else bm)
-            tiles.append(_metric_tile("Boot Mode", bm_label, "#15803D" if is_uefi else "#B45309"))
+            tiles.append(_metric_tile("Boot Mode", bm_label, "#22C55E" if is_uefi else "#F59E0B"))
         if "tpm_present" in boot:
             tpm_present = bool(boot["tpm_present"])
             if not tpm_present:
-                tpm_val, tpm_col = "Absent", "#B45309"
+                tpm_val, tpm_col = "Absent", "#F59E0B"
             elif "tpm_ready" in boot:
                 tpm_ready = bool(boot["tpm_ready"])
                 tpm_val = "Ready" if tpm_ready else "Not Ready"
-                tpm_col = "#15803D" if tpm_ready else "#B45309"
+                tpm_col = "#22C55E" if tpm_ready else "#F59E0B"
             else:
-                tpm_val, tpm_col = "Present", "#15803D"
+                tpm_val, tpm_col = "Present", "#22C55E"
             tiles.append(_metric_tile("TPM 2.0", tpm_val, tpm_col))
         if boot.get("kernel_lockdown"):
             ld = str(boot["kernel_lockdown"])
             ld_low = ld.lower()
-            ld_col = "#15803D" if ld_low in {"integrity", "confidentiality"} else ("#B45309" if ld_low == "none" else "#55524B")
+            ld_col = "#22C55E" if ld_low in {"integrity", "confidentiality"} else ("#F59E0B" if ld_low == "none" else "#9E9E9E")
             tiles.append(_metric_tile("Kernel Lockdown", ld, ld_col))
     partitions = meta.get("partitions")
     if isinstance(partitions, dict) and partitions:
@@ -655,7 +655,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
         if not gov_modes and gov.get("WorkplaceJoined"):
             gov_modes.append("Workplace")
         gov_val = " + ".join(gov_modes) if gov_modes else (str(gov["join_mode"]) if gov.get("join_mode") else "Workgroup")
-        gov_col = "#1D4ED8" if gov_modes else "#55524B"
+        gov_col = "#60A5FA" if gov_modes else "#9E9E9E"
         tiles.append(_metric_tile("Governance", gov_val, gov_col))
     scanners = meta.get("compliance_scanners")
     if isinstance(scanners, dict) and scanners:
@@ -694,7 +694,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
                     else:
                         active_scanners.append(f"{sname}: {sval.strip()}")
         scan_str = ", ".join(active_scanners) if active_scanners else "None"
-        scan_col = "#15803D" if active_scanners else "#55524B"
+        scan_col = "#22C55E" if active_scanners else "#9E9E9E"
         tiles.append(_metric_tile("Compliance Scanners", scan_str, scan_col))
     dlp = meta.get("dlp")
     if isinstance(dlp, dict):
@@ -705,7 +705,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
             if dlp.get("usb_storage_restricted")
             else ("Allowed" if dlp.get("usb_storage_restricted") is False else "N/A")
         )
-        dlp_col = "#B45309" if (shares_cnt > 0 or exposed_cnt > 0) else "#15803D"
+        dlp_col = "#F59E0B" if (shares_cnt > 0 or exposed_cnt > 0) else "#22C55E"
         tiles.append(
             _metric_tile(
                 "DLP Posture",
@@ -722,7 +722,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
             _metric_tile(
                 "MAC (AppArmor/SELinux)",
                 f"{engine} ({mode})",
-                "#15803D" if enforcing else "#B45309",
+                "#22C55E" if enforcing else "#F59E0B",
             )
         )
     debloat = meta.get("debloat")
@@ -732,7 +732,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
             _metric_tile(
                 "Telemetry / Debloat",
                 "Unhardened" if needs_debloat else "Clean",
-                "#0F766E" if needs_debloat else "#15803D",
+                "#2DD4BF" if needs_debloat else "#22C55E",
             )
         )
     dh = meta.get("defender_hardening")
@@ -740,7 +740,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
         excl_cnt = len(dh.get("exclusions") or [])
         tamper = dh.get("tamper_protected")
         tamper_str = "On" if tamper else ("OFF" if tamper is False else "N/A")
-        dh_col = "#E03616" if (tamper is False or excl_cnt > 0) else "#15803D"
+        dh_col = "#E03616" if (tamper is False or excl_cnt > 0) else "#22C55E"
         tiles.append(
             _metric_tile(
                 "Defender ASR / Excl.",
@@ -762,7 +762,7 @@ def _render_hardening_inventory(chk: CheckResult) -> str:
             _metric_tile(
                 "AuditPol",
                 "Complete" if disabled_count == 0 else f"{disabled_count} Gap(s)",
-                "#15803D" if disabled_count == 0 else "#B45309",
+                "#22C55E" if disabled_count == 0 else "#F59E0B",
             )
         )
     return f"<div class='m-grid'>{''.join(tiles)}</div>" if tiles else ""
@@ -773,47 +773,47 @@ def _render_runtime_inventory(chk: CheckResult) -> str:
     tiles = []
     if "defender_realtime" in meta:
         rt = bool(meta["defender_realtime"])
-        tiles.append(_metric_tile("Defender Real-Time", "ON" if rt else "OFF", "#15803D" if rt else "#C81E1E"))
+        tiles.append(_metric_tile("Defender Real-Time", "ON" if rt else "OFF", "#22C55E" if rt else "#FF4D4D"))
     if "defender_sig_age_days" in meta and meta["defender_sig_age_days"] is not None:
         age = int(meta["defender_sig_age_days"])
-        tiles.append(_metric_tile("Signature Age", f"{age}d", "#B45309" if age > 7 else "#15803D"))
+        tiles.append(_metric_tile("Signature Age", f"{age}d", "#F59E0B" if age > 7 else "#22C55E"))
     if "failed_logons_24h" in meta:
         fl = int(meta["failed_logons_24h"])
-        tiles.append(_metric_tile("Failed Logons (24h)", str(fl), "#B45309" if fl >= 20 else "#15803D"))
+        tiles.append(_metric_tile("Failed Logons (24h)", str(fl), "#F59E0B" if fl >= 20 else "#22C55E"))
     if "stopped_auto_services" in meta:
         st = len(meta["stopped_auto_services"])
-        tiles.append(_metric_tile("Stopped Auto Services", str(st), "#B45309" if st else "#15803D"))
+        tiles.append(_metric_tile("Stopped Auto Services", str(st), "#F59E0B" if st else "#22C55E"))
     if "failed_units" in meta:
         fu = len(meta["failed_units"])
-        tiles.append(_metric_tile("Failed Systemd Units", str(fu), "#E03616" if fu else "#15803D"))
+        tiles.append(_metric_tile("Failed Systemd Units", str(fu), "#E03616" if fu else "#22C55E"))
     if "crowdsec_decisions" in meta:
         tiles.append(_metric_tile("CrowdSec Decisions", str(meta["crowdsec_decisions"])))
     if "ssh_failures_recent" in meta:
         sf = int(meta["ssh_failures_recent"])
-        tiles.append(_metric_tile("SSH Failures (24h)", str(sf), "#B45309" if sf >= 50 else "#15803D"))
+        tiles.append(_metric_tile("SSH Failures (24h)", str(sf), "#F59E0B" if sf >= 50 else "#22C55E"))
     if "xprotect_version" in meta:
-        tiles.append(_metric_tile("XProtect", str(meta["xprotect_version"]), "#15803D"))
+        tiles.append(_metric_tile("XProtect", str(meta["xprotect_version"]), "#22C55E"))
     if "launchctl_count" in meta:
         tiles.append(_metric_tile("launchctl Services", str(meta["launchctl_count"])))
     if "auditd_active" in meta:
         ad = bool(meta["auditd_active"])
-        tiles.append(_metric_tile("auditd", "Active" if ad else "Inactive", "#15803D" if ad else "#B45309"))
+        tiles.append(_metric_tile("auditd", "Active" if ad else "Inactive", "#22C55E" if ad else "#F59E0B"))
     if meta.get("clamav_installed"):
-        tiles.append(_metric_tile("ClamAV", "Installed", "#15803D"))
+        tiles.append(_metric_tile("ClamAV", "Installed", "#22C55E"))
     if "total_processes" in meta:
         tiles.append(_metric_tile("Running Processes", str(meta["total_processes"])))
     if "unsigned_procs_count" in meta:
         up = int(meta["unsigned_procs_count"])
-        tiles.append(_metric_tile("Unsigned Non-OS Procs", str(up), "#B45309" if up else "#15803D"))
+        tiles.append(_metric_tile("Unsigned Non-OS Procs", str(up), "#F59E0B" if up else "#22C55E"))
     sysmon = meta.get("sysmon")
     if isinstance(sysmon, dict) and sysmon:
         if not sysmon.get("installed"):
-            tiles.append(_metric_tile("Sysmon", "Not installed", "#6D28D9"))
+            tiles.append(_metric_tile("Sysmon", "Not installed", "#A78BFA"))
         elif not sysmon.get("running"):
-            tiles.append(_metric_tile("Sysmon", "Stopped", "#C81E1E"))
+            tiles.append(_metric_tile("Sysmon", "Stopped", "#FF4D4D"))
         else:
             alerts = int(sysmon.get("alerts_24h", 0) or 0)
-            tiles.append(_metric_tile("Sysmon", f"Active ({alerts} alerts)", "#15803D"))
+            tiles.append(_metric_tile("Sysmon", f"Active ({alerts} alerts)", "#22C55E"))
     crit_ev = meta.get("critical_events_24h")
     if isinstance(crit_ev, dict) and crit_ev:
         if any(k in crit_ev for k in ("log_cleared", "crashes_24h", "defender_alerts_24h", "account_changes_24h")):
@@ -827,7 +827,7 @@ def _render_runtime_inventory(chk: CheckResult) -> str:
             panic_val = crit_ev.get("kernel_panic_lines")
             panic_count = len(panic_val) if isinstance(panic_val, (list, tuple, set)) else int(crit_ev.get("kernel_panic_count", 0) or 0)
             crit_total = int(crit_ev.get("crit_count", 0) or 0) + panic_count
-        tiles.append(_metric_tile("24h Critical Events", str(crit_total), "#E03616" if crit_total > 0 else "#15803D"))
+        tiles.append(_metric_tile("24h Critical Events", str(crit_total), "#E03616" if crit_total > 0 else "#22C55E"))
 
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"] if tiles else []
     procs = meta.get("running_third_party_procs", []) or []
@@ -858,8 +858,8 @@ def _render_databases_inventory(chk: CheckResult) -> str:
     eol_count = int(meta.get("eol_count", 0) or 0)
     tiles = [
         _metric_tile("Detected Engines", str(len(dbs))),
-        _metric_tile("Exposed DB Ports", str(len(exp_ports)), "#C81E1E" if exp_ports else "#15803D"),
-        _metric_tile("EOL Engines", str(eol_count), "#E03616" if eol_count else "#15803D"),
+        _metric_tile("Exposed DB Ports", str(len(exp_ports)), "#FF4D4D" if exp_ports else "#22C55E"),
+        _metric_tile("EOL Engines", str(eol_count), "#E03616" if eol_count else "#22C55E"),
     ]
     tiles_html = f"<div class='m-grid'>{''.join(tiles)}</div>"
     if not dbs:
@@ -869,9 +869,9 @@ def _render_databases_inventory(chk: CheckResult) -> str:
     for d in dbs:
         eol = bool(d.get("eol"))
         badge = (
-            "<span class='badge' style='background:#E0361622;color:#E03616;border:1px solid #E0361655'>EOL</span>"
+            "<span class='badge' style='background:#FF5A3622;color:#FF5A36;border:1px solid #FF5A3655'>EOL</span>"
             if eol
-            else "<span class='badge' style='background:#15803D22;color:#15803D;border:1px solid #15803D55'>Supported</span>"
+            else "<span class='badge' style='background:#22C55E22;color:#22C55E;border:1px solid #22C55E55'>Supported</span>"
         )
         rows.append(
             f"<tr><td><strong>{html.escape(str(d.get('engine', '')))}</strong></td>"
@@ -891,10 +891,10 @@ def _render_appsec_inventory(chk: CheckResult) -> str:
     ts = meta.get("tools_status", {}) or {}
     tiles = [
         _metric_tile("Configured Paths", str(meta.get("paths_count", 0))),
-        _metric_tile("SCA", str(ts.get("sca", "n/a")), "#6D28D9" if ts.get("sca") == "not installed" else "#15803D"),
-        _metric_tile("Secrets", str(ts.get("secrets", "n/a")), "#6D28D9" if ts.get("secrets") == "not installed" else "#15803D"),
-        _metric_tile("IaC", str(ts.get("iac", "n/a")), "#6D28D9" if ts.get("iac") == "not installed" else "#15803D"),
-        _metric_tile("SAST (--sast)", str(ts.get("sast", "on-demand (--sast)")), "#1D4ED8"),
+        _metric_tile("SCA", str(ts.get("sca", "n/a")), "#A78BFA" if ts.get("sca") == "not installed" else "#22C55E"),
+        _metric_tile("Secrets", str(ts.get("secrets", "n/a")), "#A78BFA" if ts.get("secrets") == "not installed" else "#22C55E"),
+        _metric_tile("IaC", str(ts.get("iac", "n/a")), "#A78BFA" if ts.get("iac") == "not installed" else "#22C55E"),
+        _metric_tile("SAST (--sast)", str(ts.get("sast", "on-demand (--sast)")), "#60A5FA"),
     ]
     return f"<div class='m-grid'>{''.join(tiles)}</div>"
 
@@ -919,8 +919,8 @@ def _render_ai_inventory(chk: CheckResult) -> str:
         _metric_tile("AI Runtimes", str(len(runtimes))),
         _metric_tile("MCP Servers", str(len(mcps))),
         _metric_tile("Skills Scanned", str(len(skills))),
-        _metric_tile("Exposed AI Ports", str(len(exp_ports)), "#C81E1E" if exp_ports else "#15803D"),
-        _metric_tile("External Scanners", ", ".join(active_ext) if active_ext else "Built-in only", "#15803D" if active_ext else "#1D4ED8"),
+        _metric_tile("Exposed AI Ports", str(len(exp_ports)), "#FF4D4D" if exp_ports else "#22C55E"),
+        _metric_tile("External Scanners", ", ".join(active_ext) if active_ext else "Built-in only", "#22C55E" if active_ext else "#60A5FA"),
     ]
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
 
@@ -955,7 +955,7 @@ def _render_ai_inventory(chk: CheckResult) -> str:
         sk_rows = []
         for s in skills:
             st = str(s.get("status", Severity.OK))
-            sc = _SEV_COLORS.get(st, "#15803D")
+            sc = _SEV_COLORS.get(st, "#22C55E")
             sk_rows.append(
                 f"<tr><td><strong>{html.escape(str(s.get('name', '')))}</strong></td>"
                 f"<td><span class='badge' style='background:{sc}22;color:{sc};border:1px solid {sc}55'>{html.escape(st)}</span></td>"
@@ -981,11 +981,11 @@ def _render_browsers_inventory(chk: CheckResult) -> str:
     active_proxy = bool(meta.get("active_proxy"))
 
     tiles = [
-        _metric_tile("Browsers Found", ", ".join(browsers_found) if browsers_found else "None", "#1D4ED8" if browsers_found else "#55524B"),
+        _metric_tile("Browsers Found", ", ".join(browsers_found) if browsers_found else "None", "#60A5FA" if browsers_found else "#9E9E9E"),
         _metric_tile("Extensions", str(ext_count)),
-        _metric_tile("High-Risk Perms", str(high_risk_count), "#B45309" if high_risk_count else "#15803D"),
-        _metric_tile("Forced Policies", str(forced_count), "#E03616" if forced_count else "#15803D"),
-        _metric_tile("System Proxy", "Active" if active_proxy else "None", "#B45309" if active_proxy else "#15803D"),
+        _metric_tile("High-Risk Perms", str(high_risk_count), "#F59E0B" if high_risk_count else "#22C55E"),
+        _metric_tile("Forced Policies", str(forced_count), "#E03616" if forced_count else "#22C55E"),
+        _metric_tile("System Proxy", "Active" if active_proxy else "None", "#F59E0B" if active_proxy else "#22C55E"),
     ]
     parts = [f"<div class='m-grid'>{''.join(tiles)}</div>"]
 
@@ -998,11 +998,11 @@ def _render_browsers_inventory(chk: CheckResult) -> str:
             if is_risky:
                 perm_txt = ", ".join(str(p) for p in risky_perms)
                 risk_cell = (
-                    "<span class='badge' style='background:#B4530922;color:#B45309;border:1px solid #B4530955'>High-Risk</span>"
+                    "<span class='badge' style='background:#F59E0B22;color:#F59E0B;border:1px solid #F59E0B55'>High-Risk</span>"
                     + (f" <code class='muted'>{html.escape(perm_txt)}</code>" if perm_txt else "")
                 )
             else:
-                risk_cell = "<span class='badge' style='background:#15803D22;color:#15803D;border:1px solid #15803D55'>Standard</span>"
+                risk_cell = "<span class='badge' style='background:#22C55E22;color:#22C55E;border:1px solid #22C55E55'>Standard</span>"
             rows.append(
                 f"<tr>"
                 f"<td><strong>{html.escape(str(ext.get('browser', '')))}</strong></td>"
@@ -1028,16 +1028,16 @@ def _render_simple_inventory(chk: CheckResult) -> str:
     meta = chk.metadata or {}
     tiles = []
     if chk.name == "cve":
-        tiles.append(_metric_tile("Trivy Scanner", "Available" if chk.available else "Not installed", "#15803D" if chk.available else "#1D4ED8"))
+        tiles.append(_metric_tile("Trivy Scanner", "Available" if chk.available else "Not installed", "#22C55E" if chk.available else "#60A5FA"))
         tiles.append(_metric_tile("Targets Scanned", str(len(meta.get("scanned_targets", [])))))
         if "kev_hits" in meta:
             kev_hits = meta["kev_hits"] or []
-            tiles.append(_metric_tile("CISA KEV Hits", str(len(kev_hits)), "#C81E1E" if kev_hits else "#15803D"))
+            tiles.append(_metric_tile("CISA KEV Hits", str(len(kev_hits)), "#FF4D4D" if kev_hits else "#22C55E"))
         if "certfr_hits" in meta:
             certfr_hits = meta["certfr_hits"] or []
-            tiles.append(_metric_tile("CERT-FR Hits", str(len(certfr_hits)), "#C81E1E" if certfr_hits else "#15803D"))
+            tiles.append(_metric_tile("CERT-FR Hits", str(len(certfr_hits)), "#FF4D4D" if certfr_hits else "#22C55E"))
     elif chk.name == "containers":
-        tiles.append(_metric_tile("Docker Daemon", "Running" if chk.available else "Not available", "#15803D" if chk.available else "#1D4ED8"))
+        tiles.append(_metric_tile("Docker Daemon", "Running" if chk.available else "Not available", "#22C55E" if chk.available else "#60A5FA"))
         if "running_count" in meta:
             tiles.append(_metric_tile("Running Containers", str(meta["running_count"])))
     elif chk.name == "backups":
@@ -1050,20 +1050,20 @@ def _render_simple_inventory(chk: CheckResult) -> str:
         tiles.append(_metric_tile("Borg Repos", str(borg_cnt)))
         out = f"<div class='m-grid'>{''.join(tiles)}</div>"
         status_colors = {
-            "fresh": "#15803D",
+            "fresh": "#22C55E",
             "stale": "#E03616",
             "empty": "#E03616",
             "missing": "#E03616",
-            "error": "#B45309",
-            "skipped_remote": "#1D4ED8",
-            "not_installed": "#6D28D9",
+            "error": "#F59E0B",
+            "skipped_remote": "#60A5FA",
+            "not_installed": "#A78BFA",
         }
 
         def _render_repo_table(title: str, snap_col: str, repos: list[dict[str, Any]]) -> str:
             rows = []
             for repo in repos:
                 st = str(repo.get("status", "unknown"))
-                sc = status_colors.get(st, "#55524B")
+                sc = status_colors.get(st, "#9E9E9E")
                 age_val = repo.get("age_hours")
                 age_txt = f"{age_val}h" if age_val is not None else "n/a"
                 snap_txt = str(
@@ -1102,21 +1102,21 @@ def _render_tool_readiness_card(tools: list[dict[str, Any]]) -> str:
     na_cnt = sum(1 for t in tools if t.get("status") == "not_applicable")
 
     tiles = [
-        _metric_tile("Installed", str(installed_cnt), "#15803D"),
-        _metric_tile("Missing (Compatible)", str(missing_cnt), "#6D28D9" if missing_cnt else "#15803D"),
-        _metric_tile("Other OS / N/A", str(na_cnt), "#55524B"),
+        _metric_tile("Installed", str(installed_cnt), "#22C55E"),
+        _metric_tile("Missing (Compatible)", str(missing_cnt), "#A78BFA" if missing_cnt else "#22C55E"),
+        _metric_tile("Other OS / N/A", str(na_cnt), "#9E9E9E"),
     ]
 
     status_meta = {
-        "installed": ("Installed", "#15803D"),
-        "not_installed": ("Not Installed", "#6D28D9"),
-        "not_applicable": ("Other OS / N/A", "#55524B"),
+        "installed": ("Installed", "#22C55E"),
+        "not_installed": ("Not Installed", "#A78BFA"),
+        "not_applicable": ("Other OS / N/A", "#9E9E9E"),
     }
 
     rows: list[str] = []
     for item in tools:
         status = str(item.get("status", "not_installed"))
-        status_lbl, sc = status_meta.get(status, ("Other OS / N/A", "#55524B"))
+        status_lbl, sc = status_meta.get(status, ("Other OS / N/A", "#9E9E9E"))
         display_name = str(item.get("display_name") or item.get("tool") or "")
         tool_id = str(item.get("tool") or "")
         module = str(item.get("module") or "")
@@ -1135,7 +1135,7 @@ def _render_tool_readiness_card(tools: list[dict[str, Any]]) -> str:
         if official_url:
             esc_url = html.escape(official_url)
             guide_parts.append(
-                f"<div><a href='{esc_url}' target='_blank' rel='noopener noreferrer' style='color:#1D4ED8;'>{esc_url}</a></div>"
+                f"<div><a href='{esc_url}' target='_blank' rel='noopener noreferrer' style='color:#60A5FA;'>{esc_url}</a></div>"
             )
         if note:
             guide_parts.append(f"<div class='muted' style='font-size:0.78rem;'>{html.escape(note)}</div>")
@@ -1168,7 +1168,7 @@ def _render_tool_readiness_card(tools: list[dict[str, Any]]) -> str:
         "<div class='vis-head'>"
         "<div class='vis-title'>"
         "<strong>TOOL COVERAGE &amp; READINESS</strong>"
-        "<span class='badge' style='background:#E0361622;color:#1D4ED8;border:1px solid #E0361655'>HOST TOOLS</span>"
+        "<span class='badge' style='background:#FF5A3622;color:#FF5A36;border:1px solid #FF5A3655'>HOST TOOLS</span>"
         "</div>"
         f"<span class='tool-pill'>{len(tools)} tracked</span>"
         "</div>"
@@ -1183,7 +1183,7 @@ def _render_tool_readiness_card(tools: list[dict[str, Any]]) -> str:
 
 
 def _render_category_visibility_card(chk: CheckResult) -> str:
-    sc = _SEV_COLORS.get(chk.status, "#55524B")
+    sc = _SEV_COLORS.get(chk.status, "#9E9E9E")
     info_findings = [f for f in chk.findings if f.severity not in _ACTION_SEVS]
 
     extra_html = ""
@@ -1246,20 +1246,20 @@ def render_html(
     """Build a standalone static HTML dashboard using a zero-scroll Master-Detail App Shell."""
     counts = report.summary.get("counts", {})
     overall = report.summary.get("overall_status", Severity.OK)
-    overall_color = _SEV_COLORS.get(overall, "#55524B")
+    overall_color = _SEV_COLORS.get(overall, "#9E9E9E")
     elevated = bool(report.summary.get("elevated", True))
     elev_hint = str(report.summary.get("elevation_hint", ""))
     priv_badge = (
-        "<span class='badge' style='background:#15803D22;color:#15803D;border:1px solid #15803D55;'>ADMIN / ROOT</span>"
+        "<span class='badge' style='background:#22C55E22;color:#22C55E;border:1px solid #22C55E55;'>ADMIN / ROOT</span>"
         if elevated
-        else "<span class='badge' style='background:#B4530922;color:#B45309;border:1px solid #B4530955;'>NON-ADMIN (PARTIAL)</span>"
+        else "<span class='badge' style='background:#F59E0B22;color:#F59E0B;border:1px solid #F59E0B55;'>NON-ADMIN (PARTIAL)</span>"
     )
     priv_banner = (
         ""
         if elevated or not elev_hint
         else (
             "<div class='priv-banner'>"
-            "<strong style='color:#B45309;'>Partial Visibility (Not Running as Admin / root):</strong> "
+            "<strong style='color:#F59E0B;'>Partial Visibility (Not Running as Admin / root):</strong> "
             f"{html.escape(elev_hint)}"
             "</div>"
         )
@@ -1277,7 +1277,7 @@ def render_html(
         f"</button>"
     ]
     for chk in report.checks:
-        sc = _SEV_COLORS.get(chk.status, "#55524B")
+        sc = _SEV_COLORS.get(chk.status, "#9E9E9E")
         n_act = sum(1 for f in chk.findings if f.severity in _ACTION_SEVS)
         is_warn = chk.status in {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}
         dot_style = f"background:{sc};box-shadow:0 0 8px {sc};" if is_warn else f"background:{sc};"
@@ -1322,8 +1322,8 @@ def render_html(
         diff_detail_html = (
             f"<div class='meta-row'>"
             f"<span><strong>Previous baseline:</strong> <code>{html.escape(str(diff.get('previous_timestamp', '')))}</code></span>"
-            f"<span style='color:#E03616;'><strong>+{len(added)} new</strong></span>"
-            f"<span style='color:#15803D;'><strong>-{len(resolved)} resolved</strong></span>"
+            f"<span style='color:#FF5A36;'><strong>+{len(added)} new</strong></span>"
+            f"<span style='color:#22C55E;'><strong>-{len(resolved)} resolved</strong></span>"
             f"</div>"
         )
 
@@ -1338,7 +1338,7 @@ def render_html(
         hist_rows = []
         for h in reversed(history[-15:]):
             hst = h.get("overall_status", Severity.OK)
-            hc = _SEV_COLORS.get(hst, "#55524B")
+            hc = _SEV_COLORS.get(hst, "#9E9E9E")
             hcounts = h.get("counts", {})
             hist_rows.append(
                 f"<tr>"
@@ -1360,96 +1360,105 @@ def render_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Vision | {html.escape(report.hostname)}</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23111111'/%3E%3Cpath d='M3 16 Q16 6 29 16 Q16 26 3 16 Z' fill='none' stroke='%23F4F1EA' stroke-width='2' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23E03616'/%3E%3Cpath d='M16 11.5 L17.3 16 L16 20.5 L14.7 16 Z' fill='%23111111'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000000'/%3E%3Cpath d='M3 16 Q16 6 29 16 Q16 26 3 16 Z' fill='none' stroke='%23F5F5F5' stroke-width='2' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23E03616'/%3E%3Cpath d='M16 11.5 L17.3 16 L16 20.5 L14.7 16 Z' fill='%23000000'/%3E%3C/svg%3E">
 <style>
-  :root {{ --bg:#F4F1EA; --panel:#FFFFFF; --panel2:#EAE5DA; --border:#D5CFC2; --border-strong:#111111; --text:#111111; --muted:#55524B; --accent:#E03616; }}
-  * {{ box-sizing:border-box; }}
+  :root {{ --bg:#050505; --topbar:#000000; --panel:#0C0C0C; --panel2:#141414; --border:#242424; --border-strong:#F5F5F5; --text:#F5F5F5; --muted:#9E9E9E; --accent:#E03616; }}
+  * {{ box-sizing:border-box; scrollbar-width:thin; scrollbar-color:#2E2E2E #080808; }}
   html, body {{ height:100%; margin:0; padding:0; font-family:"Space Grotesk",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; }}
-  code, pre, .mitre-tag, .kpi-pill, .nav-count {{ font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
+  code, pre, .mitre-tag, .kpi-pill, .nav-count, .mode-btn, .hist-btn, .quick-toggle, .filters button, .badge, .tool-pill, .cat-tag, .host-meta, .panel-eyebrow {{ font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
   .app-shell {{ display:flex; flex-direction:column; height:100vh; overflow:hidden; }}
-  .topbar {{ min-height:60px; padding:8px 18px; background:var(--bg); border-bottom:1.5px solid var(--border-strong); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0; }}
-  .brand {{ display:flex; align-items:center; gap:10px; }}
+  .topbar {{ min-height:62px; padding:10px 20px; background:var(--topbar); border-bottom:1px solid var(--border); box-shadow:0 1px 0 #E0361633; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0; position:relative; }}
+  .topbar::after {{ content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px; background-image:radial-gradient(circle, #E0361688 1px, transparent 1px); background-size:28px 2px; pointer-events:none; }}
+  .brand {{ display:flex; align-items:center; gap:12px; }}
   .brand-eye {{ display:block; color:var(--text); flex-shrink:0; }}
-  .brand-title {{ font-weight:800; font-size:1rem; letter-spacing:0.04em; color:var(--text); }}
-  .host-meta {{ color:var(--muted); font-size:0.8rem; }}
-  .mode-switch {{ display:inline-flex; background:var(--panel2); border:1px solid var(--border); border-radius:7px; padding:3px; gap:4px; }}
-  .mode-btn {{ background:transparent; color:var(--muted); border:none; border-radius:5px; padding:6px 14px; font-size:0.84rem; font-weight:600; cursor:pointer; }}
-  .mode-btn.active {{ background:var(--border-strong); color:var(--bg); }}
+  .brand-title {{ font-weight:800; font-size:0.98rem; letter-spacing:0.12em; text-transform:uppercase; color:var(--text); }}
+  .host-meta {{ color:var(--muted); font-size:0.75rem; letter-spacing:0.02em; margin-top:2px; }}
+  .mode-switch {{ display:inline-flex; background:#080808; border:1px solid var(--border); border-radius:0; padding:0; gap:0; }}
+  .mode-btn {{ background:transparent; color:var(--muted); border:none; border-radius:0; padding:8px 15px; font-size:0.76rem; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; cursor:pointer; }}
+  .mode-btn:hover {{ color:var(--text); background:#141414; }}
+  .mode-btn.active {{ background:var(--accent); color:#FFFFFF; }}
   .top-right {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
-  .kpi-pill {{ background:var(--panel); border:1px solid var(--border); border-radius:5px; padding:4px 9px; font-size:0.75rem; font-weight:700; cursor:pointer; color:var(--text); }}
-  .kpi-pill:hover {{ border-color:var(--border-strong); }}
-  .hist-btn {{ background:var(--panel); border:1px solid var(--border); border-radius:5px; padding:5px 10px; font-size:0.78rem; font-weight:600; color:var(--text); cursor:pointer; }}
-  .hist-btn.active {{ border-color:var(--accent); background:#FEF2EE; color:var(--accent); }}
+  .kpi-pill {{ background:var(--panel); border:1px solid var(--border); border-radius:0; padding:5px 9px; font-size:0.72rem; font-weight:700; letter-spacing:0.04em; cursor:pointer; color:var(--text); }}
+  .kpi-pill:hover {{ border-color:var(--border-strong); background:var(--panel2); }}
+  .hist-btn {{ background:transparent; border:1px solid var(--border); border-radius:0; padding:5px 11px; font-size:0.73rem; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:var(--text); cursor:pointer; }}
+  .hist-btn:hover {{ border-color:var(--border-strong); background:var(--panel2); }}
+  .hist-btn.active {{ border-color:var(--accent); background:var(--accent); color:#FFFFFF; }}
 
   .workspace {{ display:flex; flex:1; min-height:0; }}
-  .sidebar {{ width:248px; background:var(--bg); border-right:1px solid var(--border); padding:12px 10px; overflow-y:auto; flex-shrink:0; display:flex; flex-direction:column; gap:3px; }}
-  .nav-item {{ width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border:1px solid transparent; border-left:3px solid transparent; border-radius:6px; background:transparent; color:var(--text); cursor:pointer; font-size:0.86rem; text-align:left; }}
-  .nav-item:hover {{ background:var(--panel2); }}
+  .sidebar {{ width:252px; background:#080808; border-right:1px solid var(--border); padding:12px 10px; overflow-y:auto; flex-shrink:0; display:flex; flex-direction:column; gap:3px; }}
+  .nav-item {{ width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border:1px solid transparent; border-left:3px solid transparent; border-radius:0; background:transparent; color:var(--text); cursor:pointer; font-size:0.85rem; text-align:left; }}
+  .nav-item:hover {{ background:var(--panel2); border-color:var(--border); }}
   .nav-item.active {{ background:var(--panel); border-color:var(--border); border-left-color:var(--accent); font-weight:700; }}
   .nav-left {{ display:flex; align-items:center; gap:9px; min-width:0; }}
-  .dot {{ width:9px; height:9px; border-radius:50%; flex-shrink:0; }}
-  .nav-count {{ font-size:0.7rem; color:var(--muted); padding:1px 6px; border-radius:999px; border:1px solid var(--border); background:var(--panel); white-space:nowrap; }}
+  .dot {{ width:8px; height:8px; border-radius:50%; flex-shrink:0; }}
+  .nav-count {{ font-size:0.69rem; color:var(--muted); padding:2px 6px; border-radius:0; border:1px solid var(--border); background:#080808; white-space:nowrap; text-transform:uppercase; }}
 
-  .main-panel {{ flex:1; overflow-y:auto; padding:22px 26px; min-width:0; }}
-  .panel-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:16px; padding-bottom:12px; border-bottom:1.5px solid var(--border-strong); }}
+  .main-panel {{ flex:1; overflow-y:auto; padding:22px 26px; min-width:0; background:var(--bg); }}
+  .panel-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid var(--border); }}
   .panel-title-wrap {{ flex:1; min-width:240px; }}
-  .panel-title {{ font-size:1.22rem; font-weight:800; margin:0; letter-spacing:-0.02em; }}
-  .panel-desc {{ margin:5px 0 0 0; color:var(--muted); font-size:0.86rem; line-height:1.45; max-width:900px; }}
-  .quick-toggle {{ background:var(--panel); color:var(--text); border:1px solid var(--border-strong); border-radius:6px; padding:6px 12px; font-size:0.82rem; font-weight:600; cursor:pointer; }}
-  .quick-toggle:hover {{ background:var(--border-strong); color:var(--bg); }}
+  .panel-eyebrow {{ color:var(--accent); font-size:0.72rem; font-weight:700; letter-spacing:0.1em; text-transform:uppercase; margin-bottom:5px; }}
+  .panel-title {{ font-size:1.25rem; font-weight:800; margin:0; letter-spacing:-0.02em; color:#FFFFFF; }}
+  .panel-desc {{ margin:6px 0 0 0; color:var(--muted); font-size:0.86rem; line-height:1.5; max-width:900px; }}
+  .quick-toggle {{ background:transparent; color:var(--text); border:1px solid var(--border-strong); border-radius:0; padding:7px 13px; font-size:0.74rem; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; cursor:pointer; }}
+  .quick-toggle:hover {{ background:var(--border-strong); color:#000000; }}
 
   .filters {{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:14px; }}
-  .filters button {{ background:var(--panel); color:var(--muted); border:1px solid var(--border); border-radius:5px; padding:5px 12px; cursor:pointer; font-size:0.81rem; font-weight:600; }}
-  .filters button.active {{ border-color:var(--border-strong); background:var(--border-strong); color:var(--bg); }}
-  .filters button.copy-json-btn {{ margin-left:auto; color:var(--text); border-color:var(--border-strong); background:var(--panel); font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
-  .filters button.copy-json-btn:hover {{ background:var(--border-strong); color:var(--bg); }}
-  .filters button.copy-json-btn.copied {{ background:#15803D; border-color:#15803D; color:#FFFFFF; }}
+  .filters button {{ background:var(--panel); color:var(--muted); border:1px solid var(--border); border-radius:0; padding:6px 12px; cursor:pointer; font-size:0.74rem; font-weight:700; letter-spacing:0.05em; text-transform:uppercase; }}
+  .filters button:hover {{ border-color:var(--border-strong); color:var(--text); }}
+  .filters button.active {{ border-color:var(--accent); background:var(--accent); color:#FFFFFF; }}
+  .filters button.copy-json-btn {{ margin-left:auto; color:var(--text); border-color:var(--border-strong); background:transparent; }}
+  .filters button.copy-json-btn:hover {{ background:var(--border-strong); color:#000000; }}
+  .filters button.copy-json-btn.copied {{ background:#22C55E; border-color:#22C55E; color:#000000; }}
 
-  .card {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:15px 16px; margin-bottom:12px; }}
+  .card {{ background:var(--panel); border:1px solid var(--border); border-radius:2px; padding:15px 16px; margin-bottom:12px; }}
   .f-head {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; }}
-  .f-title {{ font-size:0.97rem; font-weight:700; color:var(--text); }}
-  .cat-tag {{ font-size:0.71rem; color:var(--muted); background:var(--panel2); padding:2px 7px; border-radius:4px; text-transform:uppercase; font-weight:700; border:1px solid var(--border); }}
-  .mitre-tag {{ font-size:11px; padding:2px 6px; border-radius:4px; background:var(--panel2); color:var(--text); border:1px solid var(--border); }}
-  pre.detail {{ margin:8px 0; padding:10px 12px; background:var(--bg); border:1px solid var(--border); border-radius:6px; overflow-x:auto; font-size:0.82rem; color:var(--text); white-space:pre-wrap; }}
-  .fix-box {{ margin-top:8px; padding:9px 12px; background:#FEF2EE; border:1px solid #E0361644; border-left:3px solid var(--accent); border-radius:6px; font-size:0.86rem; color:#7F1D1D; }}
-  .install-box {{ margin-top:8px; padding:9px 12px; background:#F5F3FF; border:1px solid #6D28D944; border-radius:6px; font-size:0.85rem; color:#4C1D95; display:flex; flex-direction:column; gap:4px; }}
-  .install-box a {{ color:#1D4ED8; text-decoration:underline; }}
-  .install-box code {{ background:var(--panel); padding:2px 6px; border-radius:4px; border:1px solid var(--border); color:var(--text); }}
+  .f-title {{ font-size:0.97rem; font-weight:700; color:#FFFFFF; }}
+  .cat-tag {{ font-size:0.69rem; color:var(--muted); background:var(--panel2); padding:2px 7px; border-radius:0; text-transform:uppercase; font-weight:700; border:1px solid var(--border); letter-spacing:0.04em; }}
+  .mitre-tag {{ font-size:11px; padding:2px 6px; border-radius:0; background:#141414; color:#D4D4D4; border:1px solid #2A2A2A; }}
+  pre.detail {{ margin:8px 0; padding:10px 12px; background:#060606; border:1px solid #222222; border-radius:2px; overflow-x:auto; font-size:0.81rem; line-height:1.5; color:#E5E5E5; white-space:pre-wrap; }}
+  .fix-box {{ margin-top:8px; padding:10px 12px; background:#160906; border:1px solid #E0361655; border-left:3px solid var(--accent); border-radius:2px; font-size:0.86rem; line-height:1.45; color:#F5E6E2; }}
+  .fix-box strong {{ color:#FF6B4A; text-transform:uppercase; font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.77rem; letter-spacing:0.05em; }}
+  .install-box {{ margin-top:8px; padding:10px 12px; background:#0F0B1C; border:1px solid #A78BFA44; border-left:3px solid #A78BFA; border-radius:2px; font-size:0.85rem; color:#EDE9FE; display:flex; flex-direction:column; gap:4px; }}
+  .install-box a {{ color:#60A5FA; text-decoration:underline; }}
+  .install-box code {{ background:#050505; padding:2px 6px; border-radius:2px; border:1px solid #2A2A2A; color:#F5F5F5; }}
 
   .vis-head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
-  .vis-title {{ display:flex; align-items:center; gap:8px; font-size:1rem; }}
-  .vis-desc {{ color:var(--muted); font-size:0.83rem; line-height:1.4; margin-bottom:6px; padding:6px 10px; background:var(--bg); border-left:2px solid var(--border-strong); border-radius:4px; }}
+  .vis-title {{ display:flex; align-items:center; gap:8px; font-size:1rem; color:#FFFFFF; }}
+  .vis-desc {{ color:#D4D4D4; font-size:0.83rem; line-height:1.45; margin-bottom:8px; padding:7px 11px; background:#080808; border-left:2px solid var(--accent); border-radius:0; }}
   .vis-summary {{ color:var(--muted); font-size:0.87rem; margin-bottom:12px; }}
-  .tool-pill {{ font-size:0.74rem; color:var(--muted); background:var(--bg); border:1px solid var(--border); padding:2px 8px; border-radius:999px; }}
+  .tool-pill {{ font-size:0.72rem; color:var(--muted); background:#080808; border:1px solid var(--border); padding:2px 8px; border-radius:0; text-transform:uppercase; }}
 
   .m-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:12px; }}
-  .m-tile {{ background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:9px 11px; }}
+  .m-tile {{ background:#080808; border:1px solid var(--border); border-radius:2px; padding:9px 11px; }}
   .m-lbl {{ font-size:0.74rem; color:var(--muted); margin-bottom:3px; }}
   .m-val {{ font-size:0.96rem; font-weight:700; }}
-  .sub-block {{ background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:10px 12px; margin-bottom:12px; }}
+  .sub-block {{ background:#080808; border:1px solid var(--border); border-radius:2px; padding:10px 12px; margin-bottom:12px; }}
   .sub-lbl {{ font-size:0.8rem; color:var(--muted); margin-bottom:6px; }}
-  .meta-row {{ display:flex; flex-wrap:wrap; gap:14px; font-size:0.85rem; padding:9px 12px; background:var(--bg); border:1px solid var(--border); border-radius:6px; margin-bottom:12px; }}
+  .meta-row {{ display:flex; flex-wrap:wrap; gap:14px; font-size:0.85rem; padding:9px 12px; background:#080808; border:1px solid var(--border); border-radius:2px; margin-bottom:12px; }}
 
   .prog-wrap {{ display:flex; align-items:center; gap:10px; }}
-  .progress-bar {{ flex:1; height:8px; background:#E5E0D5; border-radius:999px; overflow:hidden; min-width:80px; }}
-  .progress-fill {{ height:100%; border-radius:999px; }}
+  .progress-bar {{ flex:1; height:8px; background:#1E1E1E; border-radius:0; overflow:hidden; min-width:80px; }}
+  .progress-fill {{ height:100%; border-radius:0; }}
   .prog-lbl {{ font-size:0.82rem; font-weight:700; white-space:nowrap; }}
 
   table {{ width:100%; border-collapse:collapse; margin-top:4px; }}
   th, td {{ text-align:left; padding:9px 12px; border-bottom:1px solid var(--border); font-size:0.84rem; vertical-align:middle; }}
-  th {{ color:var(--muted); font-weight:700; font-size:0.74rem; text-transform:uppercase; position:sticky; top:0; background:var(--panel2); z-index:2; }}
-  .tbl-scroll {{ max-height:420px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; margin-bottom:14px; }}
+  th {{ color:var(--muted); font-weight:700; font-size:0.73rem; letter-spacing:0.05em; text-transform:uppercase; position:sticky; top:0; background:var(--panel2); z-index:2; }}
+  tbody tr:hover td {{ background:#111111; }}
+  .tbl-scroll {{ max-height:420px; overflow-y:auto; border:1px solid var(--border); border-radius:2px; margin-bottom:14px; }}
   .tbl-scroll table {{ margin-top:0; }}
   .svc-head {{ margin:16px 0 8px 0; font-size:0.9rem; color:var(--text); display:flex; align-items:center; justify-content:space-between; }}
   .info-card {{ margin-top:10px; }}
-  .badge {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:700; white-space:nowrap; }}
+  .badge {{ display:inline-block; padding:2px 8px; border-radius:0; font-size:0.7rem; font-weight:700; letter-spacing:0.04em; text-transform:uppercase; white-space:nowrap; }}
   .muted {{ color:var(--muted); font-size:0.85rem; }}
 
   .svc-toolbar {{ display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:8px; }}
-  .svc-toolbar input[type=text] {{ flex:1; min-width:220px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:var(--panel); color:var(--text); }}
+  .svc-toolbar input[type=text] {{ flex:1; min-width:220px; padding:8px 10px; border-radius:0; border:1px solid var(--border); background:#080808; color:var(--text); }}
+  .svc-toolbar input[type=text]:focus {{ outline:none; border-color:var(--accent); }}
   .chk-lbl {{ font-size:0.85rem; color:var(--muted); display:flex; align-items:center; gap:6px; cursor:pointer; }}
-  .priv-banner {{ background:#FFFBEB; border:1px solid #B4530944; border-left:4px solid #B45309; border-radius:8px; padding:10px 14px; margin-bottom:14px; font-size:0.86rem; line-height:1.4; color:var(--text); }}
+  .priv-banner {{ background:#171104; border:1px solid #F59E0B55; border-left:3px solid #F59E0B; border-radius:2px; padding:10px 14px; margin-bottom:14px; font-size:0.86rem; line-height:1.45; color:#FEF3C7; }}
 
   @media (max-width: 820px) {{
     .app-shell {{ height:auto; overflow:visible; }}
@@ -1457,6 +1466,7 @@ def render_html(
     .sidebar {{ width:100%; flex-direction:row; overflow-x:auto; border-right:none; border-bottom:1px solid var(--border); }}
     .nav-item {{ width:auto; flex-shrink:0; }}
     .main-panel {{ overflow-y:visible; padding:14px; }}
+    .filters button.copy-json-btn {{ margin-left:0; }}
   }}
 </style>
 </head>
@@ -1468,10 +1478,10 @@ def render_html(
         <path d="M3 9 C10 2.5, 26 2.5, 33 9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
         <path d="M2 12 Q18 1.5 34 12 Q18 22.5 2 12 Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
         <circle cx="18" cy="12" r="5.6" fill="#E03616"/>
-        <path d="M18 7.2 L19.45 12 L18 16.8 L16.55 12 Z" fill="#111111"/>
+        <path d="M18 7.2 L19.45 12 L18 16.8 L16.55 12 Z" fill="#000000"/>
       </svg>
       <div>
-        <div class="brand-title">VISION v{html.escape(report.version)} | {html.escape(report.hostname)}</div>
+        <div class="brand-title">VISION <span style="color:var(--muted);font-weight:500;letter-spacing:0.04em;">| v{html.escape(report.version)} &bull; {html.escape(report.hostname)}</span></div>
         <div class="host-meta">{html.escape(report.os_name)} {html.escape(report.os_version)} &bull; {html.escape(report.timestamp)}</div>
       </div>
       <span class="badge" style="background:{overall_color}18;color:{overall_color};border:1px solid {overall_color}55;">{html.escape(overall)}</span>
@@ -1484,11 +1494,11 @@ def render_html(
     </div>
 
     <div class="top-right">
-      <button type="button" class="kpi-pill" style="color:#C81E1E;" onclick="jumpActionSev('CRITICAL')">CRIT {counts.get(Severity.CRITICAL, 0)}</button>
-      <button type="button" class="kpi-pill" style="color:#E03616;" onclick="jumpActionSev('HIGH')">HIGH {counts.get(Severity.HIGH, 0)}</button>
-      <button type="button" class="kpi-pill" style="color:#B45309;" onclick="jumpActionSev('MEDIUM')">MED {counts.get(Severity.MEDIUM, 0)}</button>
-      <button type="button" class="kpi-pill" style="color:#0F766E;" onclick="jumpActionSev('LOW')">LOW {counts.get(Severity.LOW, 0)}</button>
-      <button type="button" class="kpi-pill" style="color:#1D4ED8;" onclick="switchMode('visibility')">INFO {counts.get(Severity.INFO, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#FF4D4D;" onclick="jumpActionSev('CRITICAL')">CRIT {counts.get(Severity.CRITICAL, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#FF5A36;" onclick="jumpActionSev('HIGH')">HIGH {counts.get(Severity.HIGH, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#F59E0B;" onclick="jumpActionSev('MEDIUM')">MED {counts.get(Severity.MEDIUM, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#2DD4BF;" onclick="jumpActionSev('LOW')">LOW {counts.get(Severity.LOW, 0)}</button>
+      <button type="button" class="kpi-pill" style="color:#60A5FA;" onclick="switchMode('visibility')">INFO {counts.get(Severity.INFO, 0)}</button>
       <button type="button" class="hist-btn" id="btn-history" onclick="openHistory()">Diff</button>
     </div>
   </header>
@@ -1502,6 +1512,7 @@ def render_html(
       {priv_banner}
       <div class="panel-head">
         <div class="panel-title-wrap">
+          <div class="panel-eyebrow" id="panel-eyebrow">&gt; ALL CATEGORIES / ACTION REQUIRED</div>
           <h1 class="panel-title" id="panel-title">All Categories | Action Required</h1>
           <p class="panel-desc" id="panel-desc">{html.escape(cat_descriptions["ALL"])}</p>
         </div>
@@ -1518,8 +1529,8 @@ def render_html(
           <button type="button" class="copy-json-btn" id="btn-copy-actions-json" onclick="copyActionRequiredJson()">Copy JSON ({len(action_findings)})</button>
         </div>
         <div id="action-list">{action_cards_html}</div>
-        <div id="action-empty" class="card" style="display:none;border-left:4px solid #15803D;">
-          <strong style="color:#15803D;">No actions required</strong>
+        <div id="action-empty" class="card" style="display:none;border-left:4px solid #22C55E;">
+          <strong style="color:#22C55E;">No actions required</strong>
           <span class="muted" id="action-empty-label"> for this category.</span>
           <button type="button" class="quick-toggle" style="margin-left:10px;" onclick="switchMode('visibility')">Open Visibility &rarr;</button>
         </div>
@@ -1531,7 +1542,7 @@ def render_html(
 
       <section id="view-history" style="display:none;">
         <div class="card">
-          <h2 style="margin-top:0;font-size:1rem;">Baseline Diff &amp; Scan History</h2>
+          <h2 style="margin-top:0;font-size:1rem;color:#FFFFFF;">Baseline Diff &amp; Scan History</h2>
           {diff_detail_html}
           {history_table}
         </div>
@@ -1558,6 +1569,10 @@ function applyState() {{
 
   const catLabel = (currentCat === 'ALL') ? 'All Categories' : currentCat.toUpperCase();
   const modeLabel = (currentMode === 'actions') ? 'Action Required' : (currentMode === 'visibility') ? 'Visibility' : 'History & Diff';
+  const eyebrowEl = document.getElementById('panel-eyebrow');
+  if (eyebrowEl) {{
+    eyebrowEl.textContent = `> ${{catLabel.toUpperCase()}} / ${{modeLabel.toUpperCase()}}`;
+  }}
   document.getElementById('panel-title').textContent = `${{catLabel}} | ${{modeLabel}}`;
   const descEl = document.getElementById('panel-desc');
   if (descEl) {{
