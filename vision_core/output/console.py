@@ -14,6 +14,8 @@ ANSI = {
     "reset": "\033[0m",
     "bold": "\033[1m",
     "dim": "\033[2m",
+    "fix_label": "\033[1;92m",
+    "fix_text": "\033[96m",
     Severity.CRITICAL: "\033[91m",
     Severity.HIGH: "\033[31m",
     Severity.MEDIUM: "\033[33m",
@@ -110,19 +112,19 @@ def render_console(
             lines.append(f"  {_c(tag, f.severity, color)} {f.title}")
             if f.detail:
                 for dline in f.detail.splitlines()[:3]:
-                    lines.append(f"             Detail : {dline}")
+                    lines.append(f"             {_c('Detail :', 'dim', color)} {dline}")
             if f.remediation:
-                lines.append(f"             Action : {f.remediation}")
+                lines.append(f"             {_c('Fix    :', 'fix_label', color)} {_c(f.remediation, 'fix_text', color)}")
             if f.severity == Severity.NOT_INSTALLED:
                 guide = get_install_guidance(f)
                 if guide:
                     if guide.get("install_cmd_str"):
-                        lines.append(f"             Install: {guide['install_cmd_str']}")
+                        lines.append(f"             {_c('Install:', 'fix_label', color)} {_c(guide['install_cmd_str'], 'fix_text', color)}")
                     if guide.get("official_url"):
-                        lines.append(f"             Docs   : {guide['official_url']}")
+                        lines.append(f"             {_c('Docs   :', 'dim', color)} {guide['official_url']}")
                     if guide.get("note"):
-                        lines.append(f"             Note   : {guide['note']}")
-                    lines.append(f"             Easy   : {guide['quick_cmd']}")
+                        lines.append(f"             {_c('Note   :', 'dim', color)} {guide['note']}")
+                    lines.append(f"             {_c('Easy   :', 'fix_label', color)} {_c(guide['quick_cmd'], 'fix_text', color)}")
     else:
         lines.append("")
         lines.append(_c("  No anomalies detected.", Severity.OK, color))

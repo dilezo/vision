@@ -2,6 +2,7 @@
   "hostname": "",
   "state_dir": "state",
   "report_dir": "reports",
+  "ignore_finding_ids": [],
   "history": {
     "enabled": true,
     "max_entries": 90
@@ -50,6 +51,7 @@
     "inode_crit_percent": 95
   },
   "hardening": {
+    "defender_exclusions_allowlist": [],
     "run_lynis": false,
     "run_trivy_config": false,
     "run_hardeningkitty": false,

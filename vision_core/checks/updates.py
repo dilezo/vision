@@ -578,6 +578,156 @@ def _check_macos_updates() -> tuple[list[Finding], str, bool, dict, bool, str]:
     return findings, " + ".join(tools) or "none", bool(tools), meta, reboot_required, reboot_detail
 
 
+_NODE_VER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?")
+
+
+def _parse_node_version(raw: str) -> tuple[tuple[int, int, int], str] | None:
+    """Parse `node -v` output into ((major, minor, patch), prerelease)."""
+    m = _NODE_VER_RE.search(raw or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))), (m.group(4) or "")
+
+
+def _is_node_cve_2026_143945_vulnerable(ver: tuple[int, int, int], prerelease: str) -> bool:
+    """True when Node.js is affected by CVE-2026-143945 (V8 JSON.parse Use-After-Free RCE)."""
+    major = ver[0]
+    if major == 26 and ver < (26, 15, 1):
+        return True
+    if ver == (27, 0, 0) and prerelease:
+        m = re.match(r"^alpha\.0\.(\d+)(?:\.(\d+))?$", prerelease.lower())
+        if m:
+            n = int(m.group(1))
+            tail = int(m.group(2)) if m.group(2) is not None else 0
+            return (n, tail) <= (3, 0)
+    return False
+
+
+def _audit_local_runtimes(findings: list[Finding], meta: dict) -> list[str]:
+    """Audit locally installed runtimes (Node.js CVE-2026-143945 & EOL, Python, PHP, Go)."""
+    checked: list[str] = []
+    runtimes: list[dict[str, str]] = []
+
+    if which("node"):
+        nres = run_cmd(["node", "-v"], timeout=4)
+        raw_node = (nres.stdout or nres.stderr).strip()
+        parsed_node = _parse_node_version(raw_node) if nres.returncode == 0 else None
+        if parsed_node is not None:
+            checked.append("node -v")
+            ver, prerelease = parsed_node
+            ver_label = f"{ver[0]}.{ver[1]}.{ver[2]}" + (f"-{prerelease}" if prerelease else "")
+            if _is_node_cve_2026_143945_vulnerable(ver, prerelease):
+                runtimes.append({"name": "Node.js", "version": ver_label, "status": "Vulnerable"})
+                upgrade_cmd = (
+                    "winget upgrade --id OpenJS.NodeJS -e"
+                    if os.name == "nt"
+                    else "nvm install 26.15.1 (or upgrade via OS package manager / nodejs.org)"
+                )
+                findings.append(
+                    Finding(
+                        id="updates:runtime:node-cve-2026-143945",
+                        category="updates",
+                        severity=Severity.CRITICAL,
+                        title=f"Node.js {ver_label} vulnerable to CVE-2026-143945 (JSON.parse RCE)",
+                        detail=(
+                            f"Local `node -v` reports v{ver_label}. Node.js 26.x < 26.15.1 and 27.0.0-alpha <= alpha.0.3.0 "
+                            "contain a critical V8 JSON.parse() Use-After-Free memory corruption flaw (CVSS 9.8); "
+                            "wrapping JSON.parse() in try/catch does NOT prevent corruption."
+                        ),
+                        remediation=f"Upgrade immediately to Node.js >= 26.15.1 (or 27.0.0-alpha.0.4.0+): {upgrade_cmd}",
+                        source="node -v",
+                    )
+                )
+            elif ver[0] <= 20 or ver[0] in {21, 23, 25}:
+                runtimes.append({"name": "Node.js", "version": ver_label, "status": "EOL"})
+                upgrade_cmd = (
+                    "winget upgrade --id OpenJS.NodeJS.LTS -e"
+                    if os.name == "nt"
+                    else "nvm install --lts (or upgrade via OS package manager / nodejs.org)"
+                )
+                findings.append(
+                    Finding(
+                        id="updates:runtime:node-eol",
+                        category="updates",
+                        severity=Severity.HIGH,
+                        title=f"End-of-Life Node.js runtime detected (v{ver_label})",
+                        detail=f"Node.js {ver[0]}.x no longer receives security patches.",
+                        remediation=f"Upgrade to a supported Node.js LTS line (22.x / 24.x / 26.x): {upgrade_cmd}",
+                        source="node -v",
+                    )
+                )
+            else:
+                runtimes.append({"name": "Node.js", "version": ver_label, "status": "Supported"})
+
+    py_ver = sys.version_info[:3]
+    py_label = f"{py_ver[0]}.{py_ver[1]}.{py_ver[2]}"
+    checked.append("python")
+    if sys.version_info[:2] < (3, 11):
+        runtimes.append({"name": "Python", "version": py_label, "status": "EOL"})
+        findings.append(
+            Finding(
+                id="updates:runtime:python-eol",
+                category="updates",
+                severity=Severity.MEDIUM,
+                title=f"End-of-Life Python runtime detected ({py_label})",
+                detail=f"Python {py_ver[0]}.{py_ver[1]} has reached End-of-Life and no longer receives security fixes.",
+                remediation="Upgrade to Python 3.11+ from https://www.python.org/downloads/ or your OS package manager.",
+                source="sys.version_info",
+            )
+        )
+    else:
+        runtimes.append({"name": "Python", "version": py_label, "status": "Supported"})
+
+    if which("php"):
+        pres = run_cmd(["php", "-v"], timeout=4)
+        pm = re.search(r"PHP\s+(\d+)\.(\d+)\.(\d+)", pres.stdout or "")
+        if pres.returncode == 0 and pm:
+            checked.append("php -v")
+            pver = (int(pm.group(1)), int(pm.group(2)), int(pm.group(3)))
+            plabel = f"{pver[0]}.{pver[1]}.{pver[2]}"
+            if pver[:2] < (8, 2):
+                runtimes.append({"name": "PHP", "version": plabel, "status": "EOL"})
+                findings.append(
+                    Finding(
+                        id="updates:runtime:php-eol",
+                        category="updates",
+                        severity=Severity.HIGH,
+                        title=f"End-of-Life PHP runtime detected ({plabel})",
+                        detail=f"PHP {pver[0]}.{pver[1]} is End-of-Life and unpatched against known CVEs.",
+                        remediation="Upgrade to a supported PHP release (8.2+).",
+                        source="php -v",
+                    )
+                )
+            else:
+                runtimes.append({"name": "PHP", "version": plabel, "status": "Supported"})
+
+    if which("go"):
+        gres = run_cmd(["go", "version"], timeout=4)
+        gm = re.search(r"go(\d+)\.(\d+)(?:\.(\d+))?", gres.stdout or "")
+        if gres.returncode == 0 and gm:
+            checked.append("go version")
+            gver = (int(gm.group(1)), int(gm.group(2)), int(gm.group(3) or 0))
+            glabel = f"{gver[0]}.{gver[1]}.{gver[2]}"
+            if gver[:2] < (1, 24):
+                runtimes.append({"name": "Go", "version": glabel, "status": "EOL"})
+                findings.append(
+                    Finding(
+                        id="updates:runtime:go-eol",
+                        category="updates",
+                        severity=Severity.MEDIUM,
+                        title=f"End-of-Life Go toolchain detected ({glabel})",
+                        detail=f"Go {gver[0]}.{gver[1]} no longer receives upstream security releases.",
+                        remediation="Upgrade Go to a currently supported minor release from https://go.dev/dl/.",
+                        source="go version",
+                    )
+                )
+            else:
+                runtimes.append({"name": "Go", "version": glabel, "status": "Supported"})
+
+    meta["runtimes"] = runtimes
+    return checked
+
+
 def run_check(config: dict) -> CheckResult:
     """Check pending OS updates, package upgrades, and pending reboot flags."""
     upd_cfg = config.get("updates", {})
@@ -594,6 +744,11 @@ def run_check(config: dict) -> CheckResult:
         findings, tool_used, available, meta = _check_linux_updates()
         if sys.platform.startswith("linux"):
             reboot_required, reboot_detail = _check_linux_reboot()
+
+    runtime_tools = _audit_local_runtimes(findings, meta)
+    if runtime_tools:
+        available = True
+        tool_used = f"{tool_used} + {' + '.join(runtime_tools)}" if tool_used != "none" else " + ".join(runtime_tools)
 
     meta["reboot_required"] = reboot_required
     if reboot_required:

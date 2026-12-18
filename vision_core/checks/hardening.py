@@ -679,6 +679,25 @@ def _normalize_asr_action(raw_action: object) -> str:
     return "unknown"
 
 
+def _filter_defender_exclusions(
+    exclusions: list[str],
+    allowlist: list[str] | tuple[str, ...] | set[str],
+) -> tuple[list[str], list[str]]:
+    """Split Defender exclusions into (unapproved, allowlisted) using normalized Windows path matching."""
+    def _norm(val: str) -> str:
+        return val.strip().strip('"').rstrip("\\/").replace("/", "\\").lower()
+
+    allowed = {_norm(str(a)) for a in (allowlist or ()) if _norm(str(a))}
+    unapproved: list[str] = []
+    approved: list[str] = []
+    for item in exclusions:
+        if _norm(item) in allowed:
+            approved.append(item)
+        else:
+            unapproved.append(item)
+    return unapproved, approved
+
+
 def _parse_defender_evasion_prefs(payload: str | dict) -> dict:
     """Parse Defender Get-MpPreference + Get-MpComputerStatus JSON payload."""
     default = {
@@ -3305,20 +3324,27 @@ def _check_windows_hardening(cfg: dict | None = None) -> tuple[list[Finding], st
             if isinstance(raw_def, dict) and raw_def:
                 tools_list.append("Get-MpPreference")
                 def_prefs = _parse_defender_evasion_prefs(raw_def)
-                meta.setdefault("defender_hardening", {}).update(def_prefs)
                 exclusions = def_prefs["exclusions"]
-                if exclusions:
-                    excl_preview = ", ".join(exclusions[:8])
-                    if len(exclusions) > 8:
-                        excl_preview += f" (+{len(exclusions) - 8} more)"
+                def_allowlist = cfg.get("defender_exclusions_allowlist", [])
+                unapproved_excl, approved_excl = _filter_defender_exclusions(exclusions, def_allowlist)
+                def_prefs["unapproved_exclusions"] = unapproved_excl
+                def_prefs["allowlisted_exclusions"] = approved_excl
+                meta.setdefault("defender_hardening", {}).update(def_prefs)
+                if unapproved_excl:
+                    excl_preview = ", ".join(unapproved_excl[:8])
+                    if len(unapproved_excl) > 8:
+                        excl_preview += f" (+{len(unapproved_excl) - 8} more)"
+                    detail_txt = f"Exclusions: {excl_preview}"
+                    if approved_excl:
+                        detail_txt += f"\nAllowlisted in config.json: {len(approved_excl)}"
                     findings.append(
                         Finding(
                             id="hardening:win:defender-exclusions",
                             category="hardening",
                             severity=Severity.MEDIUM,
-                            title=f"Microsoft Defender has {len(exclusions)} active exclusion(s)",
-                            detail=f"Exclusions: {excl_preview}",
-                            remediation="Audit Defender ExclusionPath, ExclusionProcess, and ExclusionExtension entries and remove unnecessary exclusions.",
+                            title=f"Microsoft Defender has {len(unapproved_excl)} {'unapproved ' if approved_excl else 'active '}exclusion(s)",
+                            detail=detail_txt,
+                            remediation="Audit Defender ExclusionPath, ExclusionProcess, and ExclusionExtension entries, remove unnecessary exclusions, or add trusted paths to hardening.defender_exclusions_allowlist in config.json.",
                             source="Get-MpPreference",
                         )
                     )

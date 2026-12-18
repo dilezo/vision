@@ -585,7 +585,20 @@ def run_check(config: dict) -> CheckResult:
             summary="No repository paths configured in config.json (appsec.paths is empty)",
             tool_used="opt-in (unconfigured)",
             available=True,
-            findings=[],
+            findings=[
+                Finding(
+                    id="appsec:unconfigured",
+                    category="appsec",
+                    severity=Severity.INFO,
+                    title="No project paths configured for AppSec / npm SCA scanning",
+                    detail=(
+                        "appsec.paths is empty in config.json, so local repository npm/lockfile SCA (osv-scanner / trivy fs), "
+                        "Gitleaks/.env secret checks, and Dockerfile audits are skipped."
+                    ),
+                    remediation='Add repository folders to "appsec": {"paths": ["C:\\\\path\\\\to\\\\repo"]} in config.json to scan npm and app dependencies.',
+                    source="appsec",
+                )
+            ],
             metadata={
                 "paths_count": 0,
                 "sast_enabled": enable_sast,

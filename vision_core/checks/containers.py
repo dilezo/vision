@@ -29,6 +29,9 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
         cname = str(item.get("Name", "")).lstrip("/") or str(item.get("Id", "?"))[:12]
         host_cfg = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
         cfg_obj = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+        labels = cfg_obj.get("Labels") if isinstance(cfg_obj.get("Labels"), dict) else {}
+        cdir = str(labels.get("com.docker.compose.project.working_dir") or "").strip()
+        compose_suffix = f" | Compose: {cdir}" if cdir else ""
 
         if host_cfg.get("Privileged"):
             findings.append(
@@ -37,7 +40,7 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
                     category="containers",
                     severity=Severity.HIGH,
                     title=f"Container '{cname}' running in --privileged mode",
-                    detail="The container has broad access to the host kernel.",
+                    detail=f"The container has broad access to the host kernel.{compose_suffix}",
                     remediation="Remove privileged: true and use minimal cap_add capabilities instead.",
                     source="docker inspect",
                 )
@@ -61,7 +64,7 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
                     category="containers",
                     severity=Severity.CRITICAL,
                     title=f"Container '{cname}' mounts the Docker socket (docker.sock)",
-                    detail="Mounting /var/run/docker.sock gives this container effective root access on the host.",
+                    detail=f"Mounting /var/run/docker.sock gives this container effective root access on the host.{compose_suffix}",
                     remediation="Remove the docker.sock bind mount or place a read-only Docker socket proxy in front of it.",
                     source="docker inspect",
                 )
@@ -83,7 +86,7 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
                     category="containers",
                     severity=Severity.HIGH,
                     title=f"Container '{cname}' grants dangerous capabilities: {', '.join(bad_caps)}",
-                    detail=f"HostConfig.CapAdd includes elevated Linux capabilities ({', '.join(bad_caps)}).",
+                    detail=f"HostConfig.CapAdd includes elevated Linux capabilities ({', '.join(bad_caps)}).{compose_suffix}",
                     remediation="Drop unnecessary capabilities (cap_drop: [ALL]) and add only the minimum required.",
                     source="docker inspect",
                 )
@@ -99,7 +102,7 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
                     category="containers",
                     severity=Severity.MEDIUM,
                     title=f"Container '{cname}' disables seccomp/AppArmor confinement",
-                    detail=f"SecurityOpt: {', '.join(unconfined)}",
+                    detail=f"SecurityOpt: {', '.join(unconfined)}{compose_suffix}",
                     remediation="Remove seccomp=unconfined / apparmor=unconfined and restore the default container profile.",
                     source="docker inspect",
                 )
@@ -119,7 +122,7 @@ def _audit_container_inspect(items: list[dict]) -> list[Finding]:
                     category="containers",
                     severity=Severity.LOW,
                     title=f"Container '{cname}' runs as root user",
-                    detail=f"Config.User is '{cfg_obj.get('User') or '(default root)'}'.",
+                    detail=f"Config.User is '{cfg_obj.get('User') or '(default root)'}'.{compose_suffix}",
                     remediation="Define a non-root USER in the Dockerfile or set 'user:' in docker-compose.yml.",
                     source="docker inspect",
                 )
@@ -152,7 +155,10 @@ def run_check(config: dict) -> CheckResult:
             metadata={},
         )
 
-    res = run_cmd(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Ports}}"], timeout=15)
+    res = run_cmd(
+        ["docker", "ps", "--format", '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Label "com.docker.compose.project.working_dir"}}'],
+        timeout=15,
+    )
     if res.returncode != 0:
         err = (res.stderr or res.stdout).strip().splitlines()[0] if (res.stderr or res.stdout).strip() else "daemon unreachable"
         return CheckResult(
@@ -178,6 +184,8 @@ def run_check(config: dict) -> CheckResult:
         name = parts[1].strip()
         image = parts[2].strip()
         ports = parts[3].strip() if len(parts) > 3 else ""
+        cdir = parts[4].strip() if len(parts) > 4 else ""
+        compose_suffix = f" | Compose: {cdir}" if cdir else ""
         containers.append({"id": cid, "name": name, "image": image, "ports": ports})
 
         for port in _extract_exposed_host_ports(ports):
@@ -188,7 +196,7 @@ def run_check(config: dict) -> CheckResult:
                         category="containers",
                         severity=Severity.HIGH,
                         title=f"Container '{name}' exposes port {port} on 0.0.0.0",
-                        detail=f"Image: {image} | Ports: {ports} (may bypass UFW).",
+                        detail=f"Image: {image} | Ports: {ports} (may bypass UFW){compose_suffix}.",
                         remediation=f"Bind to 127.0.0.1:{port}:... in compose or add {port} to whitelist.",
                         source="docker ps",
                     )

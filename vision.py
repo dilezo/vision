@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import getpass
 import json
 import os
 import platform
@@ -107,6 +108,14 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
     pool.shutdown(wait=True)
     checks = [results[name] for name, _ in selected]
 
+    ignored_ids = {str(fid).strip() for fid in (config.get("ignore_finding_ids") or []) if str(fid).strip()}
+    if ignored_ids:
+        for chk in checks:
+            kept = [f for f in chk.findings if f.id not in ignored_ids]
+            if len(kept) != len(chk.findings):
+                chk.findings = kept
+                chk.status = Severity.highest([f.severity for f in kept], default=Severity.OK)
+
     counts = Counter()
     for chk in checks:
         for f in chk.findings:
@@ -145,6 +154,17 @@ def build_report(config: dict, only_check: str | None = None) -> Report:
     )
     enrich_report_mitre(report)
     return report
+
+
+def _format_scp_command(html_path: Path, hostname: str) -> str:
+    """Build a ready-to-copy `scp` command for downloading the generated HTML report from SSH/headless hosts."""
+    try:
+        user = getpass.getuser() or "user"
+    except Exception:
+        user = "user"
+    ssh_conn = os.environ.get("SSH_CONNECTION", "").split()
+    host = ssh_conn[2] if len(ssh_conn) >= 3 else (hostname or "<server-ip>")
+    return f"scp {user}@{host}:{html_path.resolve()} ./{html_path.name}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -247,7 +267,8 @@ def main(argv: list[str] | None = None) -> int:
             output_format = "all"
             open_html = True
         else:
-            output_format = "console"
+            output_format = "all"
+            open_html = False
 
     if output_format in {"console", "all"}:
         print(render_console(report, diff=diff, no_color=args.no_color, history=recent_history, show_info=args.info))
@@ -274,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
                 webbrowser.open(html_uri)
             except Exception:
                 pass
+        elif not has_graphical_ui():
+            print(f"[SCP ] Copy to your local machine to open in a browser:\n       {_format_scp_command(html_path, report.hostname)}")
 
     if not args.no_state and not args.check:
         save_state(report, state_file)

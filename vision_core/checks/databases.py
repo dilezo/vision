@@ -87,7 +87,10 @@ def _detect_docker_dbs() -> tuple[list[dict], list[tuple[int, str]]]:
     exposed_docker_ports: list[tuple[int, str]] = []
     if not which("docker"):
         return detected, exposed_docker_ports
-    res = run_cmd(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], timeout=10)
+    res = run_cmd(
+        ["docker", "ps", "--format", '{{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Label "com.docker.compose.project.working_dir"}}'],
+        timeout=10,
+    )
     if res.returncode != 0:
         return detected, exposed_docker_ports
 
@@ -98,6 +101,8 @@ def _detect_docker_dbs() -> tuple[list[dict], list[tuple[int, str]]]:
         cname = parts[0].strip()
         image = parts[1].strip()
         ports = parts[2].strip() if len(parts) > 2 else ""
+        cdir = parts[3].strip() if len(parts) > 3 else ""
+        compose_suffix = f" | Compose: {cdir}" if cdir else ""
         img_low = image.lower()
         engine = None
         for kw, label in [
@@ -115,12 +120,19 @@ def _detect_docker_dbs() -> tuple[list[dict], list[tuple[int, str]]]:
             tag = image.rsplit(":", 1)[1] if ":" in image else "latest"
             eol, eol_msg = _is_db_eol(engine, tag)
             detected.append(
-                {"engine": engine, "version": tag, "source": f"docker:{cname}", "eol": eol, "eol_msg": eol_msg}
+                {
+                    "engine": engine,
+                    "version": tag,
+                    "source": f"docker:{cname}",
+                    "eol": eol,
+                    "eol_msg": eol_msg,
+                    "compose_dir": cdir,
+                }
             )
         for m in re.finditer(r"(0\.0\.0\.0|::|:::):(\d+)->", ports):
             p = int(m.group(2))
             if p in _DB_PORTS:
-                exposed_docker_ports.append((p, f"docker:{cname}"))
+                exposed_docker_ports.append((p, f"docker:{cname}{compose_suffix}"))
     return detected, exposed_docker_ports
 
 
@@ -278,13 +290,14 @@ def run_check(config: dict) -> CheckResult:
             if safe_key in eol_seen:
                 continue
             eol_seen.add(safe_key)
+            eol_detail = db["eol_msg"] + (f" | Compose: {db['compose_dir']}" if db.get("compose_dir") else "")
             findings.append(
                 Finding(
                     id=f"databases:eol:{safe_key}",
                     category="databases",
                     severity=Severity.HIGH,
                     title=f"{db['engine']} {db['version']} ({db['source']}) is End-Of-Life",
-                    detail=db["eol_msg"],
+                    detail=eol_detail,
                     remediation=db["eol_msg"],
                     source=db["source"],
                 )

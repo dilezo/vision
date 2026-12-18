@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -55,44 +56,215 @@ def _metric_tile(label: str, value: str, accent: str = "#F5F5F5") -> str:
     )
 
 
+_CMD_STARTER_RE = re.compile(
+    r"(?:^|(?<=:\s)|(?<=,\s)|(?<=\())"
+    r"(?P<cmd>(?:"
+    r"New-NetFirewallRule|Disable-NetFirewallRule|Remove-NetFirewallRule|Set-NetFirewallProfile|"
+    r"Stop-Service|Set-Service|Restart-Service|"
+    r"Add-MpPreference|Set-MpPreference|New-Item|Set-ItemProperty|Enable-BitLocker|"
+    r"winget|ssh-keygen|net\s+accounts|netsh|w32tm|manage-bde|sysmon64|sysmon|auditpol|bcdedit|"
+    r"sudo|ufw|firewall-cmd|systemctl|apt-get|apt|dnf|pacman|brew|docker|pipx|"
+    r"python3|python|fwupdmgr|aa-enforce|semanage|setsebool|nmcli|sops|dotenvx"
+    r")\b[^\r\n]*)"
+)
+
+_PROSE_DELIMS = (
+    " — ",
+    " -- or ",
+    "; then ",
+    "; otherwise ",
+    " (after ",
+    " (or ",
+    " (only ",
+    " (if ",
+    " or Local ",
+    " or keep ",
+    " or disable ",
+    " or block ",
+    " to explicitly ",
+)
+
+
+def _extract_fix_command(remediation: str) -> str:
+    """Extract an actionable CLI command from a remediation string, or return empty string for pure prose."""
+    if not remediation:
+        return ""
+    m = _CMD_STARTER_RE.search(remediation)
+    if not m:
+        return ""
+    raw = m.group("cmd").strip()
+    if len(raw.split()) < 2:
+        return ""
+
+    # Trim at the earliest prose delimiter outside single/double quotes.
+    quote: str | None = None
+    cut = len(raw)
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if quote:
+            if ch == quote and (i == 0 or raw[i - 1] != "\\"):
+                quote = None
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            continue
+        if raw.startswith(". ", i):
+            cut = i
+            break
+        matched_delim = False
+        for delim in _PROSE_DELIMS:
+            if raw[i:].lower().startswith(delim.lower()):
+                cut = i
+                matched_delim = True
+                break
+        if matched_delim:
+            break
+        i += 1
+
+    cmd = raw[:cut].strip().rstrip(".,;")
+    # Balance a single trailing ')' left over from parenthesized examples like "(e.g., net accounts /minpwlen:8)".
+    if cmd.endswith(")") and cmd.count("(") < cmd.count(")"):
+        cmd = cmd[:-1].rstrip()
+    return cmd
+
+
+def _build_config_exclusion(f: Finding) -> tuple[str, str]:
+    """Return (label, JSON snippet) showing how to whitelist/exclude an Action Required finding in config.json."""
+    fid = f.id or ""
+
+    # 1. Inbound firewall rules / listening ports: network:firewall:*:<proto>:<port> or network:port:<proto>:<port>
+    m_in = re.match(r"^network:(?:firewall:[^:]+|port):(?:tcp|udp|any):(\d+)$", fid)
+    if m_in:
+        port = int(m_in.group(1))
+        return ("Whitelist port in config.json", json.dumps({"network": {"exposed_ports_whitelist": [port]}}))
+
+    # 2. Outbound non-standard ports
+    if fid == "network:egress:nonstandard-ports":
+        out_ports: list[int] = []
+        seen_p: set[int] = set()
+        for m_p in re.finditer(r":(\d+)(?=\s|$|,|\))", f.detail or ""):
+            p = int(m_p.group(1))
+            if 1 <= p <= 65535 and p not in seen_p:
+                seen_p.add(p)
+                out_ports.append(p)
+        if out_ports:
+            return (
+                "Whitelist outbound port(s) in config.json",
+                json.dumps({"network": {"outbound_ports_whitelist": out_ports}}),
+            )
+
+    # 3. Unsigned non-OS process allowlist
+    if fid.startswith(("runtime:win:unsigned:", "runtime:linux:unsigned:", "runtime:macos:unsigned:")):
+        prefix = "Unsigned non-OS process running: "
+        proc_name = f.title[len(prefix):].strip() if f.title.startswith(prefix) else ""
+        if proc_name:
+            return (
+                "Allowlist process in config.json",
+                json.dumps({"runtime": {"unsigned_allowlist": [proc_name]}}),
+            )
+
+    # 4. Winget pending upgrades toggle
+    if fid == "updates:windows:winget":
+        return ("Disable winget check in config.json", json.dumps({"updates": {"check_winget": False}}))
+
+    # 5. Windows Defender exclusions allowlist
+    if fid == "hardening:win:defender-exclusions":
+        entries: list[str] = []
+        for line in (f.detail or "").splitlines():
+            if line.startswith("Exclusions: "):
+                raw_excl = re.sub(r"\s*\(\+\d+\s+more\)$", "", line[len("Exclusions: "):]).strip()
+                entries = [p.strip() for p in raw_excl.split(", ") if p.strip()]
+                break
+        if entries:
+            return (
+                "Allowlist Defender exclusions in config.json",
+                json.dumps({"hardening": {"defender_exclusions_allowlist": entries}}),
+            )
+
+    # 6. Global finding exclusion fallback
+    return ("Exclude this alert in config.json", json.dumps({"ignore_finding_ids": [fid]}))
+
+
 def _render_finding_card(f: Finding, extra_class: str) -> str:
     fc = _SEV_COLORS.get(f.severity, "#9E9E9E")
     tags = getattr(f, "mitre", None) or []
     mitre_attr = html.escape(" ".join(str(t) for t in tags).lower())
     mitre_html = "".join(f"<span class='mitre-tag'>{html.escape(str(t))}</span>" for t in tags)
     detail_html = f"<pre class='detail'>{html.escape(f.detail)}</pre>" if f.detail else ""
-    rem_html = (
-        f"<div class='fix-box'><strong>Fix:</strong> {html.escape(f.remediation)}</div>"
-        if f.remediation
-        else ""
-    )
+    rem_html = ""
+    if f.remediation:
+        fix_cmd = _extract_fix_command(f.remediation)
+        cmd_row_html = (
+            "<div class='fix-cmd-row'>"
+            f"<code class='fix-cmd'>{html.escape(fix_cmd)}</code>"
+            f"<button type='button' class='copy-cmd-btn' data-copy='{html.escape(fix_cmd, quote=True)}' "
+            "onclick='copyTextBtn(this)'>Copy</button>"
+            "</div>"
+            if fix_cmd
+            else ""
+        )
+        rem_html = f"<div class='fix-box'><strong>Fix:</strong> {html.escape(f.remediation)}{cmd_row_html}</div>"
+    config_html = ""
+    if f.severity in _ACTION_SEVS:
+        cfg_lbl, cfg_snippet = _build_config_exclusion(f)
+        config_html = (
+            "<div class='config-box'>"
+            f"<strong>{html.escape(cfg_lbl)}:</strong>"
+            "<div class='fix-cmd-row'>"
+            f"<code class='fix-cmd'>{html.escape(cfg_snippet)}</code>"
+            f"<button type='button' class='copy-cmd-btn' data-copy='{html.escape(cfg_snippet, quote=True)}' "
+            "onclick='copyTextBtn(this)'>Copy</button>"
+            "</div>"
+            "</div>"
+        )
     install_html = ""
     if f.severity == Severity.NOT_INSTALLED:
         guide = get_install_guidance(f)
         if guide:
             i_parts: list[str] = []
             if guide.get("install_cmd_str"):
-                i_parts.append(f"<div><strong>Install command:</strong> <code>{html.escape(guide['install_cmd_str'])}</code></div>")
+                icmd = guide["install_cmd_str"]
+                i_parts.append(
+                    "<div class='fix-cmd-row' style='margin-top:4px;'>"
+                    f"<span><strong>Install:</strong> <code>{html.escape(icmd)}</code></span>"
+                    f"<button type='button' class='copy-cmd-btn' data-copy='{html.escape(icmd, quote=True)}' "
+                    "onclick='copyTextBtn(this)'>Copy</button>"
+                    "</div>"
+                )
             if guide.get("official_url"):
                 url = html.escape(guide["official_url"])
                 i_parts.append(f"<div><strong>Official guide:</strong> <a href='{url}' target='_blank' rel='noopener noreferrer'>{url}</a></div>")
             if guide.get("note"):
                 i_parts.append(f"<div class='muted'>{html.escape(guide['note'])}</div>")
-            i_parts.append(f"<div><strong>Interactive installer:</strong> <code>{html.escape(guide['quick_cmd'])}</code></div>")
+            qcmd = guide["quick_cmd"]
+            i_parts.append(
+                "<div class='fix-cmd-row' style='margin-top:4px;'>"
+                f"<span><strong>Interactive installer:</strong> <code>{html.escape(qcmd)}</code></span>"
+                f"<button type='button' class='copy-cmd-btn' data-copy='{html.escape(qcmd, quote=True)}' "
+                "onclick='copyTextBtn(this)'>Copy</button>"
+                "</div>"
+            )
             install_html = f"<div class='install-box'>{''.join(i_parts)}</div>"
     return (
-        f"<div class='card {extra_class}' style='border-left:4px solid {fc};' "
+        f"<details class='card {extra_class}' style='border-left:4px solid {fc};' "
         f"data-sev='{html.escape(f.severity)}' data-cat='{html.escape(f.category)}' data-mitre='{mitre_attr}'>"
-        f"<div class='f-head'>"
+        f"<summary class='f-head'>"
         f"<span class='badge' style='background:{fc}22;color:{fc};border:1px solid {fc}55'>{html.escape(f.severity)}</span>"
         f"<span class='cat-tag'>{html.escape(f.category)}</span>"
         f"<span class='f-title'>{html.escape(f.title)}</span>"
         f"{mitre_html}"
-        f"</div>"
+        f"<span class='f-chevron' aria-hidden='true'>&#9656;</span>"
+        f"</summary>"
+        f"<div class='f-body'>"
         f"{detail_html}"
         f"{rem_html}"
+        f"{config_html}"
         f"{install_html}"
         f"</div>"
+        f"</details>"
     )
 
 
@@ -488,7 +660,25 @@ def _render_updates_inventory(chk: CheckResult) -> str:
             "<table><thead><tr><th>HotFix ID</th><th>Description</th><th>Installed On</th></tr></thead>"
             f"<tbody>{rows}</tbody></table>"
         )
-    return f"{tiles_html}{hf_html}"
+    runtimes = meta.get("runtimes", []) or []
+    rt_html = ""
+    if runtimes:
+        rt_colors = {"Vulnerable": "#FF4D4D", "EOL": "#F59E0B", "Supported": "#22C55E"}
+        rt_rows = []
+        for rt in runtimes:
+            st = str(rt.get("status", "Supported"))
+            rc = rt_colors.get(st, "#9E9E9E")
+            rt_rows.append(
+                f"<tr><td><strong>{html.escape(str(rt.get('name', '')))}</strong></td>"
+                f"<td><code>{html.escape(str(rt.get('version', '')))}</code></td>"
+                f"<td><span class='badge' style='background:{rc}22;color:{rc};border:1px solid {rc}55'>{html.escape(st)}</span></td></tr>"
+            )
+        rt_html = (
+            "<div class='svc-head'><strong>Local Language Runtimes</strong></div>"
+            "<table><thead><tr><th>Runtime</th><th>Version</th><th>Status</th></tr></thead>"
+            f"<tbody>{''.join(rt_rows)}</tbody></table>"
+        )
+    return f"{tiles_html}{rt_html}{hf_html}"
 
 
 def _render_crypto_inventory(chk: CheckResult) -> str:
@@ -1272,7 +1462,7 @@ def render_html(
     # Left Sidebar items
     sidebar_items = [
         f"<button type='button' class='nav-item active' data-nav-cat='ALL' onclick=\"selectCategory('ALL', this)\">"
-        f"<span class='nav-left'><span class='dot' style='background:{overall_color};'></span><span>All Categories</span></span>"
+        f"<span class='nav-left'><span>All Categories</span></span>"
         f"<span class='nav-count'>{len(action_findings)} fix</span>"
         f"</button>"
     ]
@@ -1280,7 +1470,6 @@ def render_html(
         sc = _SEV_COLORS.get(chk.status, "#9E9E9E")
         n_act = sum(1 for f in chk.findings if f.severity in _ACTION_SEVS)
         is_warn = chk.status in {Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW}
-        dot_style = f"background:{sc};box-shadow:0 0 8px {sc};" if is_warn else f"background:{sc};"
         row_bg = f"background:{sc}0f;" if is_warn else ""
         if n_act > 0:
             right_badge = (
@@ -1295,7 +1484,7 @@ def render_html(
         sidebar_items.append(
             f"<button type='button' class='nav-item' style='{row_bg}' data-nav-cat='{html.escape(chk.category)}' "
             f"onclick=\"selectCategory('{html.escape(chk.category)}', this)\">"
-            f"<span class='nav-left'><span class='dot' style='{dot_style}'></span><span>{html.escape(chk.category.capitalize())}</span></span>"
+            f"<span class='nav-left'><span>{html.escape(chk.category.capitalize())}</span></span>"
             f"{right_badge}"
             f"</button>"
         )
@@ -1392,7 +1581,6 @@ def render_html(
   .nav-item:hover {{ background:var(--panel2); border-color:var(--border); }}
   .nav-item.active {{ background:var(--panel); border-color:var(--border); border-left-color:var(--accent); font-weight:700; }}
   .nav-left {{ display:flex; align-items:center; gap:9px; min-width:0; }}
-  .dot {{ width:8px; height:8px; border-radius:50%; flex-shrink:0; }}
   .nav-count {{ font-size:0.69rem; color:var(--muted); padding:2px 6px; border-radius:0; border:1px solid var(--border); background:#080808; white-space:nowrap; text-transform:uppercase; }}
 
   .main-panel {{ flex:1; overflow-y:auto; padding:22px 26px; min-width:0; background:var(--bg); }}
@@ -1408,18 +1596,35 @@ def render_html(
   .filters button {{ background:var(--panel); color:var(--muted); border:1px solid var(--border); border-radius:0; padding:6px 12px; cursor:pointer; font-size:0.74rem; font-weight:700; letter-spacing:0.05em; text-transform:uppercase; }}
   .filters button:hover {{ border-color:var(--border-strong); color:var(--text); }}
   .filters button.active {{ border-color:var(--accent); background:var(--accent); color:#FFFFFF; }}
-  .filters button.copy-json-btn {{ margin-left:auto; color:var(--text); border-color:var(--border-strong); background:transparent; }}
+  .filters button.toggle-all-btn {{ margin-left:auto; color:var(--text); border-color:var(--border); background:var(--panel); }}
+  .filters button.toggle-all-btn:hover {{ border-color:var(--border-strong); background:var(--panel2); }}
+  .filters button.copy-json-btn {{ color:var(--text); border-color:var(--border-strong); background:transparent; }}
   .filters button.copy-json-btn:hover {{ background:var(--border-strong); color:#000000; }}
   .filters button.copy-json-btn.copied {{ background:#22C55E; border-color:#22C55E; color:#000000; }}
 
   .card {{ background:var(--panel); border:1px solid var(--border); border-radius:2px; padding:15px 16px; margin-bottom:12px; }}
-  .f-head {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; }}
-  .f-title {{ font-size:0.97rem; font-weight:700; color:#FFFFFF; }}
+  details.card {{ padding:0; margin-bottom:8px; }}
+  details.card[open] {{ border-color:#383838; margin-bottom:12px; }}
+  summary.f-head {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:11px 14px; cursor:pointer; list-style:none; user-select:none; }}
+  summary.f-head::-webkit-details-marker {{ display:none; }}
+  summary.f-head:hover {{ background:#111111; }}
+  .f-chevron {{ margin-left:auto; color:var(--muted); font-size:0.86rem; transition:transform 0.14s ease, color 0.14s ease; }}
+  details.card[open] summary.f-head {{ border-bottom:1px solid var(--border); background:#0F0F0F; }}
+  details.card[open] .f-chevron {{ transform:rotate(90deg); color:var(--accent); }}
+  .f-body {{ padding:12px 14px 14px 14px; }}
+  .f-title {{ font-size:0.93rem; font-weight:700; color:#FFFFFF; }}
   .cat-tag {{ font-size:0.69rem; color:var(--muted); background:var(--panel2); padding:2px 7px; border-radius:0; text-transform:uppercase; font-weight:700; border:1px solid var(--border); letter-spacing:0.04em; }}
   .mitre-tag {{ font-size:11px; padding:2px 6px; border-radius:0; background:#141414; color:#D4D4D4; border:1px solid #2A2A2A; }}
-  pre.detail {{ margin:8px 0; padding:10px 12px; background:#060606; border:1px solid #222222; border-radius:2px; overflow-x:auto; font-size:0.81rem; line-height:1.5; color:#E5E5E5; white-space:pre-wrap; }}
+  pre.detail {{ margin:0 0 8px 0; padding:10px 12px; background:#060606; border:1px solid #222222; border-radius:2px; overflow-x:auto; font-size:0.81rem; line-height:1.5; color:#E5E5E5; white-space:pre-wrap; }}
   .fix-box {{ margin-top:8px; padding:10px 12px; background:#160906; border:1px solid #E0361655; border-left:3px solid var(--accent); border-radius:2px; font-size:0.86rem; line-height:1.45; color:#F5E6E2; }}
   .fix-box strong {{ color:#FF6B4A; text-transform:uppercase; font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.77rem; letter-spacing:0.05em; }}
+  .config-box {{ margin-top:8px; padding:10px 12px; background:#0B1117; border:1px solid #60A5FA44; border-left:3px solid #60A5FA; border-radius:2px; font-size:0.85rem; line-height:1.45; color:#DBEAFE; }}
+  .config-box strong {{ color:#60A5FA; text-transform:uppercase; font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.77rem; letter-spacing:0.05em; }}
+  .fix-cmd-row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; padding:6px 9px; background:#060606; border:1px solid #2A2A2A; border-radius:2px; }}
+  .fix-cmd {{ color:#F5F5F5; font-size:0.8rem; word-break:break-all; }}
+  .copy-cmd-btn {{ flex-shrink:0; background:transparent; color:var(--text); border:1px solid var(--border-strong); border-radius:0; padding:4px 10px; font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.71rem; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; cursor:pointer; }}
+  .copy-cmd-btn:hover {{ background:var(--border-strong); color:#000000; }}
+  .copy-cmd-btn.copied {{ background:#22C55E; border-color:#22C55E; color:#000000; }}
   .install-box {{ margin-top:8px; padding:10px 12px; background:#0F0B1C; border:1px solid #A78BFA44; border-left:3px solid #A78BFA; border-radius:2px; font-size:0.85rem; color:#EDE9FE; display:flex; flex-direction:column; gap:4px; }}
   .install-box a {{ color:#60A5FA; text-decoration:underline; }}
   .install-box code {{ background:#050505; padding:2px 6px; border-radius:2px; border:1px solid #2A2A2A; color:#F5F5F5; }}
@@ -1466,7 +1671,7 @@ def render_html(
     .sidebar {{ width:100%; flex-direction:row; overflow-x:auto; border-right:none; border-bottom:1px solid var(--border); }}
     .nav-item {{ width:auto; flex-shrink:0; }}
     .main-panel {{ overflow-y:visible; padding:14px; }}
-    .filters button.copy-json-btn {{ margin-left:0; }}
+    .filters button.toggle-all-btn, .filters button.copy-json-btn {{ margin-left:0; }}
   }}
 </style>
 </head>
@@ -1526,6 +1731,7 @@ def render_html(
           <button data-sev-btn="HIGH" onclick="filterActionSev('HIGH', this)">HIGH</button>
           <button data-sev-btn="MEDIUM" onclick="filterActionSev('MEDIUM', this)">MEDIUM</button>
           <button data-sev-btn="LOW" onclick="filterActionSev('LOW', this)">LOW</button>
+          <button type="button" class="toggle-all-btn" id="btn-toggle-all-actions" onclick="toggleAllActionCards()">Expand All</button>
           <button type="button" class="copy-json-btn" id="btn-copy-actions-json" onclick="copyActionRequiredJson()">Copy JSON ({len(action_findings)})</button>
         </div>
         <div id="action-list">{action_cards_html}</div>
@@ -1608,7 +1814,26 @@ function applyState() {{
     el.style.display = (currentCat === 'ALL' || el.dataset.visCat === currentCat) ? 'block' : 'none';
   }});
 
+  _syncToggleAllBtn();
   document.querySelector('.main-panel').scrollTop = 0;
+}}
+
+function _syncToggleAllBtn() {{
+  const btn = document.getElementById('btn-toggle-all-actions');
+  if (!btn) return;
+  const visible = Array.from(document.querySelectorAll('.action-card')).filter(el => el.style.display !== 'none');
+  const allOpen = visible.length > 0 && visible.every(el => el.hasAttribute('open'));
+  btn.textContent = allOpen ? 'Collapse All' : 'Expand All';
+}}
+
+function toggleAllActionCards() {{
+  const visible = Array.from(document.querySelectorAll('.action-card')).filter(el => el.style.display !== 'none');
+  const shouldOpen = visible.some(el => !el.hasAttribute('open'));
+  visible.forEach(el => {{
+    if (shouldOpen) el.setAttribute('open', '');
+    else el.removeAttribute('open');
+  }});
+  _syncToggleAllBtn();
 }}
 
 function selectCategory(cat, btn) {{
@@ -1657,24 +1882,22 @@ function filterServices() {{
   }});
 }}
 
-function copyActionRequiredJson() {{
-  const payload = JSON.stringify(ACTION_REQUIRED_JSON, null, 2);
-  const btn = document.getElementById('btn-copy-actions-json');
+function copyToClipboard(text, btn, doneLabel = 'Copied!', resetMs = 1800) {{
   const markCopied = () => {{
     if (!btn) return;
     const orig = btn.dataset.origLabel || btn.textContent;
     btn.dataset.origLabel = orig;
-    btn.textContent = 'Copied!';
+    btn.textContent = doneLabel;
     btn.classList.add('copied');
     clearTimeout(btn._copyTimer);
     btn._copyTimer = setTimeout(() => {{
       btn.textContent = orig;
       btn.classList.remove('copied');
-    }}, 2000);
+    }}, resetMs);
   }};
   const fallbackCopy = () => {{
     const ta = document.createElement('textarea');
-    ta.value = payload;
+    ta.value = text;
     ta.setAttribute('readonly', '');
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
@@ -1684,10 +1907,20 @@ function copyActionRequiredJson() {{
     document.body.removeChild(ta);
   }};
   if (navigator.clipboard && window.isSecureContext) {{
-    navigator.clipboard.writeText(payload).then(markCopied).catch(fallbackCopy);
+    navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
   }} else {{
     fallbackCopy();
   }}
+}}
+
+function copyTextBtn(btn) {{
+  const text = btn?.dataset?.copy || '';
+  if (text) copyToClipboard(text, btn);
+}}
+
+function copyActionRequiredJson() {{
+  const payload = JSON.stringify(ACTION_REQUIRED_JSON, null, 2);
+  copyToClipboard(payload, document.getElementById('btn-copy-actions-json'), 'Copied!', 2000);
 }}
 
 applyState();

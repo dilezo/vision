@@ -12,6 +12,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hostname": "",
     "state_dir": "state",
     "report_dir": "reports",
+    "ignore_finding_ids": [],
     "history": {
         "enabled": True,
         "max_entries": 90,
@@ -50,6 +51,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "inode_crit_percent": 95,
     },
     "hardening": {
+        "defender_exclusions_allowlist": [],
         "run_lynis": False,
         "run_trivy_config": False,
         "run_hardeningkitty": False,
