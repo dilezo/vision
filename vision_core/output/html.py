@@ -335,29 +335,29 @@ def _render_network_inventory(chk: CheckResult) -> str:
     fw_rules = meta.get("firewall_open_rules", []) or []
     req_review = int(meta.get("unexpected_count", 0) or 0)
     tiles = [
-        _metric_tile("Listening Sockets", str(meta.get("total_listeners", 0))),
-        _metric_tile("Non-Loopback Ports", str(len(exposed)), "#60A5FA" if exposed else "#22C55E"),
+        _metric_tile("Listening Sockets [IN]", str(meta.get("total_listeners", 0))),
+        _metric_tile("Non-Loopback Ports [IN]", str(len(exposed)), "#60A5FA" if exposed else "#22C55E"),
         _metric_tile("Requiring Review", str(req_review), "#E03616" if req_review else "#22C55E"),
     ]
     if "firewall_open_count" in meta or fw_rules:
         fw_cnt = int(meta.get("firewall_open_count", len(fw_rules)))
-        tiles.append(_metric_tile("Firewall Open Rules", str(fw_cnt)))
+        tiles.append(_metric_tile("Firewall Open Rules [IN]", str(fw_cnt)))
     if "windows_inbound_allow_rules" in meta:
-        tiles.append(_metric_tile("Inbound Allow Rules", str(meta["windows_inbound_allow_rules"])))
+        tiles.append(_metric_tile("Inbound Allow Rules [IN]", str(meta["windows_inbound_allow_rules"])))
     if "vpn_count" in meta or meta.get("vpn_tunnels"):
         vpn_cnt = int(meta.get("vpn_count", len(meta.get("vpn_tunnels", []) or [])) or 0)
         tiles.append(_metric_tile("Active VPNs", str(vpn_cnt), "#22C55E" if vpn_cnt else "#9E9E9E"))
     if "outbound_shell_count" in meta:
         sh_cnt = int(meta.get("outbound_shell_count", 0) or 0)
-        tiles.append(_metric_tile("Shell Outbound", str(sh_cnt), "#FF4D4D" if sh_cnt > 0 else "#22C55E"))
+        tiles.append(_metric_tile("Shell Outbound [OUT]", str(sh_cnt), "#FF4D4D" if sh_cnt > 0 else "#22C55E"))
     outbound_conns = meta.get("outbound_connections", []) or []
     if "outbound_count" in meta or outbound_conns:
         out_cnt = int(meta.get("outbound_count", len(outbound_conns)) or 0)
-        tiles.append(_metric_tile("Outbound Conns", str(out_cnt), "#60A5FA" if out_cnt > 0 else "#9E9E9E"))
+        tiles.append(_metric_tile("Outbound Conns [OUT]", str(out_cnt), "#60A5FA" if out_cnt > 0 else "#9E9E9E"))
     if "outbound_policy" in meta:
         out_pol = str(meta.get("outbound_policy") or "Unknown")
         pol_accent = "#22C55E" if out_pol == "Block" else ("#60A5FA" if out_pol == "Allow" else "#9E9E9E")
-        tiles.append(_metric_tile("Outbound Policy", out_pol, pol_accent))
+        tiles.append(_metric_tile("Outbound Policy [OUT]", out_pol, pol_accent))
     w = meta.get("wireless")
     if isinstance(w, dict):
         ins_w = len(w.get("insecure_wifi") or [])
@@ -407,7 +407,8 @@ def _render_network_inventory(chk: CheckResult) -> str:
                 f"</tr>"
             )
         parts.append(
-            "<div class='svc-head'><strong>Non-Loopback Listening Sockets</strong></div>"
+            "<div class='svc-head'><strong>Non-Loopback Listening Sockets</strong>"
+            "<span class='badge' style='background:#E0361622;color:#FF6B52;border:1px solid #E0361655'>IN</span></div>"
             "<div class='tbl-scroll'>"
             "<table><thead><tr><th>Port</th><th>Bind Address</th><th>Process</th><th>Role / Scope</th><th>Status</th></tr></thead>"
             f"<tbody>{rows_html(rows)}</tbody></table></div>"
@@ -437,7 +438,8 @@ def _render_network_inventory(chk: CheckResult) -> str:
                 f"</tr>"
             )
         parts.append(
-            "<div class='svc-head'><strong>Firewall Inbound Allow Rules</strong></div>"
+            "<div class='svc-head'><strong>Firewall Inbound Allow Rules</strong>"
+            "<span class='badge' style='background:#E0361622;color:#FF6B52;border:1px solid #E0361655'>IN</span></div>"
             "<div class='tbl-scroll'>"
             "<table><thead><tr><th>Port / Target</th><th>Action</th><th>Source / Rule</th><th>Status</th></tr></thead>"
             f"<tbody>{rows_html(fw_rows)}</tbody></table></div>"
@@ -501,7 +503,8 @@ def _render_network_inventory(chk: CheckResult) -> str:
                 f"</tr>"
             )
         parts.append(
-            "<div class='svc-head'><strong>Active Outbound Connections (ESTABLISHED)</strong></div>"
+            "<div class='svc-head'><strong>Active Outbound Connections (ESTABLISHED)</strong>"
+            "<span class='badge' style='background:#38BDF822;color:#38BDF8;border:1px solid #38BDF855'>OUT</span></div>"
             "<div class='tbl-scroll'>"
             "<table><thead><tr><th>Process</th><th>Remote Endpoint</th><th>Port</th><th>Status</th></tr></thead>"
             f"<tbody>{rows_html(out_rows)}</tbody></table></div>"

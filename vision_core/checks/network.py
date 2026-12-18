@@ -572,7 +572,7 @@ def _evaluate_outbound_connections(
                         id=f"network:reverse-shell:{_safe_id(exe)}:{_safe_id(remote_ip)}",
                         category="network",
                         severity=Severity.CRITICAL,
-                        title=f"Possible reverse shell: {exe} has ESTABLISHED outbound connection to {remote}",
+                        title=f"[OUT] Possible reverse shell: {exe} has ESTABLISHED outbound connection to {remote}",
                         detail=f"PID: {pid} | Local: {local} -> Remote: {remote}" + (f" | Path: {path}" if path else ""),
                         remediation="Verify this process immediately; terminate the PID and inspect parent process and persistence mechanisms if unauthorized.",
                         source="outbound-sockets",
@@ -589,7 +589,7 @@ def _evaluate_outbound_connections(
                         id=f"network:egress:c2-port:{_safe_id(exe)}:{remote_port}",
                         category="network",
                         severity=Severity.CRITICAL,
-                        title=f"Outbound connection to known C2 port {remote_port}: {exe} -> {remote}",
+                        title=f"[OUT] Outbound connection to known C2 port {remote_port}: {exe} -> {remote}",
                         detail=f"PID: {pid} | Local: {local} -> Remote: {remote}" + (f" | Path: {path}" if path else ""),
                         remediation="Investigate this process immediately, verify its binary signature and origin, and block the destination or terminate the PID if unauthorized.",
                         source="outbound-sockets",
@@ -608,7 +608,7 @@ def _evaluate_outbound_connections(
                             id=f"network:egress:temp-binary:{_safe_id(exe)}:{_safe_id(remote_ip)}",
                             category="network",
                             severity=Severity.HIGH,
-                            title=f"Binary in temporary/user directory has active outbound connection: {exe} -> {remote}",
+                            title=f"[OUT] Binary in temporary/user directory has active outbound connection: {exe} -> {remote}",
                             detail=f"PID: {pid} | Path: {path} ({susp_marker}) | Local: {local} -> Remote: {remote}",
                             remediation="Inspect and verify the executable in the temporary/user directory; quarantine or terminate if unauthorized.",
                             source="outbound-sockets",
@@ -633,7 +633,7 @@ def _evaluate_outbound_connections(
                 id="network:egress:nonstandard-ports",
                 category="network",
                 severity=Severity.LOW,
-                title=f"{len(nonstandard_entries)} outbound connection(s) on non-whitelisted port(s)",
+                title=f"[OUT] {len(nonstandard_entries)} outbound connection(s) on non-whitelisted port(s)",
                 detail=f"{shown}{extra}",
                 remediation="Review active non-standard outbound connections and add legitimate ports to network.outbound_ports_whitelist in config.json.",
                 source="outbound-sockets",
@@ -1192,7 +1192,7 @@ def _evaluate_firewall_rules(
                         id=f"network:firewall:dhcp-client:{pr}:{p}",
                         category="network",
                         severity=Severity.LOW,
-                        title=f"OS-required DHCP client inbound rule not whitelisted: {p}/{pr.upper()} ({scope_lbl})",
+                        title=f"[IN] OS-required DHCP client inbound rule not whitelisted: {p}/{pr.upper()} ({scope_lbl})",
                         detail=(
                             f"Rule: {src_name} | Nearly mandatory for DHCP networking: stateful firewalls drop "
                             f"broadcast/multicast DHCP replies without inbound {p}/{pr.upper()}. "
@@ -1217,7 +1217,7 @@ def _evaluate_firewall_rules(
                         id=f"network:firewall:service-required:{pr}:{p}",
                         category="network",
                         severity=Severity.LOW,
-                        title=f"Service-required inbound rule not whitelisted ({svc_req['label']}): {p}/{pr.upper()} ({scope_lbl})",
+                        title=f"[IN] Service-required inbound rule not whitelisted ({svc_req['label']}): {p}/{pr.upper()} ({scope_lbl})",
                         detail=f"Rule: {src_name} | {svc_req['reason']} | Whitelist: {sorted(whitelist)}",
                         remediation=svc_req["remediation"],
                         source=fw_source,
@@ -1252,7 +1252,7 @@ def _evaluate_firewall_rules(
                         id=f"network:firewall:open-port:{pr}:{p}",
                         category="network",
                         severity=Severity.LOW,
-                        title=f"Firewall allows optional non-essential port {p}/{pr.upper()} ({scope_lbl})",
+                        title=f"[IN] Firewall allows optional non-essential port {p}/{pr.upper()} ({scope_lbl})",
                         detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}{ctx_suffix}",
                         remediation=remed,
                         source=fw_source,
@@ -1279,7 +1279,7 @@ def _evaluate_firewall_rules(
                     id=f"network:firewall:open-port:{pr}:{p}",
                     category="network",
                     severity=Severity.MEDIUM,
-                    title=f"Firewall allows inbound port {p}/{pr.upper()} outside whitelist ({scope_lbl})",
+                    title=f"[IN] Firewall allows inbound port {p}/{pr.upper()} outside whitelist ({scope_lbl})",
                     detail=f"Rule: {src_name} | Whitelist: {sorted(whitelist)}{ctx_suffix}",
                     remediation=remed,
                     source=fw_source,
@@ -1335,7 +1335,7 @@ def _collect_firewall_rule_findings(
             id=f"network:firewall:rules-baseline:{digest}",
             category="network",
             severity=Severity.INFO,
-            title=f"Firewall inbound rules baseline ({len(enriched)} rule(s), hash {digest})",
+            title=f"[IN] Firewall inbound rules baseline ({len(enriched)} rule(s), hash {digest})",
             detail=", ".join(str(r.get("target")) for r in enriched[:12]),
             remediation="Any newly opened inbound firewall port will appear in the diff.",
             source=fw_name,
@@ -1491,7 +1491,7 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                                 id="network:firewall:windows-allow-rules-high",
                                 category="network",
                                 severity=Severity.INFO,
-                                title=f"{allow_count} enabled inbound Allow rules in Windows Firewall",
+                                title=f"[IN] {allow_count} enabled inbound Allow rules in Windows Firewall",
                                 detail="Large number of inbound Allow rules detected.",
                                 remediation="Review enabled inbound rules via Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True.",
                                 source="Get-NetFirewallRule",
@@ -1579,7 +1579,7 @@ def _check_windows_firewall(whitelist: set[int]) -> tuple[list[Finding], str, di
                                 id=f"network:firewall:rules-baseline:{digest}",
                                 category="network",
                                 severity=Severity.INFO,
-                                title=f"Windows Firewall explicit inbound ports baseline ({len(rules)} rule(s), hash {digest})",
+                                title=f"[IN] Windows Firewall explicit inbound ports baseline ({len(rules)} rule(s), hash {digest})",
                                 detail=", ".join(sorted({str(r["target"]) for r in rules})[:15]),
                                 remediation="Any newly opened explicit inbound firewall port will appear in the diff.",
                                 source="Get-NetFirewallPortFilter",
@@ -1681,7 +1681,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
             "role": "DHCP Client",
             "policy": "OS Required (DHCP)",
             "alert_severity": Severity.LOW,
-            "title": f"DHCP client socket listening on {proto_base.upper()}/{port} (not in whitelist)",
+            "title": f"[IN] DHCP client socket listening on {proto_base.upper()}/{port} (not in whitelist)",
             "remediation": (
                 f"Nearly mandatory for DHCP IP lease acquisition (stateful firewalls cannot match broadcast DHCP replies). "
                 f"Add {port} to network.exposed_ports_whitelist in config.json to acknowledge it."
@@ -1696,7 +1696,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
             "role": "OpenSSH Server (workstation)",
             "policy": "Firewall OPEN" if public_open else ("Unknown (Need Admin)" if unknown_fw else ("Firewall Blocked" if shielded else "Private / Domain only")),
             "alert_severity": Severity.MEDIUM if public_open else Severity.LOW,
-            "title": f"OpenSSH server (sshd) listening on TCP/{port} on a Windows workstation",
+            "title": f"[IN] OpenSSH server (sshd) listening on TCP/{port} on a Windows workstation",
             "remediation": (
                 "If you do not need to log in to this PC over SSH, in PowerShell (Admin): Stop-Service sshd; "
                 "Set-Service sshd -StartupType Disabled; then disable the matching 'OpenSSH SSH Server' inbound firewall rule. "
@@ -1730,7 +1730,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "role": "Windows RPC",
                 "policy": "Firewall OPEN",
                 "alert_severity": Severity.HIGH,
-                "title": f"Windows RPC port {proto_base.upper()}/{port} reachable (firewall off or open)",
+                "title": f"[IN] Windows RPC port {proto_base.upper()}/{port} reachable (firewall off or open)",
                 "remediation": (
                     "Block inbound RPC on Public networks in PowerShell (Admin): "
                     f"New-NetFirewallRule -DisplayName 'Block RPC {port}' -Direction Inbound -Protocol TCP -LocalPort {port} -Profile Public -Action Block"
@@ -1748,7 +1748,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "role": "SMB / NetBIOS",
                 "policy": "Firewall OPEN",
                 "alert_severity": Severity.HIGH,
-                "title": f"Windows SMB/NetBIOS port {proto_base.upper()}/{port} exposed in Public firewall",
+                "title": f"[IN] Windows SMB/NetBIOS port {proto_base.upper()}/{port} exposed in Public firewall",
                 "remediation": (
                     "Disable Public SMB sharing in PowerShell (Admin): "
                     "Disable-NetFirewallRule -DisplayGroup 'File and Printer Sharing' (or scope rules to Private profile only)."
@@ -1766,7 +1766,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "role": "WSL2 / ICS DNS Proxy",
                 "policy": "Firewall OPEN",
                 "alert_severity": Severity.MEDIUM,
-                "title": f"Windows ICS DNS proxy ({proto_base.upper()}/53) is exposed in Public firewall",
+                "title": f"[IN] Windows ICS DNS proxy ({proto_base.upper()}/53) is exposed in Public firewall",
                 "remediation": (
                     "Block inbound DNS on Public profile in PowerShell (Admin): "
                     f"New-NetFirewallRule -DisplayName 'Block ICS DNS {port}' -Direction Inbound -Protocol {proto_base.upper()} -LocalPort {port} -Profile Public -Action Block"
@@ -1778,7 +1778,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "role": "LLMNR",
                 "policy": "Review (Hardening)",
                 "alert_severity": Severity.LOW,
-                "title": "LLMNR multicast name resolution is active on UDP/5355",
+                "title": "[IN] LLMNR multicast name resolution is active on UDP/5355",
                 "remediation": (
                     'Disable LLMNR in PowerShell (Admin): New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient" '
                     "-Force | New-ItemProperty -Name EnableMulticast -Value 0 -PropertyType DWord -Force"
@@ -1802,7 +1802,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "role": "VMware Auth Daemon",
                 "policy": pol,
                 "alert_severity": sev,
-                "title": f"VMware Auth Daemon listening on {proto_base.upper()}/{port} ({item.get('addr', '')})",
+                "title": f"[IN] VMware Auth Daemon listening on {proto_base.upper()}/{port} ({item.get('addr', '')})",
                 "remediation": (
                     f"Blocking inbound TCP/{port} in Windows Firewall preserves local VM usage while preventing LAN console access: "
                     f"New-NetFirewallRule -DisplayName 'Block VMware Auth {port}' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Block "
@@ -1818,7 +1818,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
                 "role": "AirPlay Receiver",
                 "policy": "Review (Desktop)" if fw_active else "Exposed",
                 "alert_severity": Severity.LOW if fw_active else Severity.MEDIUM,
-                "title": f"macOS AirPlay Receiver listening on {proto_base.upper()}/{port}",
+                "title": f"[IN] macOS AirPlay Receiver listening on {proto_base.upper()}/{port}",
                 "remediation": "Disable 'AirPlay Receiver' in System Settings -> General -> AirDrop & Handoff if not needed.",
             }
 
@@ -1854,7 +1854,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
             "role": "NTP Time Sync",
             "policy": pol_ntp,
             "alert_severity": sev_ntp,
-            "title": f"NTP time sync service listening on UDP/123 ({item.get('addr', '')})",
+            "title": f"[IN] NTP time sync service listening on UDP/123 ({item.get('addr', '')})",
             "remediation": remed_ntp,
         }
 
@@ -1896,7 +1896,7 @@ def _evaluate_socket_exposure(item: dict, scope: str, whitelist: set[int], fw_me
         "role": "App / Service",
         "policy": pol,
         "alert_severity": sev,
-        "title": f"Exposed port outside whitelist: {proto.upper()}/{port} ({item.get('addr', '')})",
+        "title": f"[IN] Exposed port outside whitelist: {proto.upper()}/{port} ({item.get('addr', '')})",
         "remediation": remed,
     }
 
@@ -2533,7 +2533,7 @@ def _build_port_findings(actionable: list[tuple[str, int, dict, dict]], whitelis
                 id=f"network:proc:{exe}:{sev.lower()}",
                 category="network",
                 severity=sev,
-                title=f"{exe_label} exposes {len(entries)} ports outside whitelist ({policy})",
+                title=f"[IN] {exe_label} exposes {len(entries)} ports outside whitelist ({policy})",
                 detail=f"Process: {proc_label} | Ports: {', '.join(ports)} | Status: {policy} | Whitelist: {sorted(whitelist)}",
                 remediation=remed,
                 source=source,
@@ -2842,7 +2842,7 @@ def run_check(config: dict) -> CheckResult:
                 id="network:egress:default-allow",
                 category="network",
                 severity=Severity.INFO,
-                title="Firewall default outbound policy is Allow (standard workstation default)",
+                title="[OUT] Firewall default outbound policy is Allow (standard workstation default)",
                 detail="Outbound connections are allowed by default; explicit Zero-Trust egress filtering is not enforced.",
                 remediation="For Zero-Trust egress hardening, configure outbound firewall rules to block default egress and allow only required ports/applications.",
                 source=fw_tool,

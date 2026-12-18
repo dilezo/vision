@@ -169,6 +169,23 @@ def _format_scp_command(html_path: Path, hostname: str) -> str:
     return f"scp {port_flag}{user}@{host}:{html_path.resolve()} ./{html_path.name}"
 
 
+def _format_scp_open_commands(html_path: Path, hostname: str) -> dict[str, str]:
+    """Build ready-to-copy commands that download the report via `scp` and open it in Firefox/Chrome/Edge or default browser."""
+    scp_cmd = _format_scp_command(html_path, hostname)
+    fname = html_path.name
+    return {
+        "scp": scp_cmd,
+        "powershell": f"{scp_cmd}; if ($?) {{ Start-Process .\\{fname} }}",
+        "unix": (
+            f"{scp_cmd} && (xdg-open ./{fname} 2>/dev/null "
+            f"|| open ./{fname} 2>/dev/null "
+            f"|| firefox ./{fname} 2>/dev/null "
+            f"|| google-chrome ./{fname} 2>/dev/null "
+            f"|| microsoft-edge ./{fname} 2>/dev/null)"
+        ),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdout()
     refresh_process_path()
@@ -298,7 +315,12 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
         elif not has_graphical_ui():
-            print(f"[SCP ] Copy to your local machine to open in a browser:\n       {_format_scp_command(html_path, report.hostname)}")
+            scp_cmds = _format_scp_open_commands(html_path, report.hostname)
+            print(
+                "[SCP ] Download & open in your local browser (default / Firefox / Chrome / Edge):\n"
+                f"       PowerShell : {scp_cmds['powershell']}\n"
+                f"       Linux/macOS: {scp_cmds['unix']}"
+            )
 
     if not args.no_state and not args.check:
         save_state(report, state_file)
